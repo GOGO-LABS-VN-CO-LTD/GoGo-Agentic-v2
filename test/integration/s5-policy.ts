@@ -43,6 +43,7 @@ import type { BaseOperationId, OperationId } from '../../src/contracts/policy.ts
 import { args, gogo, hash, isolation, model, organization, personal, planAuthority, planningMetadata, productB, tool } from '../contracts/fixtures.ts';
 import { parkedIncident, parkedSnapshot } from '../fixtures/parked-snapshot.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
+import { inProcessTelegramCritique } from '../fixtures/telegram-critique.ts';
 import { ALL, criticTables, logicalPublishTables, S5_COLUMN_GRANTS, S5_TABLE_RULES } from './s5-table-rules.ts';
 import type { Cell, Op, Privilege, Role } from './s5-table-rules.ts';
 import { fixtureBroker, fixtureDeployment, fixtureDispatchCheck, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
@@ -1490,6 +1491,7 @@ function buildWorld(f: Fixture) {
   const replans = new Map<string, { decision: ReplanDecision; grant: Extract<Grant, { kind: 'direct' }>; prior: Approval }>();
   const authority: CommandAuthority = {
     reviewTelegramProduct: gogo,
+    telegramCritique: inProcessTelegramCritique,
     resolvePlanDigests: (_context, path) => {
       const review = fixtureReview(path);
       return Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash, ...(review && { review }) });

@@ -10,7 +10,7 @@ import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
 import { acceptanceEvidence, contractEvidence, ContextRequirements } from '../context/assessment.ts';
 import { provenanceManifest, ScopedEvidence } from '../context/collection.ts';
 import type { ContextCollector } from '../context/collection.ts';
-import { GrantRefSchema } from '../contracts/expansion.ts';
+import { GrantRefSchema, type GrantRef } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, EvidenceRefSchema, id, SubjectSchema, samePlan, sameSubject, timestamp, revision } from '../contracts/scope.ts';
 import { scopeKey, withTimeout } from '../persistence/postgres.ts';
@@ -239,12 +239,13 @@ export function critiqueState(plan: PlanVersion, records: readonly CritiqueRecor
 
 export type CritiqueEvidenceReader = (context: TenantContext, path: PlanVersion['path'],
   sources: readonly z.infer<typeof ScopedEvidence>[], signal: AbortSignal, stage?: 'export' | 'citation') => Promise<{
-    manifestDigest: string; contracts: ReturnType<typeof contractEvidence>; acceptance: { assertionId: string; ref: z.infer<typeof EvidenceRefSchema> }[];
+    consentGrants?: readonly (GrantRef | null)[]; manifestDigest: string;
+    contracts: ReturnType<typeof contractEvidence>; acceptance: { assertionId: string; ref: z.infer<typeof EvidenceRefSchema> }[];
   }>;
 
 export function critiqueEvidenceReader(collector: ContextCollector): CritiqueEvidenceReader {
   return (context, path, sources, signal, stage = 'export') => collector.use(context, path, sources, stage, signal, items => ({
-    manifestDigest: canonicalDigest(provenanceManifest(items)),
+    consentGrants: items.map(item => item.consentGrant ?? null), manifestDigest: canonicalDigest(provenanceManifest(items)),
     acceptance: acceptanceEvidence(items), contracts: contractEvidence(items),
   }));
 }
@@ -256,8 +257,23 @@ export type PlanReviewAuthority = {
   findingClosure?: Pick<FindingClosureSources, 'readFix' | 'readVerification'>;
 };
 
-export async function requirePlanCritique(sql: Sql, context: TenantContext, plan: PlanVersion,
-  authority: PlanReviewAuthority | undefined, publishing = false) {
+export type PlanCritiqueChecks = {
+  records: CritiqueRecord[]; schedule: z.infer<typeof Schedule>; mapped: PlanVersion['planning']['checks'][number]['bindings'][number]['acceptance'];
+  requirements: z.infer<typeof ContextRequirements>; current: CritiqueEntry[];
+};
+
+/** Digest of the attested critique ledger a decision saw: any later entry (verdict, disposition) changes it. */
+export function critiqueHistoryDigest(records: readonly CritiqueRecord[]) {
+  return canonicalDigest(records.map(record => canonicalDigest(record)).sort());
+}
+
+/**
+ * The SQL-local half of the plan critique (#575): ledger history and completeness, freshness by the database clock,
+ * the requirements digest, acceptance mapping and Owner questions. A Telegram decision runs this live; only the
+ * evidence re-read is replaced by a consumed critique attestation.
+ */
+export async function planCritiqueChecks(sql: Sql, plan: PlanVersion, authority: PlanReviewAuthority | undefined,
+  publishing = false): Promise<PlanCritiqueChecks> {
   const records = await history(sql, plan);
   const state = critiqueState(plan, records);
   if (!state.ready || !state.schedule) return deny('independent_plan_critique_required');
@@ -277,9 +293,47 @@ export async function requirePlanCritique(sql: Sql, context: TenantContext, plan
   if (canonicalDigest(questions(plan.planning.ownerQuestions)) !== canonicalDigest(questions(authority.ownerQuestions))) {
     return deny('unbound_plan_question');
   }
-  await withTimeout(async signal => {
-    const observed = await authority.readEvidence(context, plan.path, state.schedule!.evidence, signal);
-    if (observed.manifestDigest !== state.schedule!.manifestDigest) return deny('stale_critique_evidence');
+  return { records, schedule: state.schedule, mapped, requirements, current: state.current };
+}
+
+/**
+ * P0/P1 finding closure (#575 F-03): every P0/P1 finding of the ledger must read back as resolved through
+ * `FindingClosureReader`. Returns the digest of the readbacks it relied on, so a Telegram Duyệt can compare them.
+ * Successor closure readback is not wired for attestation. Park until it is available.
+ */
+export async function findingClosureDigest(context: TenantContext, plan: PlanVersion, authority: PlanReviewAuthority,
+  records: readonly CritiqueRecord[], signal: AbortSignal) {
+  const closures = [];
+  if (plan.planning.replan) return deny('independent_plan_critique_required');
+  for (const { entry } of records) {
+    if (entry.kind !== 'verdict') continue;
+    for (const finding of entry.critique.findings) {
+      if (finding.severity !== 'P0' && finding.severity !== 'P1') continue;
+      const closure = await FindingClosureReader.readFromRecords(context, plan, finding, records, signal, authority.findingClosure);
+      if (closure.state !== 'resolved' || !closure.fixSha || !closure.verificationReceipt) return deny('independent_plan_critique_required');
+      closures.push({ findingId: closure.findingId, fixSha: closure.fixSha, verificationReceipt: closure.verificationReceipt });
+    }
+  }
+  return canonicalDigest(closures.sort((a, b) => a.findingId < b.findingId ? -1 : a.findingId > b.findingId ? 1 : 0));
+}
+
+/**
+ * The evidence half: re-export the scheduled and cited sources under `context` and check contracts. Finding closures
+ * run when `closures` (default: only when publishing, the unchanged CLI rule); their digest is returned, else null.
+ */
+export async function readPlanCritiqueEvidence(context: TenantContext, plan: PlanVersion, authority: PlanReviewAuthority,
+  checks: PlanCritiqueChecks, publishing = false, closures = publishing,
+  consent?: { ref: GrantRef; resourceScope: ScopedEvidence['scope']; brainId: string }): Promise<string | null> {
+  const { records, schedule, mapped, requirements } = checks;
+  return withTimeout(async signal => {
+    const observed = await authority.readEvidence(context, plan.path, schedule.evidence, signal);
+    if (consent && (observed.consentGrants?.length !== schedule.evidence.length
+        || schedule.evidence.some((item, index) => item.brain !== consent.brainId
+          || canonicalDigest(item.scope) !== canonicalDigest(consent.resourceScope)
+          || canonicalDigest(observed.consentGrants?.[index] ?? null) !== canonicalDigest(consent.ref)))) {
+      return deny('critique_verifier_consent_unavailable');
+    }
+    if (observed.manifestDigest !== schedule.manifestDigest) return deny('stale_critique_evidence');
     const acceptance = new Set(observed.acceptance.map(({ assertionId, ref }) => canonicalDigest({ assertionId, ref })));
     if (mapped.some(({ assertionId, evidence: ref }) => !acceptance.has(canonicalDigest({ assertionId, ref })))) {
       return deny('invalid_plan_acceptance_mapping');
@@ -308,23 +362,20 @@ export async function requirePlanCritique(sql: Sql, context: TenantContext, plan
         return deny('invalid_plan_contract_binding');
       }
     }
-    for (const entry of state.current) {
+    for (const entry of checks.current) {
       if ('proofDigest' in entry && (await authority.readEvidence(context, plan.path, [entry.source], signal, 'citation')).manifestDigest !== entry.proofDigest) {
         return deny('stale_critique_evidence');
       }
     }
-    if (publishing && !plan.planning.replan) {
-      for (const { entry } of records) {
-        if (entry.kind !== 'verdict') continue;
-        for (const finding of entry.critique.findings) {
-          if (finding.severity !== 'P0' && finding.severity !== 'P1') continue;
-          const closure = await FindingClosureReader.readFromRecords(context, plan, finding, records, signal, authority.findingClosure);
-          if (closure.state !== 'resolved') return deny('independent_plan_critique_required');
-        }
-      }
-    }
+    return closures && !(publishing && plan.planning.replan) ? findingClosureDigest(context, plan, authority, records, signal) : null;
   }, 4_500, 'planning_evidence_timeout');
-  return state.schedule;
+}
+
+export async function requirePlanCritique(sql: Sql, context: TenantContext, plan: PlanVersion,
+  authority: PlanReviewAuthority | undefined, publishing = false) {
+  const checks = await planCritiqueChecks(sql, plan, authority, publishing);
+  await readPlanCritiqueEvidence(context, plan, authority!, checks, publishing);
+  return checks.schedule;
 }
 
 export async function readPlanCritique(sql: Sql, plan: PlanVersion) {

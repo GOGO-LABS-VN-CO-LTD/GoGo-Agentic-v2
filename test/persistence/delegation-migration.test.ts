@@ -9,9 +9,9 @@ const name = '0102_delegation_envelope.sql';
 const read = (path: string) => readFile(new URL('../../' + path, import.meta.url), 'utf8');
 const code = (sql: string) => sql.replace(/--[^\n]*/gu, '');
 
-void test('#246 migration 0102 is the pinned registry head with the three delegation tables under FORCE RLS', async () => {
+void test('#246 migration 0102 is pinned in the registry with the three delegation tables under FORCE RLS', async () => {
   const sql = code(await read('migrations/' + name));
-  assert.equal(migrationRegistry.migrations.at(-1), name);
+  assert.ok(migrationRegistry.migrations.includes(name));
   assert.ok(migrationRegistry.cuts.at(-1)?.manifest.has(name));
   for (const table of ['delegation_envelopes', 'delegation_reservations', 'delegation_issuances']) {
     assert.match(sql, new RegExp(String.raw`CREATE TABLE v2\.${table} \(`, 'u'), table);

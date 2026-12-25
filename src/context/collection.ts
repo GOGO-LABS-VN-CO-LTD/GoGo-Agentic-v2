@@ -59,7 +59,7 @@ export interface EvidenceReader {
 type Registered = { binding: EvidenceBinding; reader: EvidenceReader;
   verifyBeforeCollection?: () => Promise<boolean>;
   bindAfterCollection?: (writer: Sql, refs: readonly ScopedEvidence[], manifest: ReturnType<typeof provenanceManifest>) => Promise<void> };
-type AuthorizedEvidence = Registered & { item: ScopedEvidence; access: Access | null; epoch: PolicyEpoch; grant: GrantRef | null };
+type AuthorizedEvidence = Registered & { item: ScopedEvidence; access: Access | null; epoch: PolicyEpoch; grant: GrantRef | null; consentGrant?: GrantRef };
 type ExportConsent = (context: TenantContext, path: GoalPath, item: ScopedEvidence, signal: AbortSignal) => Promise<boolean>;
 export type ResolveEvidence = (context: TenantContext, path: GoalPath, item: ScopedEvidence,
   signal: AbortSignal, sql: Sql, checkpoint?: EvidenceRef) => Promise<Registered | undefined>;
@@ -76,7 +76,7 @@ export type DenialReceipt = Readonly<{
   stage: Stage; code: Code; requestDigest: string; attempts: number; disposition: 'recovery' | 'reinvestigate' | 'abstain';
 }>;
 type Provenance = SourceObservation & { ref: ScopedEvidence['ref']; ownershipRoot: z.infer<typeof OwnershipRootSchema>; brain: string };
-export type Collected = { ref: ScopedEvidence['ref']; provenance: Provenance; bytes: Uint8Array };
+export type Collected = { ref: ScopedEvidence['ref']; provenance: Provenance; bytes: Uint8Array; consentGrant?: GrantRef };
 
 // Only this allowlisted projection goes into diagnostics. Locators and bodies remain in the scoped readout.
 export function provenanceManifest(items: readonly Collected[]) {
@@ -109,7 +109,7 @@ export class ContextCollector {
 
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly purposes: { read: string; export: string },
     private readonly resolve: ResolveEvidence, private readonly receipt: (receipt: DenialReceipt) => void,
-    private readonly policy: IngressPolicy, private readonly consent?: ExportConsent, private readonly now = Date.now,
+    private readonly policy: IngressPolicy, private readonly consent?: ExportConsent | 'live-brain-export-grant', private readonly now = Date.now,
     private readonly resolveArtifactResources?: ResolveArtifactResources,
     private readonly bindingTransaction?: (sql: Sql, path: GoalPath, signal: AbortSignal,
       bind: (writer: Sql) => Promise<void>) => Promise<void>) {}
@@ -219,9 +219,13 @@ export class ContextCollector {
         break;
       }
     }
+    const consent = this.consent;
+    const consentGrant = action === 'export' && consent === 'live-brain-export-grant' && this.purposes.export === 'verify'
+      && request.resource.kind === 'brain' && request.resource.resourceId === item.brain ? request.grant : undefined;
     const decision = await this.policy.gate.authorizeIn(sql, context, request, { kind: 'read' }, {
-      recheck: async () => allowedScope && (action === 'read' || await transactionIO(async () =>
-        await this.consent?.(context, path, item, signal) === true)),
+      recheck: async () => allowedScope && (action === 'read' || (consent === 'live-brain-export-grant'
+        ? !!consentGrant && await this.#grantAllowed(sql, scopeKey(item.scope), { kind: 'brain', resourceId: item.brain, grant: consentGrant })
+        : await transactionIO(async () => await consent?.(context, path, item, signal) === true))),
     });
     if (!allowedScope) throw new EvidenceFailure('evidence_denied');
     if (this.resolveArtifactResources) {
@@ -251,7 +255,7 @@ export class ContextCollector {
     if (registered.verifyBeforeCollection && !await registered.verifyBeforeCollection()) {
       throw new EvidenceFailure('missing_evidence');
     }
-    return { ...registered, item, binding, access: access ?? null, epoch: decision.epoch, grant: request.grant ?? null };
+    return { ...registered, item, binding, access: access ?? null, epoch: decision.epoch, ...(consentGrant && { consentGrant }), grant: request.grant ?? null };
   }
 
   async #collect(context: TenantContext, entry: AuthorizedEvidence,
@@ -298,7 +302,7 @@ export class ContextCollector {
     }
     return {
       resourceScope, access,
-      value: { ref: item.ref,
+      value: { ref: item.ref, ...(entry.consentGrant && { consentGrant: entry.consentGrant }),
         provenance: { ...before, ref: item.ref, ownershipRoot: ownershipRoot(item.scope), brain: item.brain },
         bytes: Buffer.from(bytes) },
     };

@@ -49,6 +49,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   // metering reaches them only through v2.delegated_usage_check.
   delegation_envelopes: rule(none), delegation_issuances: rule(none), delegation_kill_fence: rule(none),
   delegation_reservations: rule(none),
+  // 0107 grants v2_app nothing on these: definer entries alone record, read and consume critique attestations.
+  critique_attestations: rule(none), critique_verifier_pins: rule(none),
   delivery_attempts: rule(workers, insert(['dispatch']), update(['dispatch'], [])),
   denials: rule(none), deployment: rule(none), deployment_transition_receipts: rule(none),
   caller_grant_reissue_receipts: rule(none), preplan_close_attestation_key: rule(none), preplan_close_issuances: rule(none), stopped_claim_releases: rule(none), document_acl: rule(none), documents: acl,

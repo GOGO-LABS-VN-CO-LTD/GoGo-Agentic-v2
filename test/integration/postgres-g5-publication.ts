@@ -50,6 +50,32 @@ export async function registerPublicationCases(t: TestContext, optedIn: boolean,
         await delegationGoalDriverRevoke(child);
       });
   }
+  if (group === 'reconcile') {
+    // #575 F-06: the critique attestation matrix through the real gate and verifier, sharing one container.
+    if (optedIn) t.after(async () => (await import('./critique-attestation.ts')).stopCritiqueWorld());
+    const cases = [
+      ['valid Telegram Duyệt consumes one verifier attestation', 'critiqueValidDuyet'],
+      ['replay of the same receipt records once and consumes once', 'critiqueReplayOneConsume'],
+      ['a rolled-back approval leaves the attestation unconsumed', 'critiqueRollback'],
+      ['wrong ticket or decision is refused', 'critiqueWrongTicketOrDecision'],
+      ['a changed plan is refused', 'critiquePlanChange'],
+      ['a changed source row moves the evidence fence', 'critiqueSourceChange'],
+      ['a revoked citation grant moves the evidence fence', 'critiqueGrantChange'],
+      ['a changed verifier membership is refused', 'critiqueMembershipChange'],
+      ['pin revoke, kill fence and expiry are refused', 'critiqueRevokeKillExpiry'],
+      ['a non-independent verifier is not pinned or does not sign', 'critiqueNonIndependentVerifier'],
+      ['a wrong purpose is never recorded', 'critiqueWrongPurpose'],
+      ['the verifier reads only an exact open ticket and never its tokens', 'critiqueVerifierBoundToOpenTicket'],
+      ['the CLI decision path is unchanged and cannot consume', 'critiqueCliRegression'],
+      ['pin revoke and approval serialize on the pin row', 'critiqueRevokeRace'],
+    ] as const;
+    for (const [name, entry] of cases) {
+      await t.test('#575 critique attestation: ' + name, { skip: !optedIn, timeout: 240_000 }, async () => {
+        const module = await import('./critique-attestation.ts');
+        await module[entry]();
+      });
+    }
+  }
   if (group !== 'publication') {
     for (const conflict of ['run', 'topic'] as const) {
       await t.test('#351 G5 CLI Telegram binding and concurrent ' + conflict + ' conflict',

@@ -56,7 +56,7 @@ export async function telegramPlanningClaimCases({ admin, goal, other, owner, co
       (SELECT count(*)::int FROM v2.grants g JOIN v2.telegram_planning_attempt_grants b USING (scope_id, grant_id)
         JOIN v2.telegram_planning_attempts a USING (scope_id, attempt_id) WHERE a.goal_id=$2 AND g.grant_id LIKE 'tgp-grant-%') AS provider,
       (SELECT count(*)::int FROM v2.grant_epochs e JOIN v2.telegram_planning_attempt_grants b USING (scope_id, grant_id)
-        JOIN v2.telegram_planning_attempts a USING (scope_id, attempt_id) WHERE a.goal_id=$2 AND e.grant_id LIKE 'tgp-grant-%') AS providerEpochs,
+        JOIN v2.telegram_planning_attempts a USING (scope_id, attempt_id) WHERE a.goal_id=$2 AND e.grant_id LIKE 'tgp-grant-%') AS "providerEpochs",
       (SELECT count(*)::int FROM v2.telegram_planning_attempt_grants b JOIN v2.telegram_planning_attempts a USING (scope_id, attempt_id)
         WHERE a.goal_id=$2) AS bindings`,
   [scope, path.goalId])).rows[0]));

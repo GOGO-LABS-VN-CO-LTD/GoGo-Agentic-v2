@@ -12,6 +12,8 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import type { TestContext } from 'node:test';
 import { createBrainNativeAuthEndpoint } from '../../src/brain/broker-native-auth.ts';
+import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
+import type { ScopedEvidence } from '../../src/context/collection.ts';
 import { createBrainIngress } from '../../src/brain/ingress.ts';
 import type { DispatchClock } from '../../src/brain/ingress.ts';
 import { createPreparedBrainForward } from '../../src/brain/prepared-brain-forward.ts';
@@ -22,24 +24,30 @@ import type { ReceiverAuthority } from '../../src/brain/receiver-authority.ts';
 import { cogneeSearchResponse, openSealedSearch } from '../../src/brain/adapters/cognee.ts';
 import { searchBodyBytes } from '../../src/brain/receiver-wire.ts';
 import type { ReceiverFrame } from '../../src/brain/receiver-wire.ts';
-import { sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { PrincipalBroker, RegistryRecovery } from '../../src/persistence/policy.ts';
-import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
+import { postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
-import { brainId, callerScopeId, commissionD2, companyScopeId, d2Broker, d2Dispatch, d2Issuance, d2Readers, d2Registry, command,
+import { artifactDigest, brainId, callerScopeId, commissionD2, companyScopeId, d2Broker, d2Dispatch, d2Issuance, d2Readers, d2Registry, command,
   environmentId, provisionD2Logins, reasonGrant, registration, route, signD2Inventory } from './brain-d2-fixture.ts';
 import type { D2FixtureDb, D2Search } from './brain-d2-fixture.ts';
 import type { F05Registration, F05Stack, NativeSeed } from './brain-f05-stack.ts';
 import { fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
-import { seedTenants, tenantContexts } from './tenant-seed-fixture.ts';
+import { encryption, seedTenants, tenantContexts } from './tenant-seed-fixture.ts';
+import { gogo, organization } from '../contracts/fixtures.ts';
 
 const generation = 1;
 const providerInstance = 'cognee-f05';
 const endpointId = 'cognee-f05-gate';
 const nativeAudience = 'fastapi-users:auth';
+// The protected artifact the registered chunk cites (decision 4): the seed document's exact UTF-8 bytes in the company
+// Brain, linked to the D1 document the reader holds ACLs for. The span offsets of the exported chunk are byte offsets
+// into it, so the gateway's collector re-verifies the passage against GoGo's copy, never against provider text.
+export const f05SeedEvidenceId = 'f05-seed';
+const f05SeedOrigin = { kind: 'source', locator: f05SeedEvidenceId, sourceRevision: 'rev-1' } as const;
 
 function fixtureLogin(stack: F05Stack, user: string, max: number) {
   return postgresPool(`postgres://v2_${user}_fixture:v2-${user}-fixture@127.0.0.1:${stack.pgPort}/test`, max,
@@ -85,6 +93,8 @@ export function tapAdmissionTokens() {
  */
 export async function startF05Chain(t: TestContext, stack: F05Stack, admin: ConnectionPool, config: Readonly<{
   seed: NativeSeed; registered: F05Registration; openApi: string; servedOpenApi: unknown; imageDigest: string;
+  /** The UTF-8 text of the seed document the registered chunk came from (its sourceName). */
+  sourceText: string;
 }>) {
   const { seed, registered } = config;
   const directory = await mkdtemp('/tmp/v2-f05-chain-');
@@ -104,6 +114,25 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
   const contexts = tenantContexts();
   await seedTenants(admin, contexts);
   await withConnection(admin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton AND NOT restore_required'));
+  // The cited artifact: sealed with the company key, linked to D1 document `document` (source `source` rev-1).
+  const sourceBytes = Buffer.from(config.sourceText, 'utf8');
+  assert.equal(sha256(sourceBytes.subarray(registered.spanStart, registered.spanEnd)), registered.passageDigest,
+    'the registered span is the chunk passage inside the seed document bytes');
+  const seedRef = { evidenceId: f05SeedEvidenceId, revision: 1, digest: sha256(sourceBytes) };
+  const seedEvidence: ScopedEvidence = { scope: organization, brain: brainId, ref: seedRef };
+  await provision(admin, async sql => {
+    await sql.query('INSERT INTO v2.artifacts VALUES ($1,$2,$3,1,$4,$5,$6)', [scopeKey(organization), brainId, f05SeedEvidenceId,
+      seedRef.digest, await encryption.seal('company-key', sourceBytes, { scope: organization, brainId, reference: seedRef }),
+      'company-key']);
+    await sql.query(`INSERT INTO v2.artifact_documents VALUES ($1,$2,$3,1,$1,$2,'document','rev-1',$4,1)`,
+      [scopeKey(organization), brainId, f05SeedEvidenceId, artifactDigest]);
+  });
+  // The provenance the trusted route pins: the same observation the collector makes at citation time.
+  const artifactReader = new ArtifactEvidenceReader(encryption.open.bind(encryption));
+  const observation = await withConnection(admin, sql => artifactReader.observe({ context: contexts.company, sql, signal: t.signal,
+    binding: { path: { scope: gogo, goalId: 'f05-provenance' }, evidence: seedEvidence, origin: f05SeedOrigin,
+      adapterId: 'postgres-artifact', read: null, export: null } }));
+  const provenanceDigest = canonicalDigest({ ...observation, ref: seedRef, ownershipRoot: organization, brain: brainId });
   const bound = async (context: TenantContext) => {
     await provision(admin, sql => seedFixtureIdentity(sql, context));
     return resolveFixtureIdentity(admin, context, journal);
@@ -125,10 +154,12 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
   const pinned = route(generation, seed.datasetId, { providerInstance, endpointId, openApi: config.openApi,
     modes: ['CHUNKS', 'CHUNKS_LEXICAL'] });
   await d2.stage(db.owner, pinned, 0, command('f05-stage'));
-  await d2.register(registration(generation, seed.datasetId, 'factual_evidence', {
+  await d2.register({ ...registration(generation, seed.datasetId, 'factual_evidence', {
     passageDigest: registered.passageDigest, chunkId: registered.chunkId, providerDocumentId: registered.providerDocumentId,
     chunkIndex: registered.chunkIndex, spanStart: registered.spanStart, spanEnd: registered.spanEnd,
-  }), command('f05-register'));
+  }), evidenceId: f05SeedEvidenceId, evidenceDigest: seedRef.digest,
+  scopedEvidence: { scope: organization, brain: brainId, ref: seedRef }, provenanceDigest },
+  command('f05-register'));
   await d2.activate(generation, 0, command('f05-activate'));
   await provisionD2Logins(d2.inspect);
   const reader = await d2Readers(db, d2, generation)('', seed.nativeId);
@@ -312,8 +343,19 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
     return Date.now();
   }
 
+  /** The production broker as the credential provider's `present` (decision 4): ticket -> native JWT + forward handle. */
+  const brokerMaterial = async (raw: Uint8Array, invocationDigest: string, signal: AbortSignal) => {
+    const material = await broker.brokerFor(db.brainBroker, login, seed.nativeId)(null, raw, invocationDigest, signal);
+    return { jwt: material.jwt, handle: material.handle };
+  };
+
   return { db, journal, pinned, reader, inventory, authority, forward, dispatch, dispatchOnce, openResult, ledger, totals,
-    logins, sends, registered, revokeReaderCredential,
+    logins, sends, registered, revokeReaderCredential, seed, seedEvidence, seedOrigin: f05SeedOrigin, artifactReader,
+    brokerMaterial,
+    /** The native JWT of the most recent broker login (D = JWT exp cells). */
+    lastJwt: () => lastJwt,
+    /** Forgets the observed frame, so a cell that fails before handoff never reads the previous cell's frame. */
+    resetFrame() { captured = undefined; },
     receiver: () => receiver,
     /** The frame of the dispatch in flight (set at handoff, before R), for barrier cells that need its dispatch ID. */
     lastFrame: observedFrame,

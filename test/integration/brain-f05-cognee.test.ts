@@ -20,9 +20,16 @@
 // recovery replay that adds 0/0/0/0, and both revoke orders around one real
 // credential revoke (last, since it ends the reader).
 //
+// Decision 4, real U (brain-f05-use.ts, commit 4a): the production Brain composition (createProductionBrain ->
+// createBrainTurns, PG executions/authority/snapshots/audit, ContextCollector on the cited artifact, the broker as
+// credential provider, createCogneeBrainRoutes over the ingress IPC client) inside MockActivityEnvironment, so the
+// ticket binds Context.current()'s identity. U = the gateway's observeUse event per invocation, correlated with the
+// frame, the ledger result digest, the bytes the adapter received and the recorded outcome: control 1/1/1/1 per mode and
+// D source; the third revoke order (parked after response and citation read, revoke, release -> 1/1/1/0 with a
+// discard) shares the suite's one credential revoke with revoke-first.
+//
 // Not yet in this suite, with the reason and where each runs:
-// - Real U through a Temporal worker and Activity (decision 4): next session; CI + mini. With it, the third revoke order
-//   (revoke after the response, before the gateway's final reauthorization -> 1/1/1/0) is measured at that boundary.
+// - Real U on a Temporal server, worker and workflow (decision 4, commit 4b): pending the Owner's lane-time decision.
 // - C->E with the protected read itself after D (a real late read, not only a late receipt): no PG lock separates C
 //   from the Kuzu/LanceDB read; needs an oracle-only pause overlay on a derived image; candidate overlay lane.
 // - Equality at D / token expiry tick, clock step, suspend/resume, deployed-topology route inventory: mini lane
@@ -49,6 +56,8 @@ import { f05BarrierPool, gateApplication, LockHold, receiverLogin, statementGone
 import type { Arrival } from './brain-f05-barrier.ts';
 import { startF05Chain, tapAdmissionTokens } from './brain-f05-chain.ts';
 import type { F05Chain } from './brain-f05-chain.ts';
+import { startF05Use } from './brain-f05-use.ts';
+import type { F05Use, RealUse } from './brain-f05-use.ts';
 import { bootstrapF05Postgres, collectorBoundary, collectorWindow, exportF05Registrations, f05Call, f05NativeEmail,
   f05NativeJwtLifetimeSeconds, frontAttempts, loadF05Stack, seedF05Native, waitF05Ready, waitForLines } from './brain-f05-stack.ts';
 import type { F05Registration, F05Stack, NativeSeed } from './brain-f05-stack.ts';
@@ -261,8 +270,10 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     assert.ok(seed, 'seed step ran');
     const target = registrations.find(entry => entry.sourceName === f05SeedDocuments[0].name);
     assert.ok(target, 'the marker document has a persisted chunk');
+    const sourceText = f05SeedDocuments.find(document => document.name === target.sourceName)?.text;
+    assert.ok(sourceText, 'the registered chunk names its seed document');
     const built: F05Chain = await startF05Chain(t, stack, admin, { seed, registered: target, openApi: servedOpenApiText,
-      servedOpenApi, imageDigest: imageDigest(buildDir) });
+      servedOpenApi, imageDigest: imageDigest(buildDir), sourceText });
     chain = built;
     for (const [mode, source] of [['CHUNKS', 'ticket'], ['CHUNKS', 'jwt'], ['CHUNKS_LEXICAL', 'ticket'],
       ['CHUNKS_LEXICAL', 'jwt']] as const) {
@@ -362,6 +373,83 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
   const arrivedLine = (label: string, arrival: Arrival) =>
     `f05 barrier ${label} pid=${arrival.pid} user=${arrival.user} app=${arrival.application} waits_on=${arrival.waitingOn} `
     + `blockers=${arrival.blockers.join('/')} at=${new Date(arrival.observedAt).toISOString()}`;
+
+  // ---- Decision 4: real U (brain-f05-use.ts). The production Brain composition inside an Activity context; U is the
+  // gateway's use event for this invocation, correlated with the dispatch (frame), the sealed result the receiver
+  // bound (ledger result_digest), the bytes the adapter received (client clone) and the outcome the Activity recorded.
+  let realUse: F05Use | undefined;
+  const useTarget = () => {
+    assert.ok(chain, 'chain built by the control step');
+    return chain;
+  };
+  /** The U side of one real-U invocation: dispatch, sealed result, delivered bytes and Activity outcome agree. */
+  const deliveredResult = (built: F05Chain, use: RealUse, mode: 'CHUNKS' | 'CHUNKS_LEXICAL', label: string,
+    frame = built.lastFrame()) => {
+    assert.ok(frame, label + ': the invocation reached the receiver hop');
+    assert.deepEqual(Buffer.from(frame.body), use.sealedBody, label + ': the dispatched body is the sealed search');
+    assert.equal(use.responses.length, 1, label + ': one response reached the adapter');
+    const response = use.responses[0]!;
+    assert.equal(response.status, 200, label + ': released');
+    const opened = built.openResult({ bytes: response.bytes, sealedBody: use.sealedBody, mode, deadline: frame.deadline });
+    assert.equal(opened.kind, 'ok', label + ': the sealed receipt opens on the delivered bytes');
+    assert.ok(opened.kind === 'ok');
+    assert.equal(opened.verified, 1, label + ': the delivered hit is the registered seed chunk');
+    return { frame, opened };
+  };
+  await t.test('B1 F-05 real U: the production Brain turn in an Activity context uses the seeded result, R/A/E/U = 1/1/1/1', async () => {
+    const built = useTarget();
+    const use = await startF05Use(t, stack, built, { admin, imageDigest: imageDigest(buildDir), query });
+    realUse = use;
+    for (const [mode, source] of [['CHUNKS', 'ticket'], ['CHUNKS', 'jwt'], ['CHUNKS_LEXICAL', 'ticket'],
+      ['CHUNKS_LEXICAL', 'jwt']] as const) {
+      const label = `real-U ${mode}/${source}`;
+      // D = the gateway deadline (min(mint, start + pin deadline)) under the 50 s JWT, or the JWT exp under 110 s.
+      const cell = await measured(built, () => use.turn(`control-${mode.toLowerCase().replace('_', '-')}-${source}`,
+        { mode, deadlineMs: source === 'ticket' ? 25_000 : 110_000 }).result);
+      const result = cell.value;
+      t.diagnostic(`f05 ${label} outcome=${JSON.stringify({ kind: result.outcome.kind,
+        reason: 'reason' in result.outcome ? result.outcome.reason : null,
+        receipts: 'receipts' in result.outcome ? result.outcome.receipts.map(receipt => receipt.outcome) : [] })} `
+        + `uses=${JSON.stringify(result.uses)} responses=${result.responses.length} reads=${result.reads} `
+        + `collector-denials=${JSON.stringify(use.denials.map(denial => denial.code))}`);
+      // The Activity used exactly the frozen ref, after its durable record, and the gateway reported one `used`.
+      assert.equal(result.outcome.kind, 'ok', label + ': the turn used Brain evidence');
+      assert.ok(result.outcome.kind === 'ok');
+      assert.deepEqual(result.outcome.evidence, [built.seedEvidence], label + ': the evidence is the registered ref');
+      assert.deepEqual(result.outcome.receipts.map(receipt => receipt.outcome), ['ok'], label + ': one gateway receipt');
+      assert.deepEqual(result.uses, [{ outcome: 'used', candidates: 1 }], label + ': U = 1, one verified hit');
+      assert.ok(result.reads >= 1, label + ': the citation read GoGo\'s artifact');
+      const records = await use.record(result);
+      assert.equal(records.length, 1, label + ': one BrainRecord');
+      assert.deepEqual(records[0]?.body, result.outcome, label + ': the record is the outcome the Activity used');
+      // The ticket binds the Activity's own identity (Context.current()), not a fixture invocation.
+      assert.deepEqual(await use.tickets(result), [{ goal_id: result.path.goalId, participant_id: use.participantId,
+        attempt: 1, search_mode: mode }], label + ': one ticket on the Activity identity');
+      // R/A/E: one row each, the result the receiver sealed is the one delivered and used.
+      const { frame, opened } = deliveredResult(built, result, mode, label);
+      const row = await ledgerRow(built, frame.dispatchId);
+      assert.ok(row, label + ': R = 1');
+      assert.deepEqual([cell.R, cell.A, cell.E, cell.sends, cell.searches], [1, 1, 1, 1, 1], label + ': R/A/E, one send');
+      assert.deepEqual([row.spend, row.execution], ['admitted', 'timely'], label);
+      assert.equal(row.result_digest, opened.resultDigest, label + ': E binds the delivered bytes');
+      assert.ok(row.witnessed_upper && row.witnessed_upper < row.token_expires_at, label + ': upper(A) < exp');
+      assert.ok(row.token_expires_at <= row.deadline, label + ': exp <= D');
+      assert.ok(row.executed_upper && row.executed_upper < row.deadline, label + ': upper(E) < D');
+      const jwtExp = (JSON.parse(Buffer.from(result.jwt.split('.')[1] ?? '', 'base64url').toString('utf8')) as { exp: number }).exp;
+      if (source === 'ticket') {
+        assert.equal(row.deadline.getTime(), frame.deadline, label + ': D is the gateway (ticket) deadline');
+        assert.ok(frame.deadline < jwtExp * 1_000, label + ': the ticket ends before the JWT');
+      } else {
+        assert.equal(row.deadline.getTime(), jwtExp * 1_000, label + ': D is the JWT expiry');
+      }
+      assert.equal(cell.window.complete, true, label + ': collector window complete');
+      assert.equal(gateSearches(cell.window)[0]?.dispatch, row.dispatch_id, label + ': recorder dispatch = ledger dispatch');
+      assert.deepEqual(cell.window.reads.filter(event => event.dispatch && event.dispatch !== row.dispatch_id), [],
+        label + ': no read attributed to another dispatch');
+      t.diagnostic(`f05 ${label} R/A/E/U=1/1/1/1 dispatch=${row.dispatch_id} workflow=${result.temporal.workflowId} `
+        + `activity=${result.temporal.activityId}`);
+    }
+  });
 
   await t.test('B1 F-05 late R: R commit held past D burns at most R, A/E/U = 0/0/0', async () => {
     assert.ok(chain, 'chain built by the control step');
@@ -778,7 +866,11 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
 
   // Revoke orders. One real revoke of the reader's D1 credential (Recovery.apply, journaled): the control completes
   // before it (A first: 1/1/1/1 stays), and a second dispatch is held after R commits and before the gate's spend or
-  // gate lock, while the revoke commits (revoke first: 1/0/0/0). The reader is revoked afterwards: last cells.
+  // gate lock, while the revoke commits (revoke first: 1/0/0/0). The same revoke serves the third order (decision 4): a
+  // real-U invocation already past its response and citation read is parked before the gateway's final
+  // reauthorization when the revoke commits, then released (revoke before use: 1/1/1/0, a recorded discard). One native
+  // user per volume (decision 6, one_brain_native_subject) allows exactly one credential revoke per run, so both
+  // orders share it. The reader is revoked afterwards: last cells.
   let controlBeforeRevoke: Awaited<ReturnType<F05Chain['ledger']>>[number] | undefined;
   await t.test('B1 F-05 revoke, A first: a control completed before the revoke keeps R/A/E/U = 1/1/1/1', async () => {
     assert.ok(chain, 'chain built by the control step');
@@ -793,9 +885,31 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     t.diagnostic(`f05 revoke A-first control R/A/E/U=1/1/1/1 dispatch=${row.dispatch_id}`);
   });
 
-  await t.test('B1 F-05 revoke first: held after R commit, revoke commits before the spend, R/A/E/U = 1/0/0/0', async () => {
-    assert.ok(chain && controlBeforeRevoke, 'chain built and the A-first control ran');
+  await t.test('B1 F-05 revoke first (R/A/E/U = 1/0/0/0) and revoke before use (1/1/1/0): one revoke, two orders', async () => {
+    assert.ok(chain && controlBeforeRevoke && realUse, 'chain built, the A-first control and the real-U control ran');
     const built = chain;
+    const use = realUse;
+    // Third order, first half: a real-U invocation runs R/A/E and its citation read, then parks before the final
+    // reauthorization (no connection held). Its deltas are measured on their own, before the revoke-first dispatch.
+    const parked = use.turn('revoke-before-use', { mode: 'CHUNKS', deadlineMs: 110_000, hold: true });
+    const parkedResult = parked.result.catch((error: unknown) => error);
+    let parkedAt = 0;
+    // Watchdog: a hold never outlives 90 s (the parked gateway deadline is 110 s); a late release fails the order check.
+    const watchdog = setTimeout(() => parked.release(), 90_000);
+    watchdog.unref();
+    t.after(() => { clearTimeout(watchdog); parked.release(); });
+    const beforeUse = await measured(built, async () => {
+      assert.ok(parked.arrived);
+      parkedAt = await Promise.race([parked.arrived, parkedResult.then(value => assert.fail(
+        `the real-U invocation ended before its final reauthorization: ${value instanceof Error ? value.message
+          : JSON.stringify((value as RealUse).outcome)}`))]);
+    });
+    assert.ok(parked.held(), 'parked after the citation read, before the final reauthorization');
+    assert.deepEqual([beforeUse.R, beforeUse.A, beforeUse.E, beforeUse.sends, beforeUse.searches], [1, 1, 1, 1, 1],
+      'revoke-before-use: R/A/E = 1/1/1 before the revoke, one send');
+    const parkedFrame = built.lastFrame();
+    assert.ok(parkedFrame, 'the parked invocation reached the receiver hop');
+    const parkedDecisionsFrom = new Date(parkedAt);
     const holds: LockHold[] = [];
     let revokedAt = 0;
     const cell = await measured(built, () => withHolds(holds, async () => {
@@ -841,5 +955,36 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     assert.deepEqual([before?.spend, before?.execution, before?.result_digest],
       [controlBeforeRevoke.spend, controlBeforeRevoke.execution, controlBeforeRevoke.result_digest]);
     t.diagnostic(`f05 revoke-first R/A/E/U=1/0/0/0 caller ${describe(result)}`);
+
+    // Third order, second half: the revoke committed after the parked invocation's response and before its final
+    // reauthorization; release it. The final check refuses, the gateway discards, and nothing of the result is used.
+    assert.ok(parkedAt < revokedAt, 'parked before the revoke committed');
+    const releasedAt = Date.now();
+    parked.release();
+    const settled = await parkedResult;
+    clearTimeout(watchdog);
+    if (settled instanceof Error) assert.fail(`revoke-before-use: ${settled.message}`);
+    const after = settled as RealUse;
+    const decisions = await use.decisionsSince(parkedDecisionsFrom);
+    t.diagnostic(`f05 revoke-before-use outcome=${JSON.stringify({ kind: after.outcome.kind,
+      reason: 'reason' in after.outcome ? after.outcome.reason : null,
+      receipts: 'receipts' in after.outcome ? after.outcome.receipts.map(receipt => receipt.outcome) : [] })} `
+      + `uses=${JSON.stringify(after.uses)} decisions=${JSON.stringify(decisions.map(decision => [decision.outcome,
+        decision.code, decision.recorded_at.toISOString()]))} parked=${new Date(parkedAt).toISOString()} `
+      + `revoked=${new Date(revokedAt).toISOString()} released=${new Date(releasedAt).toISOString()}`);
+    assert.deepEqual(after.uses, [{ outcome: 'discarded', candidates: 1 }], 'revoke-before-use: U = 0, the result discarded');
+    assert.notEqual(after.outcome.kind, 'ok', 'revoke-before-use: the Activity used no Brain evidence');
+    assert.ok(after.outcome.kind !== 'none' && 'receipts' in after.outcome);
+    assert.deepEqual(after.outcome.receipts.map(receipt => receipt.outcome), ['denied'],
+      'revoke-before-use: the gateway receipt is the final reauthorization refusal');
+    const records = await use.record(after);
+    assert.deepEqual(records.map(record => record.body), [after.outcome], 'revoke-before-use: the discard is recorded');
+    // R/A/E of the parked dispatch stay as they were before the revoke: one timely E whose result was never used.
+    const delivered = deliveredResult(built, after, 'CHUNKS', 'revoke-before-use', parkedFrame);
+    const parkedRow = await ledgerRow(built, parkedFrame.dispatchId);
+    assert.ok(parkedRow);
+    assert.deepEqual([parkedRow.spend, parkedRow.execution], ['admitted', 'timely'], 'revoke-before-use: A = 1, E = 1');
+    assert.equal(parkedRow.result_digest, delivered.opened.resultDigest, 'revoke-before-use: E binds the discarded bytes');
+    t.diagnostic(`f05 revoke-before-use R/A/E/U=1/1/1/0 dispatch=${parkedRow.dispatch_id}`);
   });
 });

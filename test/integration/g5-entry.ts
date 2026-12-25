@@ -34,7 +34,7 @@ import { g5WorkerSpkiDigest, requireG5WorkerKeyPin } from '../../src/persistence
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate, PolicyProofDenied, PrincipalBroker } from '../../src/persistence/policy.ts';
-import { ConnectionBroker, migrate, migrationsFrom, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { ConnectionBroker, migrate, migrations, migrationsFrom, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
 import { authenticate, gogo, grant, grantAuthority, grantRef, hash, model, organization, owner, ownerGrant, planAuthority, productB, run as fixtureRun, start, task, worker, workspace } from '../contracts/fixtures.ts';
@@ -413,11 +413,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     await migrate(admin);
     const currentHistory = (await history()).rows;
     assertMigrationUpgrade(withRequestIdentity, currentHistory, migrationsFrom('0065_run_checkpoints.sql'));
-    assert.deepEqual(currentHistory.slice(-10).map(row => row.name),
-      ['0091_pilot_telegram_binding.sql', '0092_telegram_transition_checkpoint.sql', '0093_g5_owner_recovery.sql',
-        '0094_g5_pre_publish_release.sql', '0095_g5_same_deployment_caller_reissue.sql', '0096_telegram_review_feedback.sql',
-        '0097_telegram_catalog_read.sql', '0098_telegram_outbox.sql', '0099_telegram_intake_route.sql',
-        '0100_telegram_intake_goal.sql']);
+    // The upgraded history ends with the registry head, whatever migration is newest: a hand-kept tail went stale
+    // with every new migration (#576).
+    assert.deepEqual(currentHistory.slice(-10).map(row => row.name), migrations.slice(-10));
     assert.deepEqual((await withConnection(admin, sql => sql.query(`SELECT pg_get_userbyid(proowner) AS owner,
       has_schema_privilege('v2_policy','v2','CREATE') AS can_create FROM pg_proc
       WHERE oid='v2.release_stopped_claim(text,jsonb,v2.digest,v2.digest)'::regprocedure`))).rows,

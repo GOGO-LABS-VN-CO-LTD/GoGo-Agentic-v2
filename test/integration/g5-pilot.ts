@@ -256,8 +256,15 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.deepEqual((await state()).rows, gate.rows);
   assert.deepEqual(await readFile(config.custody.witness), witness);
   assert.equal((await stat(log)).ino, inode);
+  // 19 NOLOGIN groups from deploy/g5/bootstrap.sql; #576 B1 added v2_brain_receiver and v2_brain_gate. Like
+  // v2_brain_broker/v2_brain_ingress they are granted to no bootstrap login and not to v2_owner (count below).
   assert.equal((await inspect(`SELECT count(*)::int AS n FROM pg_roles
-    WHERE left(rolname,3)='v2_' AND NOT rolcanlogin`)).rows[0]?.n, 17);
+    WHERE left(rolname,3)='v2_' AND NOT rolcanlogin`)).rows[0]?.n, 19);
+  assert.deepEqual((await inspect(`SELECT r.rolname, count(m.member)::int AS members FROM pg_roles r
+    LEFT JOIN pg_auth_members m ON m.roleid=r.oid WHERE r.rolname IN ('v2_brain_receiver','v2_brain_gate')
+    GROUP BY r.rolname, r.rolcanlogin, r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb
+    HAVING NOT (r.rolcanlogin OR r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb)
+    ORDER BY r.rolname`)).rows, [{ rolname: 'v2_brain_gate', members: 0 }, { rolname: 'v2_brain_receiver', members: 0 }]);
   assert.equal((await inspect(`SELECT count(*)::int AS n FROM pg_auth_members
     WHERE member='v2_owner'::regrole`)).rows[0]?.n, 8);
   assert.deepEqual((await inspect(`SELECT r.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.roleid

@@ -2011,7 +2011,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
           dispatchClock,
           dispatch, claimPool: brainClaim, denials: db.journal, inventoryDigest: inventory,
           endpoints: [endpointPin], now: () => now,
-          prepare: () => Promise.resolve({ close() {}, async handoff(_bearer, _body, signal, deadline) {
+          prepare: () => Promise.resolve({ close() {}, async handoff(_frame, signal, deadline) {
             passedDeadline = deadline;
             queued++;
             await Promise.resolve();

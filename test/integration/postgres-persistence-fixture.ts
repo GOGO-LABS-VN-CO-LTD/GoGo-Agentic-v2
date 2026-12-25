@@ -60,7 +60,7 @@ export async function persistencePools(t: TestContext, { container, active }: Aw
     await pg17Gate.end();
   }
 
-  function databaseUri(db: string, user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', applicationName?: string) {
+  function databaseUri(db: string, user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_receiver' | 'brain_gate' | 'brain_inventory_verifier', applicationName?: string) {
     const url = new URL(containerUri);
     url.pathname = '/' + db;
     if (user) {
@@ -70,7 +70,7 @@ export async function persistencePools(t: TestContext, { container, active }: Aw
     if (applicationName) url.searchParams.set('application_name', applicationName);
     return url.toString();
   }
-  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', max = 1, applicationName?: string,
+  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_receiver' | 'brain_gate' | 'brain_inventory_verifier', max = 1, applicationName?: string,
     options?: Parameters<typeof postgresPool>[2]) {
     const label = `${db}/${user ?? 'admin'}${applicationName ? `/${applicationName}` : ''}`;
     try {

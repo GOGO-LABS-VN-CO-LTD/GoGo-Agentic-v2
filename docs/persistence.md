@@ -175,6 +175,18 @@ claim in the same transaction. The new function compares the ticket login with t
 and holds a matching roster row share lock through claim commit. The 0035 and 0036 bytes stay pinned.
 Owner and CODEOWNER sign the exact 0037 bytes, upgrade, and privilege evidence.
 
+**0111 · Receiver reservation and admission ledger (#576 B1, ADR 0006 option a).** Provision
+`v2_brain_receiver` and `v2_brain_gate` before the migration, as `NOLOGIN NOSUPERUSER NOBYPASSRLS` roles
+without other memberships (`deploy/g5/bootstrap.sql` lists them). Each deployment gets one receiver login
+and one backend-gate login, each inheriting only its role, registered in `v2.brain_read_service_logins`.
+The receiver login executes only `reserve_brain_receiver` (R) and `brain_receiver_mint_window`; the gate
+login executes only `spend_brain_admission` (A), `witness_brain_admission`, `check_brain_execution` (C)
+and `finish_brain_execution` (E receipt). Both read `read_brain_dispatch_ledger`, which never re-mints or
+re-runs. Every writer takes the 0037 order: recovery gate share lock, issuance keys, re-read of the current
+binding. The ingress gains `lock_brain_forward_v2`, which also returns the registry incarnation carried in
+the receiver frame. No table stores a query, handle, bearer, token or response. The 0035–0037 bytes stay
+pinned. The factory stays `refuse-to-arm`; no deployment serves search on this ledger before B3.
+
 **D2b-2 · Prepared dispatch (CI only).** The Testcontainers PostgreSQL 17 suite starts with
 `max_prepared_transactions=8` and verifies the version, capacity, and pinned image reference.
 Claim commits on its own pool before dispatch takes the recovery gate share lock and three

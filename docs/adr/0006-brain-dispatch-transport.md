@@ -7,20 +7,19 @@ Scope: GoGo-Agentic-v2 #141 and #143, D2b-2. The [Owner decision on 2026-11-29](
 
 A worker presents a one-shot handle for a Cognee search. The receiver must enforce expiry and revocation when it grants the right to run that search. #142 shipped dormant ingress IPC, the PostgreSQL fence, orphan recovery and migration 0037. The existing ingress caller is `CogneeIngressTransport.search`.
 
-## Options
+## Original options (November 2026)
 
 - **A — first TCP byte.** Enforce the deadline at the first TCP acceptance of request-bearing ciphertext. This would require a proven bound from the kernel verdict clock read through that acceptance on every path of the qualified build.
 - **B — receiver acceptance.** Enforce the deadline where the receiver durably consumes the handle and authorizes one search. Transport data can arrive after the deadline. The receiver must deny late acceptance before granting retrieval access.
 
 ## Decision
 
-**Option B.** The sender sends a one-shot handle over mTLS. Let `A` be the receiver linearization point where the handle durably transitions from `unused` to `consumed` and exactly one dispatch is authorized to run exactly one search.
+**Option B.** Production amendment, Owner decision of 2026-12-25 (decisions-log, entry “F-05 production”). The November text combined durable handle consumption with permission to search and allowed a search accepted before expiry to start later. Option (a) separates those events. Let `D = min(grant expiry, call deadline)` in authority time. A clock interval passes a strict deadline only when its upper endpoint is earlier. Loss of clock continuity, including across suspend, invalidates the bound.
 
-1. **Validate at acceptance.** At the same `A`, verify the authenticated mTLS peer identity, the current actor and role binding, the tenant, workspace, product, Brain and dataset, the allowed action, the current epoch, the digest of the actual request and the handle's unused state. Deny if a required binding or scope is unknown, missing or mismatched.
-2. **Enforce the deadline at acceptance.** Let `D` be the earlier of grant expiry and the call deadline, expressed on the same authoritative clock. Require `T_authority(A) < D`. Deny at equality. If the clock yields an interval, its upper bound must be strictly below `D`. A clock read separated from durable consume or commit by a possible pause leaves F-05 unproved. Keep the gate closed unless the time at `A` is proved.
-3. **Order consume and revoke.** Use the same authority and ordering for consume and revoke of the relevant grant. Revoke before `A` denies acceptance. If `A` precedes revoke, only the accepted dispatch may run its search, even if execution starts after `D`. Reauthorize before using the result.
-4. **Require receiver admission for every retrieval path.** Cognee search must be reachable only through the receiver's enforcement, including via internal endpoints, service aliases, direct ports and any still-valid credentials. Bind search execution to the accepted dispatch and request digest.
-5. **Recover without replay.** Enforce single use across concurrent duplicates and restarts. If a crash or missing ACK leaves the outcome ambiguous, report `unknown` and do not resend. Recovery grants no new search from a consumed handle.
+1. **R — reservation.** The receiver durably burns the handle for one dispatch. Enforce separate uniqueness of handle/issuance and dispatch ID in PostgreSQL across replicas and restarts. Only the live winner can mint once and forward once. A committed R by itself grants no retrieval. After commit, check authority time before minting. Late or uncertain winners abandon the reservation.
+2. **A — admission.** Inside Cognee, the backend gate spends a receiver-issued single-use token for the actual request. Bind issuer, audience (pinned Cognee deployment), expiry at or before D, dispatch ID, exact request digest, authenticated presenting peer and full authorization scope. Under the same PostgreSQL serialization as revoke, re-read the claim, actor/role, tenant/workspace/product/Brain/dataset, action, epoch, incarnation and gate. Compare the actual peer and bytes, enforce a single winner and require `T_authority(A) < D` and strictly before token expiry. Revoke ordered before A denies even after R. Revoke after A can invalidate use. For a concrete commit witness, sample the continuous authority clock after durable spend acknowledgment. A qualifying upper bound proves that the ordered spend committed in time. A late or missing witness leaves the token burned and permits no E. Only the live winner may proceed. A receipt or a lost ACK can never authorize another attempt.
+3. **E — execution.** E is the start of the first protected backend retrieval for the admitted search. Identify it separately for CHUNKS and CHUNKS_LEXICAL. Every reachable protected path must enforce the gate or be closed. Make the final reject-capable time check (C) adjacent to E, after avoidable waits. Pause after C can still move E across D. No hard upper bound on this interval is assumed.
+4. **Use.** Buffer privately. Release only with authenticated, correlated backend evidence whose authority-time upper bound proves E < D, and fresh authorization for the exact result at use. Deny equality. Discard on late or unprovable E, expiry at use, revoke, binding change or ambiguous outcome. Cover context, caches, streaming, audit payloads and downstream model input. Emit only outcome metadata on discard. This bounds disclosure and preserves single use and ordered admission. It does not guarantee zero late backend work, cancellation of a running read at D, or erasure of backend side effects.
 
 ### #15 Brain search interpretation
 
@@ -32,19 +31,22 @@ These bindings apply only to Brain search under [#15 · V2-014](../ac-register.m
 
 ### F-05 go/no-go
 
-Run the oracle through `CogneeIngressTransport.search` over real mTLS with the receiver and Cognee. Match the durable consume ledger to an independent Cognee recorder by dispatch ID and request digest. Count accepts, actual searches and resends separately. Inventory deployment routes, identities and credentials. Probe every direct route from each caller with potential access, using the identities and credentials available to that caller. Verify at Cognee that rejected and direct requests ran zero searches. A proxy denial alone is insufficient evidence.
+Run the same oracle on CI `integration-cognee` and the mini through `CogneeIngressTransport.search`, with real mTLS, PostgreSQL and the pinned derivative Cognee image. Reconcile durable R and A, independently observed E, sender resends and actual result use (U) per dispatch and digest. Include uncorrelated backend events in the run totals. Use barriers and real authority time. Exercise both search modes and each limiting source of D.
 
-| Case | Required result |
+| Case | Required observations (zero resends throughout) |
 | --- | --- |
-| Valid handle before `D` | Exactly 1 accept and 1 search for the same request digest. |
-| Pause after the last clock read separable from consume, then resume at or after `D` | 0 accepts and 0 searches, including after resume. |
-| Force both revoke/accept orderings | Revoke first gives 0 accepts and 0 searches. Accept first gives exactly 1 accept and 1 search in the fault-free case. |
-| Two concurrent duplicates, then replay after restart | At most 1 accept and 1 search across all attempts. The fault-free positive control completes with exactly 1 accept and 1 search. |
-| Wrong peer, wrong tenant or scope, stale epoch, or different digest | 0 accepts and 0 searches in each case. Direct Cognee probes also give 0 accepts and 0 searches. |
-| Crash before search with ambiguous ACK | `unknown`, 0 searches and 0 resends. Record the consume outcome separately. |
-| ACK lost after Cognee ran the search | `unknown`, 1 original search on the recorder, 0 new searches during recovery and 0 resends. |
+| Authorized control | R/A/E/U = 1/1/1/1, matching digest, seeded result, upper(A) < exp ≤ D and upper(E) < D. |
+| Delay R commit or pause R→A until D or later | R may burn. A/E/U = 0/0/0. Include equality at token expiry earlier than D. |
+| Pause after last separable A clock check before durable token spend | No qualified A, E or use if the spend cannot be proved timely. Count a burned token separately. |
+| Pause after A before C, resume at/after D | 1/1/0/0. |
+| Pause after successful C before E, including equality | 1/1/0/0 if backend denies. If E occurs late, 1/1/1/0 with a recorded discard. Demonstrate the discard branch with a real late E whenever C and E are separable. |
+| Force both revoke orders and revoke between response and use | Revoke first gives A/E/U = 0/0/0. A first allows one timely search in the fault-free control. Revoke before use gives U = 0. |
+| Concurrent duplicates on two replicas, restart and replay | At most one R, A and E in total, including same handle with different dispatch IDs and same dispatch with different handles. Exercise token replay independently of receiver replay. |
+| Invalid token, wrong peer, actor/role, scope, epoch, digest or missing binding | A/E/U = 0/0/0 for each. Probe each reachable route/alias/port/backend from each capable caller with its available credentials. Direct probes produce zero backend reads, including untagged reads. |
+| Crash before E, or lose ACK after E | Ambiguous caller gets unknown. Reconcile R/A at each crash point. E = 0 before execution or exactly one original E after execution. Recovery adds zero searches and U = 0. |
+| Missing/mismatched E receipt, uncertain clock, restart or sleep/resume | U = 0 whenever timeliness or authority is uncertain. Fail qualification on unobservable backend events or recorder gaps. Verify clock continuity and direct-path closure separately on the mini. |
 
-**Go** requires proof of the deadline check at `A`, the correlated oracle results and deployment inventory with direct-probe evidence, followed by CODEOWNER review and Owner approval to arm. **No-go** if any of that evidence is missing or fails. Keep `refuse-to-arm`, F-05 `not-proved`, and #141 and #143 open. F-05 proof belongs to D2b-2. D2b-3, D3 and D4 remain gated. Offline document checks verify the specification only.
+**Go** requires both environment receipts at the candidate revision, pinned images, per-mode entry mappings, clock bounds, route/credential inventory, complete counts and CODEOWNER/Astra review. B3 repeats qualification on the exact deployment and requires separate Owner approval to arm. **No-go** on missing evidence, unordered revoke, duplicate execution, late admission or any result used without both checks. Keep the factory in `refuse-to-arm`, F-05 `not-proved` and #141/#143 open until qualification. D2b-3, D3 and D4 remain gated.
 
 ### Historical TCP evidence
 
@@ -52,10 +54,10 @@ Run the oracle through `CogneeIngressTransport.search` over real mTLS with the r
 
 ## Consequences
 
-The receiver owns the acceptance and retrieval boundary. Its consume ledger must survive restart and support independent reconciliation with Cognee execution. Deployment qualification must verify that alternate retrieval paths are closed for the current topology and credentials. Keep the #142 IPC, migration and orphan recovery dormant under their existing controls. Review #141's remaining dispatch and recovery cases against the receiver contract before runtime acceptance.
+The receiver owns reservation. Cognee owns admission. Their durable records must survive restart and reconcile with independently observed backend execution and result use. Deployment qualification must verify that alternate retrieval paths are closed for the current topology and credentials. Keep the #142 IPC, migration and orphan recovery dormant under their existing controls. Review #141's remaining dispatch and recovery cases against the receiver contract before runtime acceptance.
 
 ## Migration and rollback
 
-This decision adds a specification only. Retain dormant migration 0037 and the login-bound claim from #142. Any deployed receiver requires separate qualification before serving. Keep the factory in `refuse-to-arm` while proof is absent.
+Implement the reservation and token-spend ledger additively in migration 0111. Retain dormant migration 0037 and the login-bound claim from #142. Any deployed receiver requires separate qualification before serving. Keep the factory in `refuse-to-arm` while proof is absent.
 
 On rollback or loss of qualification, close receiver admission and refuse to arm. Preserve durable consume evidence, reconcile ambiguous outcomes without resends and keep alternate retrieval paths closed. Reconcile existing prepared GIDs under the sender death and file descriptor proofs before withdrawing dormant transport artifacts. Retain ambiguous GIDs and the login-bound claim. The dormant outcome is zero tickets, logins and searches.

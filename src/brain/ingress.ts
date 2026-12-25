@@ -10,6 +10,8 @@ import type { BrainWorkerBinding } from './credential-broker.ts';
 import type { DispatchSender } from './dispatch-recovery.ts';
 import { UnknownDispatchOutcome } from './prepared-dispatch.ts';
 import type { PreparedDispatch } from './prepared-dispatch.ts';
+import { searchBodyBytes } from './receiver-wire.ts';
+import type { ReceiverFrame } from './receiver-wire.ts';
 
 const Search = z.strictObject({
   datasetIds: z.tuple([z.uuid()]), searchType: z.enum(['CHUNKS','CHUNKS_LEXICAL']),
@@ -44,7 +46,8 @@ export type PreparedBrainForward = {
   // on cancellation, check the absolute deadline at the actual write, and disarm on full handoff.
   // A timeout failure from this method certifies that zero bytes were handed off. Never redirect, retry, or resend.
   // The handoff signal fences the write. The signal from prepare governs the response lifetime.
-  handoff(bearer: string, body: string, signal: AbortSignal, expiresAt: number, clock: DispatchClockSample): Promise<{ response: Promise<Response> }>;
+  // #576 B1: the frame carries the capability, claim, stable dispatch ID, incarnation, D, bearer and exact body bytes.
+  handoff(frame: ReceiverFrame, signal: AbortSignal, expiresAt: number, clock: DispatchClockSample): Promise<{ response: Promise<Response> }>;
   // Idempotent. Return only after all queued bytes and write capability are gone.
   close(): void;
 };
@@ -90,8 +93,13 @@ export function createBrainIngress(config: {
       const { workloadId, workerLogin } = peer;
       if (!id.safeParse(workloadId).success || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}$/.test(workerLogin)) throw new BrainIssuanceFailure('denied');
       const handleDigest = sha256(handle);
+      // Serialized exactly once. The receiver recomputes the request digest from these bytes.
+      const { datasetIds, searchType, queryText, topK } = request.body;
+      const body = searchBodyBytes({ datasetIds, searchType, queryText, topK });
+      // The claim's request ID is the stable dispatch ID for R, A and E.
+      const dispatchId = randomUUID();
       const binding = {
-        request_id: randomUUID(), invocation_digest: request.invocationDigest, correlation_id: request.correlationId,
+        request_id: dispatchId, invocation_digest: request.invocationDigest, correlation_id: request.correlationId,
         jwt_fingerprint: sha256(bearer.slice(7)), origin: request.origin, method: request.method, path: request.path,
         dataset_id: request.body.datasetIds[0], query_digest: sha256(request.body.queryText), search_mode: request.body.searchType,
         top_k: request.body.topK, deadline: new Date(request.deadline).toISOString(),
@@ -124,12 +132,14 @@ export function createBrainIngress(config: {
         call.throwIfAborted();
         const beforeMs = dispatchClock.nowMs();
         const { rows } = await sql.query(`WITH locked AS MATERIALIZED (
-          SELECT v2.lock_brain_forward($1,$2,jsonb_populate_record(NULL::v2.brain_forward_request,$3)) AS expires_at
-        ) SELECT expires_at, floor(extract(epoch FROM expires_at - clock_timestamp()) * 1000000)::text AS remaining_us
+          SELECT * FROM v2.lock_brain_forward_v2($1,$2,jsonb_populate_record(NULL::v2.brain_forward_request,$3))
+        ) SELECT expires_at, registry_incarnation::text AS incarnation,
+          floor(extract(epoch FROM expires_at - clock_timestamp()) * 1000000)::text AS remaining_us
           FROM locked`, [claim.claim_id, sha256(rawNonce), { ...binding, head }]);
         const afterMs = dispatchClock.nowMs();
         rawNonce.fill(0);
-        if (rows[0]?.expires_at === null) throw new BrainIssuanceFailure('denied');
+        if (rows.length !== 1 || rows[0]?.expires_at === null) throw new BrainIssuanceFailure('denied');
+        const incarnation = BigInt(z.string().regex(/^[1-9][0-9]{0,15}$/).parse(rows[0]?.incarnation));
         const expiresAt = Math.min(z.date().parse(rows[0]?.expires_at).getTime(), request.deadline);
         const remainingMicros = Number(z.string().regex(/^-?[0-9]+$/).parse(rows[0]?.remaining_us));
         if (!Number.isSafeInteger(remainingMicros)) throw new BrainIssuanceFailure('unavailable');
@@ -144,10 +154,9 @@ export function createBrainIngress(config: {
           if (remaining <= 0) throw new BrainIssuanceFailure('timeout');
           const handoffSignal = AbortSignal.any([armSignal, AbortSignal.timeout(Math.min(remaining, 120_000))]);
           handoffSignal.throwIfAborted();
-          const { datasetIds, searchType, queryText, topK } = request.body;
           awaitingHandoff = true;
-          const sent = transport.handoff(bearer, JSON.stringify({ datasetIds, searchType, query: queryText, topK }),
-            handoffSignal, expiresAt, clock);
+          const sent = transport.handoff({ handle, claimId: claim.claim_id, dispatchId, incarnation,
+            deadline: expiresAt, bearer, body }, handoffSignal, expiresAt, clock);
           void sent.then(({ response }) => response.catch(() => undefined), () => undefined);
           try {
             const handedOff = await untilAborted(sent, handoffSignal);

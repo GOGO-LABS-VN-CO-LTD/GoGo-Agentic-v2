@@ -61,7 +61,8 @@ type Mode = 'CHUNKS' | 'CHUNKS_LEXICAL';
 export type RealUse = Readonly<{
   outcome: BrainTurnOutcome;
   uses: readonly Parameters<UseObserver>[0][];
-  responses: readonly { status: number; bytes: Buffer }[];
+  /** What the ingress client returned to the adapter, with the gateway deadline the adapter sealed the search under. */
+  responses: readonly { status: number; bytes: Buffer; deadline: number }[];
   sealedBody: Buffer;
   temporal: Readonly<{ workflowId: string; runId: string; activityId: string; attempt: number }>;
   path: GoalPath;
@@ -166,13 +167,14 @@ export async function startF05Use(t: TestContext, stack: F05Stack, chain: F05Cha
   });
   t.after(() => listener.close());
   const client = createBrainIngressClient({ ...pki.trust, ...pki.worker, path: socket, ingressUri: 'urn:gogo:ingress' });
-  let responses: { status: number; bytes: Buffer }[] = [];
+  let responses: { status: number; bytes: Buffer; deadline: number }[] = [];
   const transport: CogneeIngressTransport = {
     openApi: (endpoint, signal) => client.openApi(endpoint, signal),
     async search(request, handle, bearer, signal) {
       const response = await client.search(request, handle, bearer, signal);
       // A clone: the adapter reads the original stream; the oracle reads the same bytes.
-      responses.push({ status: response.status, bytes: Buffer.from(await response.clone().arrayBuffer()) });
+      responses.push({ status: response.status, bytes: Buffer.from(await response.clone().arrayBuffer()),
+        deadline: request.deadline });
       return response;
     },
   };

@@ -390,11 +390,11 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     assert.equal(use.responses.length, 1, label + ': one response reached the adapter');
     const response = use.responses[0]!;
     assert.equal(response.status, 200, label + ': released');
-    const opened = built.openResult({ bytes: response.bytes, sealedBody: use.sealedBody, mode, deadline: frame.deadline });
+    const opened = built.openResult({ bytes: response.bytes, sealedBody: use.sealedBody, mode, deadline: response.deadline });
     assert.equal(opened.kind, 'ok', label + ': the sealed receipt opens on the delivered bytes');
     assert.ok(opened.kind === 'ok');
     assert.equal(opened.verified, 1, label + ': the delivered hit is the registered seed chunk');
-    return { frame, opened };
+    return { frame, opened, deadline: response.deadline };
   };
   await t.test('B1 F-05 real U: the production Brain turn in an Activity context uses the seeded result, R/A/E/U = 1/1/1/1', async () => {
     const built = useTarget();
@@ -426,7 +426,7 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       assert.deepEqual(await use.tickets(result), [{ goal_id: result.path.goalId, participant_id: use.participantId,
         attempt: 1, search_mode: mode }], label + ': one ticket on the Activity identity');
       // R/A/E: one row each, the result the receiver sealed is the one delivered and used.
-      const { frame, opened } = deliveredResult(built, result, mode, label);
+      const { frame, opened, deadline } = deliveredResult(built, result, mode, label);
       const row = await ledgerRow(built, frame.dispatchId);
       assert.ok(row, label + ': R = 1');
       assert.deepEqual([cell.R, cell.A, cell.E, cell.sends, cell.searches], [1, 1, 1, 1, 1], label + ': R/A/E, one send');
@@ -437,8 +437,8 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       assert.ok(row.executed_upper && row.executed_upper < row.deadline, label + ': upper(E) < D');
       const jwtExp = (JSON.parse(Buffer.from(result.jwt.split('.')[1] ?? '', 'base64url').toString('utf8')) as { exp: number }).exp;
       if (source === 'ticket') {
-        assert.equal(row.deadline.getTime(), frame.deadline, label + ': D is the gateway (ticket) deadline');
-        assert.ok(frame.deadline < jwtExp * 1_000, label + ': the ticket ends before the JWT');
+        assert.equal(row.deadline.getTime(), deadline, label + ': D is the gateway (ticket) deadline');
+        assert.ok(deadline < jwtExp * 1_000, label + ': the ticket ends before the JWT');
       } else {
         assert.equal(row.deadline.getTime(), jwtExp * 1_000, label + ': D is the JWT expiry');
       }
@@ -449,6 +449,24 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       t.diagnostic(`f05 ${label} R/A/E/U=1/1/1/1 dispatch=${row.dispatch_id} workflow=${result.temporal.workflowId} `
         + `activity=${result.temporal.activityId}`);
     }
+    // Hold rehearsal for the third revoke order: park before the final reauthorization, release without a revoke; the
+    // hold alone changes nothing (used, 1/1/1/1), so a discard in the revoke cell comes from the revoke.
+    const rehearsal = await measured(built, async () => {
+      const parkedTurn = use.turn('hold-rehearsal', { mode: 'CHUNKS', deadlineMs: 110_000, hold: true });
+      assert.ok(parkedTurn.arrived);
+      const settled = parkedTurn.result.catch((error: unknown) => error);
+      await Promise.race([parkedTurn.arrived, settled.then(value => assert.fail(`hold rehearsal ended before the hold: ${
+        value instanceof Error ? value.message : JSON.stringify((value as RealUse).outcome)}`))]);
+      assert.ok(parkedTurn.held(), 'hold rehearsal: parked after the citation read');
+      parkedTurn.release();
+      const value = await settled;
+      if (value instanceof Error) assert.fail(`hold rehearsal: ${value.message}`);
+      return value as RealUse;
+    });
+    t.diagnostic(`f05 real-U hold rehearsal outcome=${rehearsal.value.outcome.kind} uses=${JSON.stringify(rehearsal.value.uses)}`);
+    assert.equal(rehearsal.value.outcome.kind, 'ok', 'hold rehearsal: the turn used Brain evidence');
+    assert.deepEqual(rehearsal.value.uses, [{ outcome: 'used', candidates: 1 }], 'hold rehearsal: U = 1');
+    assert.deepEqual([rehearsal.R, rehearsal.A, rehearsal.E, rehearsal.sends], [1, 1, 1, 1], 'hold rehearsal: R/A/E, one send');
   });
 
   await t.test('B1 F-05 late R: R commit held past D burns at most R, A/E/U = 0/0/0', async () => {
@@ -885,31 +903,44 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     t.diagnostic(`f05 revoke A-first control R/A/E/U=1/1/1/1 dispatch=${row.dispatch_id}`);
   });
 
-  await t.test('B1 F-05 revoke first (R/A/E/U = 1/0/0/0) and revoke before use (1/1/1/0): one revoke, two orders', async () => {
-    assert.ok(chain && controlBeforeRevoke && realUse, 'chain built, the A-first control and the real-U control ran');
+  // Third order (decision 4): parked before the revoke-first dispatch, inside its own measured window. A parking failure
+  // is stored for the next cell and never fails revoke-first, whose one revoke both orders share.
+  type Parked = Readonly<{ turn: ReturnType<F05Use['turn']>; result: Promise<unknown>; at: number; frame: ReturnType<F05Chain['lastFrame']>;
+    deltas: Readonly<{ R: number; A: number; E: number; sends: number; searches: number }> }>;
+  let parked: Parked | undefined;
+  let parkFailure: unknown;
+  let revokeCommittedAt = 0;
+  await t.test('B1 F-05 revoke first: held after R commit, revoke commits before the spend, R/A/E/U = 1/0/0/0', async () => {
+    assert.ok(chain && controlBeforeRevoke, 'chain built and the A-first control ran');
     const built = chain;
-    const use = realUse;
-    // Third order, first half: a real-U invocation runs R/A/E and its citation read, then parks before the final
-    // reauthorization (no connection held). Its deltas are measured on their own, before the revoke-first dispatch.
-    const parked = use.turn('revoke-before-use', { mode: 'CHUNKS', deadlineMs: 110_000, hold: true });
-    const parkedResult = parked.result.catch((error: unknown) => error);
-    let parkedAt = 0;
-    // Watchdog: a hold never outlives 90 s (the parked gateway deadline is 110 s); a late release fails the order check.
-    const watchdog = setTimeout(() => parked.release(), 90_000);
-    watchdog.unref();
-    t.after(() => { clearTimeout(watchdog); parked.release(); });
-    const beforeUse = await measured(built, async () => {
-      assert.ok(parked.arrived);
-      parkedAt = await Promise.race([parked.arrived, parkedResult.then(value => assert.fail(
-        `the real-U invocation ended before its final reauthorization: ${value instanceof Error ? value.message
-          : JSON.stringify((value as RealUse).outcome)}`))]);
-    });
-    assert.ok(parked.held(), 'parked after the citation read, before the final reauthorization');
-    assert.deepEqual([beforeUse.R, beforeUse.A, beforeUse.E, beforeUse.sends, beforeUse.searches], [1, 1, 1, 1, 1],
-      'revoke-before-use: R/A/E = 1/1/1 before the revoke, one send');
-    const parkedFrame = built.lastFrame();
-    assert.ok(parkedFrame, 'the parked invocation reached the receiver hop');
-    const parkedDecisionsFrom = new Date(parkedAt);
+    if (realUse) {
+      const use = realUse;
+      try {
+        let turn: ReturnType<F05Use['turn']> | undefined;
+        let result: Promise<unknown> | undefined;
+        const window = await measured(built, async () => {
+          turn = use.turn('revoke-before-use', { mode: 'CHUNKS', deadlineMs: 110_000, hold: true });
+          const release = turn.release;
+          // Watchdog under the parked gateway deadline (110 s); a release before the revoke fails the next cell's checks.
+          const watchdog = setTimeout(release, 90_000);
+          watchdog.unref();
+          t.after(() => { clearTimeout(watchdog); release(); });
+          const settled = turn.result.catch((error: unknown) => error);
+          result = settled;
+          assert.ok(turn.arrived);
+          return Promise.race([turn.arrived, settled.then(value => assert.fail(
+            `the real-U invocation ended before its final reauthorization: ${value instanceof Error ? value.message
+              : JSON.stringify((value as RealUse).outcome)}`))]);
+        });
+        assert.ok(turn && result && turn.held(), 'parked after the citation read, before the final reauthorization');
+        parked = { turn, result, at: window.value, frame: built.lastFrame(),
+          deltas: { R: window.R, A: window.A, E: window.E, sends: window.sends, searches: window.searches } };
+      } catch (error) {
+        parkFailure = error;
+      }
+    } else {
+      parkFailure = new Error('the real-U control did not build the composition');
+    }
     const holds: LockHold[] = [];
     let revokedAt = 0;
     const cell = await measured(built, () => withHolds(holds, async () => {
@@ -936,6 +967,7 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       const atMint = await second.arrived({ user: receiverLogin, statement: 'brain_receiver_mint_window' });
       t.diagnostic(arrivedLine('revoke/mint-window', atMint));
       revokedAt = await built.revokeReaderCredential('f05-revoke-first');
+      revokeCommittedAt = revokedAt;
       const released = await second.release();
       const result = await pending;
       await statementGone(admin, { application: gateApplication, statement: 'spend_brain_admission' });
@@ -956,16 +988,30 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       [controlBeforeRevoke.spend, controlBeforeRevoke.execution, controlBeforeRevoke.result_digest]);
     t.diagnostic(`f05 revoke-first R/A/E/U=1/0/0/0 caller ${describe(result)}`);
 
+  });
+
+  // Third order: the real-U invocation parked in the cell above (after response and citation read, before the final
+  // reauthorization) is released after revoke-first's revoke committed. Expected 1/1/1/0 with a recorded discard.
+  await t.test('B1 F-05 revoke before use: the revoke commits before the final reauthorization, R/A/E/U = 1/1/1/0', async () => {
     // Third order, second half: the revoke committed after the parked invocation's response and before its final
     // reauthorization; release it. The final check refuses, the gateway discards, and nothing of the result is used.
+    assert.ok(chain && realUse, 'chain and real-U composition built');
+    const built = chain;
+    const use = realUse;
+    if (!parked) assert.fail(`revoke-before-use: not parked: ${parkFailure instanceof Error ? parkFailure.message : String(parkFailure)}`);
+    const { turn, at: parkedAt, frame: parkedFrame, deltas } = parked;
+    assert.deepEqual([deltas.R, deltas.A, deltas.E, deltas.sends, deltas.searches], [1, 1, 1, 1, 1],
+      'revoke-before-use: R/A/E = 1/1/1 before the revoke, one send');
+    assert.ok(parkedFrame, 'the parked invocation reached the receiver hop');
+    assert.ok(revokeCommittedAt > 0, 'revoke-first committed the revoke');
+    const revokedAt = revokeCommittedAt;
     assert.ok(parkedAt < revokedAt, 'parked before the revoke committed');
     const releasedAt = Date.now();
-    parked.release();
-    const settled = await parkedResult;
-    clearTimeout(watchdog);
+    turn.release();
+    const settled = await parked.result;
     if (settled instanceof Error) assert.fail(`revoke-before-use: ${settled.message}`);
     const after = settled as RealUse;
-    const decisions = await use.decisionsSince(parkedDecisionsFrom);
+    const decisions = await use.decisionsSince(new Date(parkedAt));
     t.diagnostic(`f05 revoke-before-use outcome=${JSON.stringify({ kind: after.outcome.kind,
       reason: 'reason' in after.outcome ? after.outcome.reason : null,
       receipts: 'receipts' in after.outcome ? after.outcome.receipts.map(receipt => receipt.outcome) : [] })} `

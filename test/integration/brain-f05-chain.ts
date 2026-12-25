@@ -35,7 +35,7 @@ import { artifactDigest, brainId, callerScopeId, commissionD2, companyScopeId, d
   environmentId, provisionD2Logins, reasonGrant, registration, route, signD2Inventory } from './brain-d2-fixture.ts';
 import type { D2FixtureDb, D2Search } from './brain-d2-fixture.ts';
 import type { F05Registration, F05Stack, NativeSeed } from './brain-f05-stack.ts';
-import { fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
+import { fixtureBroker, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { encryption, seedTenants, tenantContexts } from './tenant-seed-fixture.ts';
 import { gogo, organization } from '../contracts/fixtures.ts';
 
@@ -127,12 +127,6 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
     await sql.query(`INSERT INTO v2.artifact_documents VALUES ($1,$2,$3,1,$1,$2,'document','rev-1',$4,1)`,
       [scopeKey(organization), brainId, f05SeedEvidenceId, artifactDigest]);
   });
-  // The provenance the trusted route pins: the same observation the collector makes at citation time.
-  const artifactReader = new ArtifactEvidenceReader(encryption.open.bind(encryption));
-  const observation = await withConnection(admin, sql => artifactReader.observe({ context: contexts.company, sql, signal: t.signal,
-    binding: { path: { scope: gogo, goalId: 'f05-provenance' }, evidence: seedEvidence, origin: f05SeedOrigin,
-      adapterId: 'postgres-artifact', read: null, export: null } }));
-  const provenanceDigest = canonicalDigest({ ...observation, ref: seedRef, ownershipRoot: organization, brain: brainId });
   const bound = async (context: TenantContext) => {
     await provision(admin, sql => seedFixtureIdentity(sql, context));
     return resolveFixtureIdentity(admin, context, journal);
@@ -148,6 +142,15 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
     },
   };
   await provision(admin, sql => storeGrant(sql, reasonGrant(db.companyOwner, db.owner), db.companyOwner));
+
+  // The provenance the trusted route pins: the observation the collector makes at citation time, read in a bound
+  // session of the company Brain owner (v2.context_source_digest is policy-gated; an unbound read sees no document).
+  const artifactReader = new ArtifactEvidenceReader(encryption.open.bind(encryption));
+  const observation = await fixtureBroker(db.app, journal, true).run(db.companyOwner, { purpose: 'knowledge', action: 'read' },
+    sql => artifactReader.observe({ context: db.companyOwner, sql, signal: t.signal,
+      binding: { path: { scope: gogo, goalId: 'f05-provenance' }, evidence: seedEvidence, origin: f05SeedOrigin,
+        adapterId: 'postgres-artifact', read: null, export: null } }), t.signal);
+  const provenanceDigest = canonicalDigest({ ...observation, ref: seedRef, ownershipRoot: organization, brain: brainId });
 
   // D2: route over the real dataset and served OpenAPI, the exported chunk as the one registration, activation.
   const d2 = d2Registry(t, db, { endpoint: stack.frontOrigin, openApi: config.openApi });

@@ -7,7 +7,7 @@ import { integrationShards, v2UnitShards, verificationShard } from './ci-shards.
 import { policySchema, unitExpectation, type Policy } from './trusted-admission/contract.ts';
 import { observeSuite } from './trusted-admission/gate.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
-import { retiredCaseRules, retiredCasesForScripts } from './trusted-admission/retired-cases.ts';
+import { checkoutBans } from './trusted-admission/retirement.ts';
 import { pilotCasesForGate } from './trusted-admission/temporal-pilot.ts';
 
 type Gate = Extract<Policy['roster'][number], { kind: 'tap' }>;
@@ -39,7 +39,7 @@ function directNames(lines: readonly string[], title: string): { names: string[]
   return inside ? { names, failed } : undefined;
 }
 
-/** `retiredCases`: names of a protected retirement the measured command no longer runs (retired-cases.ts). */
+/** `retiredCases`: standing bans of the retirement ledger for this slot (retirement.ts). */
 export function slotReport(gate: Gate, tap: string, retiredCases?: readonly string[]): SlotReport {
   const lines = tap.split(/\r?\n/u);
   const report: SlotReport = { slot: gate.slot, minimum: gate.minimum, observed: undefined, failed: undefined,
@@ -193,9 +193,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.error('Usage: slot-report.ts [<slot> <tap-log>]  (no arguments: registry consistency check)');
     process.exit(2);
   }
-  // Only a slot with a protected retirement rule reads the measured checkout's package.json.
-  const retiredCases = retiredCaseRules.some(rule => rule.slot === gate.slot) ? retiredCasesForScripts(gate,
-    (JSON.parse(readFileSync('package.json', 'utf8')) as { scripts: Record<string, unknown> }).scripts) : undefined;
+  // #578: the standing bans of the measured checkout's ledger (CI runs from its root), as TA binds them.
+  const retiredCases = checkoutBans(process.cwd(), gate.slot);
   const report = slotReport(gate, readFileSync(file, 'utf8'), retiredCases);
   console.log(JSON.stringify(report, null, 2));
   // Owner 2026-12-10: the minimum covers every observed case. A pending raise fails like a lost case.

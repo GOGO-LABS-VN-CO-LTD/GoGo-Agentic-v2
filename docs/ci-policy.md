@@ -48,7 +48,18 @@ is a P2 objective and does not gate merge. Future timeout increases require Owne
   minimum, remove a protected name or raise a timeout to get green. Fix the cause or ask the Owner.
 - **A slot minimum equals its real case count** (Owner 2026-12-10, #426). A PR that adds an
   integration case raises that slot's minimum in `tools/trusted-admission/policy.json` and
-  `tools/ci-shards.ts` in the same PR (and adds a new pilot case to the protected list); never lower it.
+  `tools/ci-shards.ts` in the same PR (and adds a new pilot case to the protected list); never lower it,
+  except through the standing retirement rule below.
+- **Retiring tests of deleted code** (Owner 2026-12-25, #578). A PR that deletes whole V2 unit test files
+  (`test:v2:a` / `test:v2:b`) together with a `src/` or `tools/` module they import for a value may lower
+  that slot's minimum by exactly the cases those files report. Conditions: the module is gone (not moved,
+  not left as a directory), the slot command only drops those files, the protected
+  `tools/trusted-admission/case-inventory.json` lists the same file blob with no skip/TODO and no protected
+  case, and skip expectations do not change. Run
+  `node --import tsx tools/trusted-admission/retire-ledger.ts <base sha>` after committing the deletions
+  and commit the ledger it writes (`retired-cases.json`, append-only). Retired names stay banned in that
+  slot for every later PR. When the inventory entry is stale (the file changed since it was measured),
+  land a PR that runs `node --import tsx tools/trusted-admission/case-inventory.ts` first.
 - **Register migrations with the generator** (#424): `npm run migrations:add -- <file>`; `npm run check`
   runs `check:migrations`.
 - **Seed through production code.** New integration fixtures call the real command or CLI path;

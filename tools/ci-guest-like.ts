@@ -5,13 +5,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { v2UnitShard, v2UnitShards, verificationShard } from './ci-shards.ts';
-import { gateCommand, hash, policyPath, policySchema, sha } from './trusted-admission/contract.ts';
+import { gateCommand, hash, policyPath, policySchema, sha, type Policy } from './trusted-admission/contract.ts';
 import { downloadMaxTime, downloadTimeout, hostTimeout, observeSuite,
   requireGuestImage, systemHost } from './trusted-admission/gate.ts';
 import { localImageHost } from './trusted-admission/guest-image/accept.ts';
-import { effectivePolicy, parsePolicyBlob } from './trusted-admission/effective-policy.ts';
+import { admittedPolicy, parsePolicyBlob } from './trusted-admission/effective-policy.ts';
 import { parseTree } from './trusted-admission/inspect.ts';
-import { provenRetirements } from './trusted-admission/retired-cases.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
 import { callerReissueBaseSha, needsCallerReissueBase, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot, temporalPilotCritiqueSlot,
   temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot } from './trusted-admission/temporal-pilot.ts';
@@ -367,22 +366,22 @@ function main(protectedPath: string, candidatePath: string, head: string) {
   const mergeBase = sha.parse(git(candidate, ['merge-base', '--all', protectedHead, head]));
   const policyEntry = (revision: string) => git(candidate, ['ls-tree', revision, '--', policyPath]);
   const proposal = policyEntry(head);
-  let fullRoster = activePolicy.roster;
+  // #578: the same resolver as TA, also when the policy is unchanged, so standing bans always bind.
+  const tree = (revision: string) => parseTree(execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', revision], {
+    cwd: candidate, env: gitEnv, maxBuffer: 64 * 1024 * 1024,
+  }));
+  const protectedTree = tree(protectedHead);
+  let proposed: Policy | undefined;
   if (proposal !== policyEntry(mergeBase)) {
     if (!proposal.startsWith('100644 blob ')) throw new Error('Admission policy must be a regular Git blob');
-    const blob = execFileSync('git', ['cat-file', 'blob', `${head}:${policyPath}`], {
-      cwd: candidate, env: gitEnv, maxBuffer: 64 * 1024 * 1024,
-    });
-    const proposedPolicy = parsePolicyBlob(blob);
-    // The protected tip is both the control revision and the target base here, as in the admission request.
-    const tree = (revision: string) => parseTree(execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', revision], {
+    proposed = parsePolicyBlob(execFileSync('git', ['cat-file', 'blob', `${head}:${policyPath}`], {
       cwd: candidate, env: gitEnv, maxBuffer: 64 * 1024 * 1024,
     }));
-    const protectedTree = tree(protectedHead);
-    const retired = provenRetirements({ control: protectedTree, base: protectedTree, mergeBase: tree(mergeBase), candidate: tree(head) },
-      oid => execFileSync('git', ['cat-file', 'blob', oid], { cwd: candidate, env: gitEnv, maxBuffer: 64 * 1024 * 1024 }));
-    fullRoster = effectivePolicy(activePolicy, proposedPolicy, retired).roster;
   }
+  // The protected tip is both the control revision and the target base here, as in the admission request.
+  const fullRoster = admittedPolicy({ control: protectedTree, base: protectedTree, mergeBase: tree(mergeBase), candidate: tree(head) },
+    oid => execFileSync('git', ['cat-file', 'blob', oid], { cwd: candidate, env: gitEnv, maxBuffer: 64 * 1024 * 1024 }),
+    activePolicy, proposed).roster;
   const lock = inputsSchema.parse(readJson(admission, 'guest-image/inputs.lock.json'));
   const nodeImage = lock.images.find(image => image.source === 'src/launcher/pins.ts NODE_BASE');
   if (!nodeImage?.ref.startsWith(`node:${lock.node.version.slice(1)}-alpine@sha256:`)) {

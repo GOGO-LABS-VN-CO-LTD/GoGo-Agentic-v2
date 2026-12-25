@@ -9,7 +9,6 @@ import { v2UnitShards } from '../../tools/ci-shards.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 import { executorRequest, failureReceiptSchema, hash, policyPath, policySchema, rosterDigest } from '../../tools/trusted-admission/contract.ts';
 import { runGuest } from '../../tools/trusted-admission/gate.ts';
-import { closedPortsRetirement } from '../../tools/trusted-admission/retired-cases.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
 
 const head = 'a'.repeat(40);
@@ -135,11 +134,13 @@ void test('GOGO-82 T5 runGuest boots a pinned standalone qcow2 with only the see
     counts: { directPassed: unit.minimum, skipped: unexpectedSkips, conditionalPassed: 0, failed: 0, todo: 0 },
   } });
 
-  // #578: the guest gate of the cut-over binds the retired names. The host parser rejects one that is still reported,
+  // #578: the guest gate of a retirement binds the retired names. The host parser rejects one that is still reported,
   // even when the B total is exactly the reduced minimum, and admits the same total without it.
-  const rule = closedPortsRetirement;
-  const activeB = policy.roster.find(gate => gate.slot === rule.slot);
+  const ruleSlot = 'integration-v2-unit-b';
+  const retiredNames = Array.from({ length: 7 }, (_, index) => `retired case ${index}`);
+  const activeB = policy.roster.find(gate => gate.slot === ruleSlot);
   assert.ok(activeB?.kind === 'tap' && activeB.skipped !== undefined && activeB.conditionalCases !== undefined);
+  const rule = { slot: ruleSlot, cases: retiredNames, to: activeB.minimum - 7 };
   const retiredB = { ...activeB, minimum: rule.to, retiredCases: [...rule.cases] };
   const cutPolicy = { ...policy, roster: policy.roster.map(gate => gate.slot === rule.slot ? retiredB : gate) };
   const cutRequest = executorRequest({ ...request.binding, pullRequest: 577, rosterDigest: rosterDigest(cutPolicy.roster) }, cutPolicy,

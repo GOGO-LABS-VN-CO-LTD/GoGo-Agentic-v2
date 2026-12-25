@@ -246,8 +246,9 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     } else if (claimedTurnTables.includes(table) && name === 'invocation_id') {
       row[name] = `tgp-invocation-${sha256(`invocation_id${scopeKey(scope)}${suffix}`)}`;
     } else if (key === 'telegram_planning_snapshots.commit_id') row[name] = 'a'.repeat(40);
-    else if (key === 'telegram_planning_snapshots.files') row[name] = [{}];
-    else if (key === 'telegram_planning_handoffs.critique_requests') row[name] = [];
+    // node-pg sends a JS array as a PostgreSQL array literal, never JSON: jsonb arrays go as JSON text.
+    else if (key === 'telegram_planning_snapshots.files') row[name] = JSON.stringify([{}]);
+    else if (key === 'telegram_planning_handoffs.critique_requests') row[name] = JSON.stringify([]);
     else if (key === 'telegram_planning_handoffs.candidate_revision') row[name] = 2;
     else if (key === 'telegram_planning_attempt_grants.revision') row[name] = 1;
     else if (key === 'telegram_planning_attempt_grants.revoke_epoch') row[name] = 0;

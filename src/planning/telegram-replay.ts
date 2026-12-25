@@ -1,12 +1,12 @@
 import { z } from 'zod';
-import { canonicalDigest } from '../contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import { requireContext, TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { deny, sameScope } from '../contracts/scope.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
 import { PolicyDenied } from '../persistence/policy.ts';
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
-import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
+import type { TelegramPollUpdate, TelegramReceivedUpdate } from '../persistence/telegram-poll.ts';
 import { telegramReviewCallbackData, telegramReviewReplay } from './review-ingress.ts';
 import type { OwnerReview, ReadLedgerPublication, ReviewFeedback } from './review-ingress.ts';
 import { canRoleHandle, renderTelegramHelp, renderTelegramTeam, telegramCommandCatalog, TelegramRoleCatalogSchema } from './telegram-help.ts';
@@ -28,6 +28,12 @@ const botOrigin = updateEnvelope.extend({
   callback_query: senderEnvelope.optional(),
   message: senderEnvelope.optional(),
 });
+// #356: a direct, non-command Topic reply to a message this bot sent. Only a prompt the bot recorded for this sender
+// gives it meaning; any other reply (including to the Topic's own service message) names no prompt.
+const promptReply = z.object({ message: directFeedbackMessage.extend({
+  text: z.string().trim().min(1).max(4096).refine(value => !value.startsWith('/')),
+  reply_to_message: z.object({ message_id: z.int().positive().max(Number.MAX_SAFE_INTEGER), from: sender }),
+}) });
 const update = z.union([
   z.object({ update_id: updateId, callback_query: z.object({
     from: sender, message: topic, data: z.string().min(1).max(64),
@@ -79,6 +85,20 @@ export class TelegramReplay {
     this.#catalog = source.catalog && roster ? { ...source.catalog, roster } : undefined;
   }
 
+  // #356: the decision input a fetched update can carry, read with the same schemas dispatch uses: a Topic callback,
+  // or a direct reply to a message from this bot. Anything else carries no Telegram decision.
+  received(envelope: unknown): TelegramReceivedUpdate | null {
+    const parsed = update.safeParse(envelope).data;
+    if (!parsed || parsed.from.is_bot) return null;
+    const route = { senderId: String(parsed.from.id), chatId: String(parsed.message.chat.id),
+      topicId: String(parsed.message.message_thread_id) };
+    if (parsed.callbackData !== null) return { ...route, kind: 'callback', dataDigest: sha256(parsed.callbackData) };
+    const reply = promptReply.safeParse(envelope).data?.message;
+    if (!reply || String(reply.reply_to_message.from.id) !== this.source.botId || !reply.reply_to_message.from.is_bot
+        || addressedCommand(parsed.text ?? '', this.source.botUsername)) return null;
+    return { ...route, kind: 'reply', replyTo: reply.reply_to_message.message_id, textDigest: sha256(reply.text) };
+  }
+
   async dispatch(envelope: unknown, poll?: TelegramPollUpdate) {
     const origin = botOrigin.safeParse(envelope).data;
     if ((origin?.callback_query ?? origin?.message)?.from.is_bot) return { ignored: 'bot_origin' } as const;
@@ -93,6 +113,12 @@ export class TelegramReplay {
     const addressed = text === null ? undefined : addressedCommand(text, this.source.botUsername);
     const command = addressed?.name;
     if (this.source.commands && (!command || !this.source.commands.includes(command))) return { ignored: 'rejected' } as const;
+    const reply = poll && !addressed && this.reviews.telegramDecisions.includes('request_changes')
+      ? promptReply.safeParse(envelope).data?.message : undefined;
+    if (reply && String(reply.reply_to_message.from.id) === this.source.botId && reply.reply_to_message.from.is_bot) {
+      return this.#promptReply(envelope, { from, message, updateId },
+        { replyTo: reply.reply_to_message.message_id, text: reply.text }, poll);
+    }
     const readCommand = command === 'status' || command === 'team' ? command : undefined;
     const subtype = command === 'goal-question' ? 'question' : command === 'goal-suggest-change' ? 'change_suggestion' : undefined;
     let feedback: ReviewFeedback | undefined;
@@ -183,5 +209,18 @@ export class TelegramReplay {
     const input = callbackData === null ? { command: '/goal-review' } : { callbackData };
     const gateway = { verify: () => Promise.resolve({ ...binding, input, updateId }) };
     return telegramReviewReplay(this.reviews, gateway, envelope, binding.binding && poll ? { ...poll, binding: binding.binding } : poll);
+  }
+
+  async #promptReply(envelope: unknown, update: { from: z.infer<typeof sender>; message: z.infer<typeof topic>; updateId: number },
+    input: { replyTo: number; text: string }, poll: TelegramPollUpdate | undefined) {
+    if (!poll) return deny('unsupported_telegram_replay_command');
+    const address = TelegramAddressSchema.safeParse({ botId: this.source.botId, userId: String(update.from.id),
+      chatId: String(update.message.chat.id), topicId: String(update.message.message_thread_id) });
+    if (!address.success) return { ignored: 'rejected' } as const;
+    const binding = await this.source.resolve(address.data);
+    if (!binding?.binding || !binding.context.telegram
+        || canonicalDigest(binding.context.telegram) !== canonicalDigest(address.data)) return { ignored: 'rejected' } as const;
+    const gateway = { verify: () => Promise.resolve({ ...binding, input, updateId: update.updateId }) };
+    return telegramReviewReplay(this.reviews, gateway, envelope, { ...poll, binding: binding.binding, replyTo: input.replyTo });
   }
 }

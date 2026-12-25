@@ -108,6 +108,10 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   telegram_polls: rule(rows([]), insert([]), update([])), telegram_updates: rule(rows([]), insert([])),
   // The matrix has no Telegram seat. Slot C exercises the owner-review Telegram insert.
   telegram_review_feedback: rule(rows(['command'], { roles: ['owner'], goalOwner: true }), insert([])),
+  // #356: a prompt row is written only by a Telegram poll click (inbox receipt + allow decision + current ticket).
+  telegram_change_prompts: rule(rows(['command'], { roles: ['owner'], goalOwner: true }), insert([])),
+  // #356 F-01: only the poll operator (worker channel, telegram-poll purpose, bot setting) reads or records a received update.
+  telegram_received_updates: rule(rows([]), insert([])),
   // Only the owner-review reset function writes this audit. v2_app has no direct table privileges.
   telegram_poll_resets: rule(none),
   // #355: v2_app reaches the Topic outbox only through route-fenced definer functions.

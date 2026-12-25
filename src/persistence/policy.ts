@@ -9,10 +9,10 @@ import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import {
   createOperationAuthorizer, decide, IdentityBindingSchema, OPERATION_REGISTRY, OperationSchema,
-  PolicyDecisionSchema, policyRequestFields, PolicyRequestSchema, RolePolicySchema,
+  PolicyDecisionSchema, policyRequestFields, PolicyRequestSchema, RolePolicySchema, TELEGRAM_RESPOND_OPERATION,
 } from '../contracts/policy.ts';
 import type {
-  AuthorizedOperation, Operation, OperationId, PolicyAuthority, PolicyBinding, PolicyDecision, PolicyRequest,
+  AuthorizedOperation, Operation, OperationId, PolicyAuthority, PolicyBinding, PolicyDecision, PolicyRequest, RegistryRow,
 } from '../contracts/policy.ts';
 import { DomainDenial, deny, id, ProductSchema, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
 import type { Product, Scope } from '../contracts/scope.ts';
@@ -26,7 +26,8 @@ import type { CredentialVerifier } from './principal-broker.ts';
 export { PrincipalBroker };
 export type { AuthenticatedIdentity, CredentialVerifier } from './principal-broker.ts';
 
-const operations = new Map<string, Operation>(OPERATION_REGISTRY.map(row => [row.operationId, OperationSchema.parse(row)]));
+const operationMap = (registry: readonly RegistryRow[]) =>
+  new Map<string, Operation>(registry.map(row => [row.operationId, OperationSchema.parse(row)]));
 const accessControl = { purpose: 'access-control', action: 'read' } as const;
 const operationName = PolicyRequestSchema.pick({ operation: true }).strip();
 type ReceiptBinding = Exclude<PolicyBinding, { kind: 'explain' | 'policy_mutation' }>;
@@ -43,7 +44,8 @@ export class PolicyDenied extends Error {
 }
 
 type BoundPrincipals = Pick<PrincipalBroker<never>,
-  'transactions' | 'join' | 'bind' | 'authority' | 'head' | 'recordDenial' | 'environmentId' | 'policyDigest'>;
+  'transactions' | 'join' | 'bind' | 'authority' | 'head' | 'recordDenial' | 'environmentId' | 'policyDigest'>
+  & Partial<Pick<PrincipalBroker<never>, 'registry'>>;
 
 const decisionBody = PolicyDecisionSchema.omit({ decisionId: true }).strip();
 
@@ -56,7 +58,7 @@ function refusal(decision: PolicyDecision, code: string): PolicyDecision {
   return reviseDecision(decision, 'deny', code);
 }
 
-type OperationFacts = Pick<PolicyAuthority, 'approval' | 'goalOwner' | 'workflowOrder' | 'handoffWait'> & {
+type OperationFacts = Pick<PolicyAuthority, 'approval' | 'goalOwner' | 'workflowOrder' | 'handoffWait' | 'telegramCallback'> & {
   approvalGrants?: PolicyAuthority['grants'];
 };
 type PolicyChecks = {
@@ -73,6 +75,12 @@ type PolicyChecks = {
 // A transaction-local domain proof can report a known refusal without treating I/O or SQL failures as denials.
 export class PolicyProofDenied extends Error {}
 
+// The received update a Telegram write's SQL allow rechecks, as the gate's evidence named it.
+function telegramUpdateRef(evidence: PolicyAuthority['telegramCallback']) {
+  return evidence ? { generation: evidence.generation, updateId: evidence.updateId, reviewId: evidence.reviewId,
+    kind: evidence.kind, textDigest: evidence.textDigest } : null;
+}
+
 export class PolicyGate {
   // Only decisions this gate rechecked in SQL and recorded in the work transaction can be minted, once each.
   readonly #recorded = new WeakMap<Readonly<PolicyDecision>, Sql>();
@@ -80,7 +88,16 @@ export class PolicyGate {
   readonly requireAuthorizedOperation: ReturnType<typeof createOperationAuthorizer>['requireAuthorizedOperation'] =
     this.#issuer.requireAuthorizedOperation;
 
-  constructor(private readonly principals: BoundPrincipals, private readonly signal: OperatorSignal = reportReceiptFailure) {}
+  readonly #operations: ReadonlyMap<string, Operation>;
+
+  constructor(private readonly principals: BoundPrincipals, private readonly signal: OperatorSignal = reportReceiptFailure) {
+    this.#operations = operationMap(principals.registry ?? OPERATION_REGISTRY);
+  }
+
+  // The registry row this gate's deployment decides the operation against.
+  operation(operationId: string): Operation | undefined {
+    return this.#operations.get(operationId);
+  }
 
   async authorize<Op extends OperationId, T>(
     context: TenantContext, request: PolicyRequest & { operation: Op }, binding: ReceiptBinding,
@@ -88,7 +105,7 @@ export class PolicyGate {
   ): Promise<T> {
     const parsed = PolicyRequestSchema.safeParse(request).data;
     const purpose = parsed?.purpose ?? accessControl.purpose;
-    const action = operations.get(operationName.safeParse(request).data?.operation ?? '')?.privilege === 'export' ? 'export' : 'read';
+    const action = this.#operations.get(operationName.safeParse(request).data?.operation ?? '')?.privilege === 'export' ? 'export' : 'read';
     return this.principals.transactions.run(context, { purpose, action }, async sql => {
       const decision = await this.authorizeIn(sql, context, request, binding, checks);
       return this.withAuthorizedIn(sql, request.operation, decision, token => {
@@ -130,7 +147,7 @@ export class PolicyGate {
     checks: PolicyChecks, record: boolean): Promise<Readonly<PolicyDecision>> {
     requireContext(context, context.principal.scope, context.scopeEpoch);
     const request = PolicyRequestSchema.safeParse(input).data;
-    const row = operations.get(operationName.safeParse(input).data?.operation ?? '');
+    const row = this.#operations.get(operationName.safeParse(input).data?.operation ?? '');
     const bound = tenantBinding(sql);
     let head: JournalHead;
     try {
@@ -152,9 +169,11 @@ export class PolicyGate {
       () => this.principals.recordDenial(context, head, decision, request?.correlationId ?? randomUUID(), this.signal));
 
     let decision = decide(context, input, authority, binding);
+    let telegramCallback: PolicyAuthority['telegramCallback'];
     // A target lookup is permitted only after the context, endpoint, role, purpose and scope checks passed.
     if (row && request && (decision.outcome === 'allow' || ['grant_invalid_or_expired', 'goal_owner_required',
-      'current_owner_approval_required', 'workflow_order_required', 'stale_handoff_recipient'].includes(decision.code))) {
+      'current_owner_approval_required', 'workflow_order_required', 'stale_handoff_recipient',
+      'telegram_callback_required'].includes(decision.code))) {
       if (row.grantSubject === 'caller' && request.grant) {
         const { grant, resource } = request;
         // SQL derives action and privilege from the operation, so a caller cannot read grants under a weaker privilege.
@@ -167,8 +186,8 @@ export class PolicyGate {
         decision = decide(context, input, authority, binding);
       }
       if (checks.load && (decision.outcome === 'allow' || ['goal_owner_required', 'current_owner_approval_required',
-        'workflow_order_required', 'stale_handoff_recipient'].includes(decision.code))) {
-        const { approvalGrants, approval, goalOwner, workflowOrder, handoffWait } = await checks.load(sql, request, {
+        'workflow_order_required', 'stale_handoff_recipient', 'telegram_callback_required'].includes(decision.code))) {
+        const { approvalGrants, approval, goalOwner, workflowOrder, handoffWait, telegramCallback: loadedCallback } = await checks.load(sql, request, {
           now: authority.now, epoch: { ...authority.epoch },
         }).catch((error: unknown) => {
           if (error instanceof PolicyProofDenied && id.safeParse(error.message).success) {
@@ -186,7 +205,8 @@ export class PolicyGate {
               ...approvalGrants.grants.filter(grant => !authority.grants.grants.some(existing => existing.grantId === grant.grantId))] }
             : approvalGrants;
         }
-        decision = decide(context, input, { ...authority, approval, goalOwner, workflowOrder, handoffWait }, binding);
+        telegramCallback = loadedCallback;
+        decision = decide(context, input, { ...authority, approval, goalOwner, workflowOrder, handoffWait, telegramCallback }, binding);
       }
     }
     if (decision.outcome !== 'allow') return reject(decision);
@@ -242,6 +262,16 @@ export class PolicyGate {
       } else if (row.operationId === 'telegram.command.goal-question' && decision.binding.kind === 'command') {
         await sql.query('SELECT v2.record_telegram_feedback_allow($1,$2,$3)', [
           receipt(decision, request.correlationId), decision.binding, grant,
+        ]);
+      } else if (row.operationId === 'telegram.command.goal-request-changes' && decision.binding.kind === 'command') {
+        // #356: a Request changes click terminates at its ForceReply prompt receipt.
+        // #356 F-01: SQL rechecks the received update and the action gate's allow the evidence names.
+        await sql.query('SELECT v2.record_telegram_prompt_allow($1,$2,$3,$4)', [
+          receipt(decision, request.correlationId), decision.binding, grant, telegramUpdateRef(telegramCallback),
+        ]);
+      } else if (row.operationId === TELEGRAM_RESPOND_OPERATION) {
+        await sql.query('SELECT v2.record_telegram_respond_allow($1,$2,$3,$4)', [
+          receipt(decision, request.correlationId), decision.binding, grant, telegramUpdateRef(telegramCallback),
         ]);
       } else {
         await sql.query('SELECT v2.record_policy_allow($1,$2,$3,$4,$5)', [
@@ -346,7 +376,7 @@ export class PolicyAdmin {
       const ready =
         (await sql.query('SELECT v2.policy_mutation_fence($1,$2) AS ready', [head.sequence, head.hash])).rows[0]?.ready === true;
       await this.principals.bind(sql, context, accessControl, head);
-      const authority = await this.principals.authority(sql, context, head, operations.get(request.operation));
+      const authority = await this.principals.authority(sql, context, head, operationMap(this.principals.registry ?? OPERATION_REGISTRY).get(request.operation));
       const decision = decide(context, request, authority, binding);
       const reject = (failure: PolicyDecision): never => rollbackWith(sql, new PolicyDenied(failure.decisionId, failure.code),
         () => this.principals.recordDenial(context, head, failure, request.correlationId, this.signal));
@@ -375,7 +405,7 @@ export class PolicyAdmin {
     const denial: Denial = { commandId: binding.commandId, scope: resource.scope, targetId: grant.grantId, kind: 'revoke_grant' };
     await this.recovery.apply(denial, async (sql, head) => {
       await this.principals.bind(sql, context, accessControl, head);
-      const authority = await this.principals.authority(sql, context, head, operations.get(request.operation));
+      const authority = await this.principals.authority(sql, context, head, operationMap(this.principals.registry ?? OPERATION_REGISTRY).get(request.operation));
       const reject = (failure: PolicyDecision): never => rollbackWith(sql, new PolicyDenied(failure.decisionId, failure.code),
         () => this.principals.recordDenial(context, head, failure, request.correlationId, this.signal));
       let decision = decide(context, request, authority, binding);

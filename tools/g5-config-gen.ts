@@ -5,7 +5,7 @@ import { z } from 'zod';
 import commissionTemplate from '../deploy/g5/templates/commission.json' with { type: 'json' };
 import doctorTemplate from '../deploy/g5/templates/doctor.json' with { type: 'json' };
 import { rolePolicyDigest } from '../src/contracts/policy.ts';
-import { pilotEnvironmentId as environmentId, pilotRolePolicy } from '../src/contracts/g5-pilot-policy.ts';
+import { PILOT_POLICY_PROFILES, pilotEnvironmentId as environmentId, pilotRolePolicy } from '../src/contracts/g5-pilot-policy.ts';
 import { id, revision } from '../src/contracts/scope.ts';
 import { encodeBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
 import { configSchema } from './g5-pilot.ts';
@@ -15,7 +15,7 @@ const absolutePath = z.string().refine(path => isAbsolute(path) && !path.include
 const identity = z.strictObject({ epoch: revision, sessionId: id, proofFile: absolutePath, publicKeyFile: absolutePath });
 const passwords = z.strictObject({ passwordFile: absolutePath, probePasswordFile: absolutePath });
 const decisionsSchema = z.strictObject({
-  policyProfile: z.enum(['telegram-v3', 'telegram-v4']).optional(),
+  policyProfile: z.enum(PILOT_POLICY_PROFILES).optional(),
   identities: z.strictObject({ owner: identity, worker: identity }),
   database: configSchema.shape.database.required()
     .and(z.record(z.string(), absolutePath)),

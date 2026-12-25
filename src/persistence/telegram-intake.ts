@@ -1,8 +1,10 @@
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
+import { GrantRefSchema } from '../contracts/expansion.ts';
 import { TelegramAddressSchema } from '../contracts/identity.ts';
-import type { Product } from '../contracts/scope.ts';
-import { id, ProductSchema } from '../contracts/scope.ts';
+import type { TelegramAddress } from '../contracts/identity.ts';
+import type { GoalPath, Product } from '../contracts/scope.ts';
+import { GoalPathSchema, id, ProductSchema } from '../contracts/scope.ts';
 import { requireTransaction, scopeKey } from './postgres.ts';
 import type { Sql } from './postgres.ts';
 
@@ -24,6 +26,13 @@ export function telegramIntakeRouteId(environmentId: string, scope: Product, bot
   return 'g5-telegram-intake-' + canonicalDigest({ environmentId, scope: scopeKey(scope), botId, chatId });
 }
 
+// #376 A2: one request per Topic, so the Topic names its Goal and request identity before either exists.
+export const telegramIntakeRequestNamespace = 'telegram-intake';
+export function telegramIntakeGoalPath(environmentId: string, route: TelegramIntakeRoute, topicId: string): GoalPath {
+  return GoalPathSchema.parse({ scope: route.scope,
+    goalId: 'tg-' + canonicalDigest({ environmentId, routeId: route.routeId, chatId: route.chatId, topicId }) });
+}
+
 const routeRow = z.object({
   route_id: id, owner_user_id: z.string(), repository: z.string(), base_ref: z.string(), allowed_paths: z.array(z.string()),
 });
@@ -42,8 +51,8 @@ export async function resolveTelegramIntakeRoute(sql: Sql, environmentId: string
     repository: row.repository, baseRef: row.base_ref, allowedPaths: row.allowed_paths });
 }
 
-// The intake lane runs only while no Goal-bound lane exists on this bot in any Product: both share one cursor,
-// and an update the intake lane rejects is gone for the bound lane.
+// The intake lane runs only while no other Goal-bound lane exists on this bot in any Product: both share one
+// cursor, and an update the intake lane rejects is gone for the bound lane. Its own intake Goals do not count.
 export async function telegramIntakeBotBound(sql: Sql, environmentId: string, botId: string) {
   requireTransaction(sql);
   const { rows } = await sql.query('SELECT v2.telegram_intake_bot_bound($1,$2) AS bound', [environmentId, botId]);
@@ -64,19 +73,23 @@ type TelegramIntakeClaim = z.infer<typeof replyState> | 'taken';
 // A replay can resume only the same route, update and message.
 export async function claimTelegramIntakeTopic(sql: Sql, environmentId: string, route: TelegramIntakeRoute,
   { topicId, generation, updateId, messageDigest }: { topicId: string; generation: string; updateId: number; messageDigest: string },
+  existingOnly = false,
 ): Promise<TelegramIntakeClaim> {
   requireTransaction(sql);
   const key = [environmentId, route.botId, route.chatId, topicId];
-  const inserted = await sql.query(`INSERT INTO v2.telegram_intake_topics
-    (environment_id,bot_id,chat_id,topic_id,scope_id,route_id,generation,update_id,message_digest)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING RETURNING 1 AS claimed`,
-  [...key, scopeKey(route.scope), route.routeId, generation, updateId, messageDigest]);
-  if (inserted.rowCount === 1) return 'pending';
-  const { rows } = await sql.query(`SELECT generation::text,update_id::text,message_digest,route_id,reply_state FROM v2.telegram_intake_topics
-    WHERE (environment_id,bot_id,chat_id,topic_id)=($1,$2,$3,$4)`, key);
+  const goalId = telegramIntakeGoalPath(environmentId, route, topicId).goalId;
+  if (!existingOnly) {
+    const inserted = await sql.query(`INSERT INTO v2.telegram_intake_topics
+      (environment_id,bot_id,chat_id,topic_id,scope_id,route_id,generation,update_id,message_digest,goal_id)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING RETURNING 1 AS claimed`,
+    [...key, scopeKey(route.scope), route.routeId, generation, updateId, messageDigest, goalId]);
+    if (inserted.rowCount === 1) return 'pending';
+  }
+  const { rows } = await sql.query(`SELECT generation::text,update_id::text,message_digest,route_id,goal_id,reply_state
+    FROM v2.telegram_intake_topics WHERE (environment_id,bot_id,chat_id,topic_id)=($1,$2,$3,$4)`, key);
   const prior = rows[0];
   // Invisible (another Product) or another message: the Topic is taken.
-  return prior && prior.generation === generation && prior.update_id === String(updateId)
+  return prior && prior.generation === generation && prior.update_id === String(updateId) && prior.goal_id === goalId
     && prior.route_id === route.routeId && prior.message_digest === messageDigest ? replyState.parse(prior.reply_state) : 'taken';
 }
 
@@ -86,5 +99,57 @@ export async function advanceTelegramIntakeReply(sql: Sql, environmentId: string
   const result = await sql.query(`UPDATE v2.telegram_intake_topics SET reply_state=$7
     WHERE (environment_id,route_id,topic_id,generation,update_id,reply_state)=($1,$2,$3,$4,$5,$6)`,
   [environmentId, route.routeId, topicId, generation, updateId, state === 'sending' ? 'pending' : 'sending', state]);
+  if (result.rowCount !== 1) throw new Error('telegram_reply_unconfirmed');
+}
+
+// The poll lane's view of an intake Goal's Topic binding, read under the bot fence that activations and
+// revocations also take. True only while the review-less binding of this exact Goal and Owner is active.
+export async function telegramIntakeGoalBound(sql: Sql, environmentId: string, route: TelegramIntakeRoute, topicId: string,
+  path: GoalPath) {
+  requireTransaction(sql);
+  const { rows } = await sql.query(`SELECT 1 AS bound FROM v2.telegram_bindings
+    WHERE (environment_id,bot_id,chat_id,topic_id,scope_id,goal_id)=($1,$2,$3,$4,$5,$6) AND active AND review_ref IS NULL
+      AND binding_id ~ '^g5-telegram-intake-goal-[0-9a-f]{64}$' AND allowed_user_ids = ARRAY[$7]::text[]`,
+  [environmentId, route.botId, route.chatId, topicId, scopeKey(path.scope), path.goalId, route.ownerUserId]);
+  return rows.length === 1;
+}
+
+// Runs in the Owner's create transaction. SQL resolves the claim, route and Owner identity; it returns no
+// grant unless all three name this session, Topic and Goal.
+export async function telegramIntakeCreateGrant(sql: Sql, path: GoalPath, address: TelegramAddress, policyId: string) {
+  requireTransaction(sql);
+  const { rows } = await sql.query('SELECT v2.telegram_intake_create_grant($1::jsonb,$2,$3,$4,$5) AS ref',
+    [JSON.stringify(path.scope), path.goalId, address.chatId, address.topicId, policyId]);
+  return GrantRefSchema.safeParse(rows[0]?.ref).data;
+}
+
+export async function bindTelegramIntakeGoal(sql: Sql, path: GoalPath, address: TelegramAddress) {
+  requireTransaction(sql);
+  const { rows } = await sql.query('SELECT v2.bind_telegram_intake_goal($1,$2,$3,$4) AS binding_id',
+    [scopeKey(path.scope), path.goalId, address.chatId, address.topicId]);
+  return id.parse(rows[0]?.binding_id);
+}
+
+const refusalPending = z.enum(['close_pending', 'closing', 'refusal_reply_pending', 'refusal_reply_sending']);
+export async function pendingTelegramRefusals(sql: Sql, environmentId: string, route: TelegramIntakeRoute) {
+  requireTransaction(sql);
+  const { rows } = await sql.query(`SELECT topic_id, generation::text, update_id::text, reply_state FROM v2.telegram_intake_topics
+    WHERE environment_id=$1 AND route_id=$2 AND reply_state IN ('close_pending','closing','refusal_reply_pending','refusal_reply_sending')
+    ORDER BY generation,update_id`, [environmentId, route.routeId]);
+  return z.array(z.object({ topic_id: z.string(), generation: z.string(), update_id: z.string(), reply_state: refusalPending })).parse(rows);
+}
+
+export async function telegramIntakeCanClose(sql: Sql, route: TelegramIntakeRoute, topicId: string) {
+  requireTransaction(sql);
+  const { rows } = await sql.query('SELECT v2.telegram_intake_can_close($1,$2) AS allowed', [route.routeId, topicId]);
+  return rows[0]?.allowed === true;
+}
+
+export async function advanceTelegramRefusal(sql: Sql, environmentId: string, route: TelegramIntakeRoute,
+  topicId: string, generation: string, updateId: string, from: string, to: string, closeResult?: string) {
+  requireTransaction(sql);
+  const result = await sql.query(`UPDATE v2.telegram_intake_topics SET reply_state=$7, close_result=COALESCE($8,close_result)
+    WHERE (environment_id,route_id,topic_id,generation,update_id,reply_state)=($1,$2,$3,$4,$5,$6)`,
+  [environmentId, route.routeId, topicId, generation, updateId, from, to, closeResult ?? null]);
   if (result.rowCount !== 1) throw new Error('telegram_reply_unconfirmed');
 }

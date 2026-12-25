@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { TelegramAddress } from '../contracts/identity.ts';
+import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
 import type { AuthenticatedIdentity } from '../persistence/principal-broker.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
@@ -41,6 +41,9 @@ export type TelegramOnceConfig = {
   grant: IngressPolicy['grant'];
   intake: GoalArtifactIntake;
   transportForBot(bot: ManagedTelegramBot): TelegramBotTransport;
+  // #376 A2: starts or resumes the Goal workflow after an intake create commits (GoalIngress.wake). Without
+  // it the Goal stays flush-eligible for a host that holds a Temporal client.
+  wake?(context: TenantContext, path: GoalPath): Promise<'sent' | 'pending' | 'closed'>;
 };
 
 let config: TelegramOnceConfig | undefined;

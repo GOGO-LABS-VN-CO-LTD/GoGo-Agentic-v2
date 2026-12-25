@@ -7,7 +7,7 @@ import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
 import { deny, GoalPathSchema, id, ProductSchema } from '../contracts/scope.ts';
-import { CommandSchema, goalKey, intakeCancelled, pilotRequestNamespace, readGoalHead, readGoalOwner, workflowKey } from '../persistence/commands.ts';
+import { CommandSchema, goalKey, intakeCancelled, pilotRequestNamespace, readGoalHead, readGoalOwner, reservedRequestNamespace, workflowKey } from '../persistence/commands.ts';
 import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import type { Commands } from '../persistence/commands.ts';
 import { goalResource, ingressRequest } from '../persistence/ingress-policy.ts';
@@ -131,7 +131,7 @@ export class GoalIngress {
     }
     if (argv[0] === 'create' && argv.length === 2) {
       const command = CommandSchema.parse(parseJson(argv[1]));
-      if (command.kind !== 'create_goal' || command.request?.requestNamespace === pilotRequestNamespace) {
+      if (command.kind !== 'create_goal' || (command.request && reservedRequestNamespace(command.request.requestNamespace))) {
         return deny('invalid_goal_cli_command');
       }
       writeLine(JSON.stringify(await this.submit(context, command)));

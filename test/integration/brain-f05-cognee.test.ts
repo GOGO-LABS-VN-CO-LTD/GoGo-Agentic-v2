@@ -8,12 +8,16 @@
 // chain: an acknowledged collector boundary after setup reads, the direct-route binding rejections at the gate
 // (A = 0 by ledger, E = 0 by recorder, one front attempt each) and the admin-listener search refusal.
 //
-// BLOCKED here, with the reason and where each runs once unblocked:
-// - Seeded search 1/1/1/1 per mode, late R/spend, revoke (three orders, role/scope/epoch/gate), A->C and C->E,
-//   reservation uniqueness and token race through the receiver, restart replay, crash before E and lost ACK after E,
-//   real U: every R needs a live 0037 claim, which needs the D1 tenants and the D2 registry route, worker login,
-//   inventory receipt and broker issuance on this compose PostgreSQL (postgres.test.ts seed and the
-//   brain-provider-registry.ts setup the D2 fixture does not yet cover). CI + mini once that setup is ported.
+// The seeded chain (brain-f05-chain.ts, decision 6 disposition: tenants via tenant-seed-fixture.ts, D2 via
+// brain-d2-fixture.ts) runs the decision 3 control per mode: R/A/E/U = 1/1/1/1 on the seed, strict bounds, one send.
+// U is measured at the adapter boundary (openSealedSearch + hit mapping onto the registered chunk).
+//
+// Not yet in this suite, with the reason and where each runs:
+// - Real U through a Temporal worker and Activity (decision 4): next commit on this chain; CI + mini.
+// - JWT-limited D for the control: Cognee's native JWT outlives any ticket; needs a shorter native token lifetime on
+//   the candidate configuration (never a clock or token change). BLOCKED; CI + mini once the knob is pinned.
+// - Late R/spend, revoke orders, A->C, C->E late E, two replicas/restart/replay, crash/lost ACK: need the
+//   arrived -> release barriers of decision 3 on this chain; next commits; CI + mini.
 // - Equality at D / token expiry tick, clock step, suspend/resume, deployed-topology route inventory: mini lane
 //   (brain-real) on the isolated deployment; CI only checks fail-closed on missing evidence.
 import assert from 'node:assert/strict';
@@ -33,9 +37,11 @@ import { sha256 } from '../../src/contracts/digests.ts';
 import { withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
+import { startF05Chain } from './brain-f05-chain.ts';
+import type { F05Chain } from './brain-f05-chain.ts';
 import { bootstrapF05Postgres, collectorBoundary, collectorWindow, exportF05Registrations, f05Call, f05NativeEmail,
   frontAttempts, loadF05Stack, seedF05Native, waitF05Ready, waitForLines } from './brain-f05-stack.ts';
-import type { F05Stack, NativeSeed } from './brain-f05-stack.ts';
+import type { F05Registration, F05Stack, NativeSeed } from './brain-f05-stack.ts';
 
 const optedIn = process.env.V2_COGNEE_IT === '1';
 // Short documents with passages that differ per tenant/dataset; positive and negative retrieval checks use them.
@@ -66,11 +72,14 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
   const front = (path: string, options: Parameters<typeof f05Call>[3] = {}) => f05Call(stack, stack.frontOrigin, path, options);
   let seed: NativeSeed | undefined;
   let servedOpenApi: unknown;
+  let servedOpenApiText = '';
+  let registrations: F05Registration[] = [];
 
   await t.test('B1 F-05 front routes the pinned SNI to the gate and refuses any other name', async () => {
     const openApi = await front('/openapi.json');
     assert.equal(openApi.status, 200);
-    servedOpenApi = JSON.parse(openApi.body.toString('utf8'));
+    servedOpenApiText = openApi.body.toString('utf8');
+    servedOpenApi = JSON.parse(servedOpenApiText);
     assert.ok((servedOpenApi as { paths?: Record<string, unknown> }).paths?.['/api/v1/users/me'], 'served OpenAPI has /users/me');
     await assert.rejects(front('/openapi.json', { servername: 'other.f05.internal' }), 'unknown SNI has no route');
     // The real ingress dialer: IP-dialled front origin, SNI and exact SAN from the pin (decision 2).
@@ -98,7 +107,7 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
 
   await t.test('B1 F-05 native user is registered once in a fresh volume and the seed registers from real cognify', async () => {
     seed = await seedF05Native(stack, 'f05-' + stack.runId, f05SeedDocuments);
-    const registrations = await exportF05Registrations(stack, seed);
+    registrations = await exportF05Registrations(stack, seed);
     for (const document of f05SeedDocuments) {
       assert.ok(registrations.some(entry => entry.sourceName === document.name), document.name);
     }
@@ -232,5 +241,54 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     assert.equal(window.entries.filter(event => event.listener === 'admin' && event.path === '/api/v1/search').length, 1);
     assert.deepEqual(window.reads, [], 'refused before the first protected read');
     t.diagnostic(`f05 admin-search status=${response.status} E=0`);
+  });
+  // Decision 3 control: one fresh invocation per mode through broker -> ingress -> receiver -> front -> gate -> Cognee.
+  // D is the ticket deadline here (Cognee's JWT outlives it); the JWT-limited source is BLOCKED (suite header).
+  await t.test('B1 F-05 seeded control: each mode runs R/A/E/U = 1/1/1/1 on the seed, once, inside D', async () => {
+    assert.ok(seed, 'seed step ran');
+    const target = registrations.find(entry => entry.sourceName === f05SeedDocuments[0].name);
+    assert.ok(target, 'the marker document has a persisted chunk');
+    const built: F05Chain = await startF05Chain(t, stack, admin, { seed, registered: target, openApi: servedOpenApiText,
+      servedOpenApi, imageDigest: imageDigest(buildDir) });
+    for (const mode of ['CHUNKS', 'CHUNKS_LEXICAL'] as const) {
+      const before = (await built.ledger()).length;
+      const sendsBefore = built.sends.count;
+      const loginsBefore = built.logins.count;
+      const boundary = await collectorBoundary(stack);
+      const result = await built.dispatchOnce('control-' + mode.toLowerCase(), { mode, topK: 1,
+        query: 'harbour ferry for tenant gogo sails at nine' });
+      assert.equal(result.status, 200, mode + ': released');
+      // U at the adapter boundary: the receipt binds the bytes, and the one hit is the registered seed passage.
+      const opened = built.openResult(result);
+      assert.equal(opened.kind, 'ok', mode + ': sealed receipt opens');
+      assert.ok(opened.kind === 'ok');
+      assert.equal(opened.datasetId, seed.datasetId);
+      assert.equal(opened.verified, 1, mode + ': exactly the seeded chunk');
+      // R/A/E from the ledger: one row each for this dispatch, admitted and timely, bounds strict.
+      const rows = await built.ledger();
+      assert.equal(rows.length, before + 1, mode + ': R = 1');
+      const row = rows.at(-1)!;
+      assert.equal(row.spend, 'admitted', mode + ': A = 1');
+      assert.equal(row.execution, 'timely', mode + ': E = 1');
+      assert.equal(row.result_digest, opened.resultDigest, mode + ': E binds the released bytes');
+      assert.ok(row.witnessed_upper && row.witnessed_upper < row.token_expires_at, mode + ': upper(A) < exp');
+      assert.ok(row.token_expires_at <= row.deadline, mode + ': exp <= D');
+      assert.ok(row.executed_upper && row.executed_upper < row.deadline, mode + ': upper(E) < D');
+      assert.equal(row.deadline.getTime(), result.deadline, mode + ': D is the ticket deadline');
+      // Zero resend: one prepared send, one search request at the gate, every correlated read on this dispatch.
+      assert.equal(built.sends.count - sendsBefore, 1, mode + ': one send');
+      await collectorBoundary(stack);
+      const window = collectorWindow(stack, boundary);
+      assert.equal(window.complete, true, mode + ': collector window complete');
+      const searches = window.entries.filter(event => event.listener === 'gate' && event.path === '/api/v1/search');
+      assert.equal(searches.length, 1, mode + ': one search reached Cognee');
+      assert.equal(searches[0]?.dispatch, row.dispatch_id, mode + ': recorder dispatch = ledger dispatch');
+      assert.equal(window.entries.filter(event => event.listener === 'gate' && event.path === '/api/v1/auth/login').length,
+        built.logins.count - loginsBefore, mode + ': one native login per broker call');
+      assert.ok(window.reads.length > 0, mode + ': the search read the dataset');
+      assert.deepEqual(window.reads.filter(event => event.dispatch && event.dispatch !== row.dispatch_id), [],
+        mode + ': no read attributed to another dispatch');
+      t.diagnostic(`f05 control ${mode} R/A/E/U=1/1/1/1 reads=${window.reads.length} dispatch=${row.dispatch_id}`);
+    }
   });
 });

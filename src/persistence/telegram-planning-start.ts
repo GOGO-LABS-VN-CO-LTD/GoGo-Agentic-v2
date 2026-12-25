@@ -4,8 +4,8 @@ import { GrantSchema, ToolManifestSchema } from '../contracts/expansion.ts';
 import type { Grant } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { requireContext } from '../contracts/identity.ts';
-import { deny, digest, DomainDenial, id, ProductSchema } from '../contracts/scope.ts';
-import type { PlanPath } from '../contracts/scope.ts';
+import { deny, digest, DomainDenial, EvidenceRefSchema, id, ProductSchema } from '../contracts/scope.ts';
+import type { EvidenceRef, PlanPath } from '../contracts/scope.ts';
 import { UsageInvocationSchema, UsageLedgerRecordSchema } from '../contracts/usage.ts';
 import type { UsageInvocation } from '../contracts/usage.ts';
 import type { ArtifactEncryption } from './brain.ts';
@@ -208,13 +208,11 @@ export class ClaimedPlanningStore {
     const invocation = UsageInvocationSchema.parse(snapshot.invocation);
     if (canonicalDigest(invocation) !== canonicalDigest(this.turn.invocation)) return deny('claimed_turn_binding');
     if (absent === 'absent' || snapshot.dispatch_state === 'absent') {
-      const expected = { ...settlement(invocation, { ...lost, raw: { source: 'unavailable', reason: 'not_reported' } }), outcome: 'failed' as const };
-      await this.#run(async sql => {
-        const row = await this.#row(sql);
-        if (!row?.settlement) await appendUsage(sql, expected, claimedPlanPath(this.turn));
-      });
-      return { usage: expected, output: null, outputDigest: canonicalDigest(null), observationDigest: null, author: undefined };
+      return this.#settleUnobserved({ ...settlement(invocation, { ...lost, raw: { source: 'unavailable', reason: 'not_reported' } }),
+        outcome: 'failed' as const });
     }
+    // Reconciled: the provider may have run and nothing was observed. Settled as a lost response, cost unknown.
+    if (snapshot.reconciliation != null) return this.#settleUnobserved(settlement(invocation, lost));
     const stored = Envelope.safeParse(snapshot.observation).data;
     if (!stored) {
       const remaining = z.number().nonnegative().parse(snapshot.lease_remaining_ms);
@@ -244,6 +242,42 @@ export class ClaimedPlanningStore {
       return { usage: parsed?.kind === 'settlement' ? parsed : expected, output, outputDigest: canonicalDigest(output),
         observationDigest: stored.digest, author: row.author == null ? undefined : ClaimedAuthor.parse(row.author) };
     });
+  }
+
+  // A settlement without an observation (absent or reconciled): written once; a later settler converges on the stored
+  // outcome and raw source.
+  async #settleUnobserved(expected: ReturnType<typeof settlement>) {
+    const usage = await this.#run(async sql => {
+      const row = await this.#row(sql);
+      if (!row?.settlement) {
+        await appendUsage(sql, expected, claimedPlanPath(this.turn));
+        return expected;
+      }
+      const parsed = UsageLedgerRecordSchema.safeParse(row.settlement).data;
+      if (parsed?.kind !== 'settlement' || parsed.outcome !== expected.outcome || canonicalDigest(parsed.raw) !== canonicalDigest(expected.raw)
+          || canonicalDigest(parsed.invocation) !== canonicalDigest(expected.invocation)) return deny('claimed_planning_settlement_mismatch');
+      return parsed;
+    });
+    return { usage, output: null, outputDigest: canonicalDigest(null), observationDigest: null, author: undefined };
+  }
+
+  // The reconcile path for `claimed_planning_reconciliation_required` (reasoning reconcile.ts precedent): a dispatched
+  // start whose lease ran out with no observation. The caller brings an independently verified stop; without one the
+  // start stays parked. The definer closes the row once under the observation's row lock: an observation that won the
+  // race is settled from, a late one conflicts. Never a second provider call. Undefined when nothing ever started.
+  async reconcile(verifyStop: () => Promise<EvidenceRef | null>) {
+    const snapshot = await this.#run(sql => this.#row(sql));
+    if (!snapshot) return undefined;
+    if (snapshot.observation != null || snapshot.reconciliation != null || snapshot.dispatch_state !== 'dispatched') return this.settle();
+    const remaining = z.number().nonnegative().parse(snapshot.lease_remaining_ms);
+    if (remaining > 0) throw new ClaimedTurnInProgress(remaining);
+    const stop = await verifyStop();
+    if (!stop) return deny('claimed_planning_stop_unverified');
+    const proof = EvidenceRefSchema.parse(stop);
+    const state = await this.#run(async sql => (await sql.query('SELECT v2.reconcile_telegram_planning_start($1,$2::jsonb) AS state',
+      [this.turn.turnId, JSON.stringify(proof)])).rows[0]?.state);
+    if (state !== 'reconciled' && state !== 'observed' && state !== 'absent') return deny('claimed_planning_reconciliation_required');
+    return this.settle();
   }
 
   // The planner's reply is sealed as the attempt's candidate only after a verified, succeeded settlement on the pinned

@@ -53,6 +53,8 @@ export interface TelegramReplaySource {
   botUsername: string;
   reviewRef?: string;
   commands?: readonly string[];
+  // #246 B1b: with a command allowlist, also accept Topic callbacks (the host's decision buttons).
+  callbacks?: boolean;
   authorizeCatalog?(context: TenantContext, path: GoalPath): Promise<void>;
   // Trusted GoGo product for catalog replies.
   catalogProduct?: Product;
@@ -112,7 +114,8 @@ export class TelegramReplay {
 
     const addressed = text === null ? undefined : addressedCommand(text, this.source.botUsername);
     const command = addressed?.name;
-    if (this.source.commands && (!command || !this.source.commands.includes(command))) return { ignored: 'rejected' } as const;
+    if (this.source.commands && !(this.source.callbacks && callbackData !== null)
+        && (!command || !this.source.commands.includes(command))) return { ignored: 'rejected' } as const;
     const reply = poll && !addressed && this.reviews.telegramDecisions.includes('request_changes')
       ? promptReply.safeParse(envelope).data?.message : undefined;
     if (reply && String(reply.reply_to_message.from.id) === this.source.botId && reply.reply_to_message.from.is_bot) {

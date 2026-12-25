@@ -100,6 +100,20 @@ export type RecoveryActivities = {
   runRecoveryTurn: (anchor: Anchor, turn: Turn) => Promise<'complete' | 'superseded' | 'queued' | 'deferred'>;
 };
 
+// #246 B1b: the opted-in Goal's Run window reservation, as the delegation activity returned it. References only.
+export type DelegationReservationRef = {
+  logicalRunId: string; generation: number; envelopeDigest: string; revokeEpoch: number; approvalId: string;
+  runVerdict: 'eligible' | 'confirm_run'; requestDigest: string;
+};
+export const delegationWaitReasons = ['disabled', 'goal_unbound', 'approval_stale', 'run_unconfirmed', 'unavailable', 'window',
+  'denied', 'conflict'] as const;
+export type DelegationWaitReason = typeof delegationWaitReasons[number];
+// awaiting_claim: one reservation, zero grants. B2 creates the claim and asks the issuer again.
+export type DelegationOutcome = { status: 'awaiting_claim'; reservation: DelegationReservationRef }
+  | { status: 'waiting'; reason: DelegationWaitReason };
+export type DelegationActivities = { reserveDelegation: (ref: GoalRef) => Promise<DelegationOutcome> };
+export const DELEGATION_PATCH = 'v2-goal-delegation-reserve';
+
 export type Snapshot = {
   goal: string;
   reasoningQueue: string;
@@ -127,6 +141,8 @@ export type Snapshot = {
   recovery?: Recovery;
   pending: Pending | null;
   wake: number;
+  // Present only for a Goal started with the delegation opt-in; such a Goal never admits itself.
+  delegation?: { mode: 'reserve'; reservation: DelegationReservationRef | null };
 };
 
 export type DispatchPhase = 'executing' | 'reasoning' | 'approved_reasoning';

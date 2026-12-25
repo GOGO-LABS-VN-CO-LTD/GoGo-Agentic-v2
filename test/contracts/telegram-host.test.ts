@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
-import { OPERATION_REGISTRY } from '../../src/contracts/policy.ts';
+import { OPERATION_REGISTRY, RolePolicySchema, rolePolicyDigest, TELEGRAM_CALLBACK_REGISTRY, TELEGRAM_CALLBACK_REGISTRY_ID } from '../../src/contracts/policy.ts';
 import { takeTelegramOnceConfig } from '../../src/entry/telegram-config.ts';
 import { telegramOnce } from '../../src/entry/telegram.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
@@ -430,5 +430,99 @@ for (const scenario of ['open', 'read revoked', 'expired', 'answered'] as const)
     assert.deepEqual({ sends, state, failure: failure instanceof Error ? failure.message : failure },
       { sends: scenario === 'open' ? 1 : 0, state: scenario === 'open' ? 'sent' : 'obsolete', failure: undefined });
     if (sends) assert.equal(connectionsAtSend, 1, 'only the poll lease may remain during HTTPS');
+  });
+}
+
+// #246 B1b: the host's callback opt-in. Off (the default) keeps the pilot's refusal of every callback before dispatch;
+// on, a callback is recorded with its poll provenance before the existing entry acts on it, and only for the bound
+// sender and Topic. Storage is scripted; the poll lease, provenance write, sender match and dispatch are the host entry.
+for (const scenario of ['opt-out callback', 'opt-in callback', 'opt-in other Topic', 'opt-in forwarded message'] as const) {
+  void test('#246/B1b host callback gate: ' + scenario, async () => {
+    const address = { ...route, botId: bot.botId, userId: '4001' };
+    const reviewRef = randomUUID();
+    const path = { scope: gogo, goalId: planPath.goalId };
+    const rolePolicy = RolePolicySchema.parse({ version: 1, policyId: fixtureDeployment.rolePolicy.policyId,
+      registry: TELEGRAM_CALLBACK_REGISTRY_ID, operations: TELEGRAM_CALLBACK_REGISTRY });
+    const optIn = scenario !== 'opt-out callback';
+    const topicId = scenario === 'opt-in other Topic' ? 302 : 301;
+    const message = { message_id: 7, chat: { id: -2001 }, message_thread_id: topicId, is_topic_message: true };
+    const update = scenario === 'opt-in forwarded message'
+      ? { update_id: 10, message: { ...message, from: { id: 4001, is_bot: false }, text: '/goal-status@AgentManagerBot',
+        forward_origin: { type: 'hidden_user', date: 1, sender_user_name: 'x' } } }
+      : { update_id: 10, callback_query: { id: 'cb', from: { id: 4001, is_bot: false }, message, data: randomUUID() + '.' + 'a'.repeat(22) } };
+    const received: unknown[][] = [];
+    const discarded: unknown[] = [];
+    const wakes: unknown[] = [];
+    let decided = false;
+    let unscripted = '';
+    let closed = false;
+    const gate = () => closed ? Promise.reject(new Error('telegram_gate_closed')) : open();
+    function rows(statement: string, values: unknown[] = []) {
+      if (/^(BEGIN|COMMIT|ROLLBACK|INSERT INTO v2.telegram_polls|SELECT set_config)/u.test(statement)) return [];
+      if (statement === 'SET LOCAL ROLE v2_app') return [];
+      if (statement.includes('lock_open_gate')) return [{ ready: true }];
+      if (statement.includes('resolve_principal')) return [{ scope_id: scopeKey(gogo), actor_id: owner.actorId,
+        principal_id: owner.principalId, epoch: 3, role: values[0] === 'worker' ? 'service' : 'owner' }];
+      if (statement.includes('policy_facts')) return [{ environment_id: fixtureDeployment.environmentId,
+        policy_digest: rolePolicyDigest(rolePolicy), epoch: 3, role: 'owner', active: true, purposes: ['owner-review'],
+        privileges: ['goal_read', 'command'], now: new Date(now) }];
+      if (statement.includes('pg_try_advisory_lock')) return [{ acquired: true }];
+      if (statement.includes('telegram_poll_operator')) return [{ allowed: true }];
+      if (statement.includes('UPDATE v2.telegram_polls')) return [{ next_offset: 10, epoch: '1', generation: '0' }];
+      if (statement.includes('finish_telegram_poll')) return [{ finished: true }];
+      if (statement.includes('FROM v2.telegram_bindings')) {
+        return values[3] === route.topicId ? [{ binding_id: 'binding', goal_id: path.goalId, review_ref: reviewRef }] : [];
+      }
+      if (statement.includes('FROM v2.telegram_updates WHERE')) return [];
+      if (statement.startsWith('INSERT INTO v2.telegram_received_updates')) { received.push(values); return []; }
+      if (statement.includes('FROM v2.telegram_received_updates')) {
+        const [, , , , , command_id, sender_id, chat_id, topic_id, kind, data_digest, reply_to, text_digest] = received.at(-1) ?? [];
+        return [{ command_id, sender_id, chat_id, topic_id, kind, data_digest, reply_to, text_digest }];
+      }
+      if (statement.startsWith('INSERT INTO v2.telegram_updates')) {
+        // The update is settled: close the gate so the relay after the batch stops before any send.
+        closed = true;
+        discarded.push(values[3]);
+        return [];
+      }
+      // Anything past the gate is the existing #356 decision path, which this test does not script.
+      decided = true;
+      unscripted = statement.replace(/\s+/gu, ' ').trim();
+      throw new Error('decision path reached');
+    }
+    const pool = { end: open, connect() {
+      return Promise.resolve({ query(statement: string, values?: unknown[]) {
+        const result = rows(statement, values);
+        return Promise.resolve({ rows: result, rowCount: result.length });
+      }, release() {} });
+    } };
+    const unavailable = () => Promise.reject(new Error('unexpected authority'));
+    let failure: unknown;
+    try {
+      await telegramOnce({ pool, journal: { head: () => Promise.resolve(genesis) },
+        deployment: { environmentId: fixtureDeployment.environmentId, rolePolicy, telegramProduct: gogo },
+        bot, senderSessionId: 'telegram', pollOperator: { externalId: 'worker', sessionId: 'poll' },
+        host: { gate, verifyBot: open, binding: { address, path, bindingId: 'binding', reviewRef },
+          ...(optIn && { callbacks: { wake: (target: unknown) => { wakes.push(target); return Promise.resolve(); } } }) },
+        authority: { reviewTelegramProduct: gogo, verifyReviewTopic: () => Promise.resolve(true),
+          resolvePlanDigests: unavailable, resolveDecision: unavailable, resolveReplan: unavailable },
+        grant: () => Promise.resolve(grantRef('read')), intake: emptyGoalIntake,
+        transportForBot: () => request => {
+          if (request.method === 'getUpdates') return Promise.resolve({ status: 200, body: { ok: true, result: [update] } });
+          return Promise.reject(new Error('unexpected send'));
+        } });
+    } catch (error) { failure = error; }
+    const outcome = { received: received.map(values => values[9]), discarded, decided, wakes: wakes.length,
+      failure: failure instanceof Error ? failure.message : failure };
+    if (scenario === 'opt-in callback') {
+      // Recorded first, then handed to the existing decision path for the bound sender and Topic.
+      assert.deepEqual(outcome, { received: ['callback'], discarded: [], decided: true, wakes: 0, failure: 'decision path reached' });
+      // The first unscripted read is the review's Goal owner lookup, not the outbox relay after the batch.
+      assert.equal(unscripted, 'SELECT owner_actor,owner_id FROM v2.goals WHERE (scope_id,goal_id)=($1,$2)');
+    } else {
+      // Refused before any decision: settled as rejected, no domain write and nothing to wake.
+      assert.deepEqual(outcome, { received: scenario === 'opt-in other Topic' ? ['callback'] : [], discarded: ['rejected'],
+        decided: false, wakes: 0, failure: 'telegram_gate_closed' });
+    }
   });
 }

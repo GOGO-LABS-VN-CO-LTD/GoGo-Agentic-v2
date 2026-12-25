@@ -9,7 +9,8 @@ import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
 import { PolicyDenied } from '../persistence/policy.ts';
 import { anchorSchema, ensureEnvelope, goalRefSchema, reasoningAnchorSchema, reasoningResultSchema, stepSchema, turnSchema, waitRefSchema } from './wire.ts';
 import { blockReasons, classifyRecoveryFailure, REASONING_RECONCILIATION_REQUIRED } from './workflows/protocol.ts';
-import type { BlockReason, ControlActivities, Operation, ReasoningActivities, RecoveryActivities, Turn } from './workflows/protocol.ts';
+import type { BlockReason, ControlActivities, DelegationActivities, Operation, ReasoningActivities, RecoveryActivities, Turn } from './workflows/protocol.ts';
+import type { GoalDelegationPort } from './delegation.ts';
 
 type ReasoningInput = {
   path: GoalPath; commandId: string; expectedRevision: number; signal: AbortSignal; progress(): void;
@@ -129,6 +130,16 @@ export function controlActivities(order: GoalOrder): ControlActivities & Omit<Re
     }),
     block: (input, block) => bounded(() => order.block(parseInput(goalRefSchema, input), parseInput(WorkflowBlockSchema, block))),
     resumeBlocked: (input, blockId) => bounded(() => order.resumeBlocked(parseInput(goalRefSchema, input), parseInput(blockIdSchema, blockId))),
+  };
+}
+
+// #246 B1b: always registered on the control worker. Without an issuer port (the default) it reserves nothing.
+export function delegationActivities(port?: GoalDelegationPort): DelegationActivities {
+  return {
+    reserveDelegation: input => bounded(() => {
+      const ref = parseInput(goalRefSchema, input);
+      return port ? port.reserve(ref) : Promise.resolve({ status: 'waiting', reason: 'disabled' } as const);
+    }),
   };
 }
 

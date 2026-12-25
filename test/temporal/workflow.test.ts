@@ -10,12 +10,12 @@ import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { WorkflowHandle } from '@temporalio/client';
 import { restoreCancellation } from '../../src/temporal/activities.ts';
 import { REDRIVE_SIGNAL, WAKE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
-import type { ControlActivities, Incident, Pending, ReasoningActivities, RecoveryActivities, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
+import type { ControlActivities, DelegationActivities, Incident, Pending, ReasoningActivities, RecoveryActivities, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { namespace } from '../integration/temporal-fixture.ts';
 import { withTopology } from '../integration/temporal-topology.ts';
-import { fastControlRetry, fastPollMs, fixtureGate, fixtureGateTimeouts, TEST_GOAL_WORKFLOW_TYPE,
+import { fastControlRetry, fastPollMs, fastStickyTimeout, fixtureGate, fixtureGateTimeouts, TEST_GOAL_WORKFLOW_TYPE,
   testWorkflowsPath } from '../fixtures/temporal-timing.ts';
 
 const unusedRecovery = {
@@ -414,6 +414,63 @@ void test('Workflow behavior on the pinned Temporal server', {
     const safeTerminate = async (run: Pick<Awaited<ReturnType<typeof startWith>>, 'describe' | 'terminate'>) => {
       if ((await run.describe()).status.name === 'RUNNING') await run.terminate();
     };
+
+    await t.test('#246/B1b restart between approval and claim replays the reservation and stays awaiting_claim', async st => {
+      const goal = 'b'.repeat(64);
+      const token = (sequence: number) => sequence.toString(16).padStart(64, '0');
+      const events: Pending['control'][] = [{ kind: 'plan' }, { kind: 'approve' }];
+      const reservation = { logicalRunId: 'goal-' + goal, generation: 0, envelopeDigest: 'e'.repeat(64), revokeEpoch: 0,
+        approvalId: 'approval-1', runVerdict: 'confirm_run', requestDigest: 'f'.repeat(64) } as const;
+      const calls = { reserve: 0, admit: 0 };
+      const activities = {
+        ...unusedReconciliation,
+        poll: ({ cursor }) => {
+          const control = events[cursor.sequence];
+          return Promise.resolve(control
+            ? { kind: 'event', sequence: cursor.sequence + 1, fingerprint: token(cursor.sequence + 1), control }
+            : { kind: 'idle' });
+        },
+        commit: ({ pending }) => Promise.resolve({ kind: 'ok', cursor: { sequence: pending.sequence, token: token(pending.sequence) } }),
+        admit: () => { calls.admit++; return Promise.resolve('blocked'); },
+        recoveryAdmit: () => { calls.admit++; return Promise.resolve({ kind: 'applied', sequence: 3 }); },
+        timer: () => Promise.resolve('blocked'),
+        stall: () => Promise.resolve(),
+        ...unusedRecovery,
+        ...recoveryReceipts,
+        // Duyệt alone first (Run not yet pressed), then the reservation once the Run response exists.
+        reserveDelegation: () => {
+          calls.reserve++;
+          return Promise.resolve(calls.reserve === 1 ? { status: 'waiting', reason: 'run_unconfirmed' } as const
+            : { status: 'awaiting_claim', reservation } as const);
+        },
+      } satisfies ControlActivities & DelegationActivities & Partial<RecoveryActivities>;
+      const taskQueue = 'unit-delegation-restart';
+      const signal = AbortSignal.any([st.signal, AbortSignal.timeout(60_000)]);
+      const run = await client.workflow.start(TEST_GOAL_WORKFLOW_TYPE, {
+        workflowId: taskQueue, taskQueue,
+        args: [{ goal, reasoningQueue: taskQueue, delegation: 'reserve', testTiming: { pollMs: fastPollMs } }],
+      });
+      try {
+        const before = await Worker.create({ ...workerOptions, ...fastStickyTimeout, workflowsPath: testWorkflowsPath, taskQueue, activities });
+        await before.runUntil(async () => {
+          const reserved = await waitFor(run, signal, state => state.delegation?.reservation != null);
+          assert.deepEqual(reserved.delegation, { mode: 'reserve', reservation });
+          assert.equal(reserved.admission, true);
+        });
+        // Restart: a new worker has no cache and replays the history before it handles the next wake.
+        const restarted = await Worker.create({ ...workerOptions, ...fastStickyTimeout, workflowsPath: testWorkflowsPath, taskQueue, activities });
+        await restarted.runUntil(async () => {
+          await run.signal(WAKE_SIGNAL, 100);
+          const after = await waitFor(run, signal, state => state.wake === 100);
+          assert.deepEqual(after.delegation, { mode: 'reserve', reservation });
+          await delay(3 * fastPollMs, undefined, { signal });
+        });
+        assert.deepEqual(calls, { reserve: 2, admit: 0 }, 'no second reservation, no admission, no claim');
+        await Worker.runReplayHistory({ workflowsPath: testWorkflowsPath }, await run.fetchHistory(), taskQueue);
+      } finally {
+        if ((await run.describe()).status.name === 'RUNNING') await run.terminate();
+      }
+    });
 
     await t.test('Pre-claim reasoning failures spend four immutable logical invocations', async st => {
       const id = 'reasoning-no-claim-retries';

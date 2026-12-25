@@ -33,6 +33,10 @@ export type TelegramOnceConfig = {
     gate(): Promise<void>;
     verifyBot(): Promise<void>;
     binding: { address: TelegramAddress; path: GoalPath; bindingId: string; reviewRef: string };
+    // #246 B1b: opt-in, default off. Present, the bound Owner's decision buttons are recorded and decided like
+    // any commissioned deployment's, and wake() tells the Goal driver to re-read authority. Absent, every callback
+    // is still rejected before dispatch.
+    callbacks?: { wake(path: GoalPath): Promise<unknown> };
   };
   authority: CommandAuthority;
   grant: IngressPolicy['grant'];

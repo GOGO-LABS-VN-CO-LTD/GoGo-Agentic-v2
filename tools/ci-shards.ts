@@ -15,7 +15,7 @@ export const v2UnitShards = [
     script: 'test:v2:a',
     title: 'V2 unit A',
     conditionalCases: [],
-    minimum: 1094,
+    minimum: 1103,
     skipped: 53,
     gate: 'Run V2 unit A',
   },
@@ -26,7 +26,7 @@ export const v2UnitShards = [
     title: 'V2 unit B',
     conditionalCases: v2GuestCases,
     minimum: 1655,
-    skipped: 70,
+    skipped: 72,
     gate: 'Run V2 unit B',
   },
 ] as const;
@@ -89,7 +89,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:b:publication:reconcile',
     title: 'PostgreSQL G5 publication reconciliation',
-    minimum: 10,
+    minimum: 12,
     requiredCases: [
       '#351 G5 CLI Telegram binding and concurrent run conflict',
       '#351 G5 CLI Telegram binding and concurrent topic conflict',
@@ -186,7 +186,7 @@ export const integrationShards = [
     gate: temporalGate,
     script: 'test:temporal-workflow:it',
     title: 'Workflow behavior on the pinned Temporal server',
-    minimum: 15,
+    minimum: 16,
   },
   {
     // R03 2b (F-04): Brain reauthorization through the reasoning Activity on the pinned server.

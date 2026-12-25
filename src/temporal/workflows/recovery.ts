@@ -1,7 +1,8 @@
-import { CancellationScope, condition, continueAsNew, defineSignal, isCancellation, log, patched, proxyActivities, setHandler, uuid4, workflowInfo } from '@temporalio/workflow';
+import { ActivityFailure, ApplicationFailure, CancellationScope, condition, continueAsNew, defineSignal, isCancellation, log, patched, proxyActivities,
+  setHandler, uuid4, workflowInfo } from '@temporalio/workflow';
 import type { QueryDefinition, SignalDefinition } from '@temporalio/workflow';
-import { POLL_MS, RECOVERY_POLL_MS, REDRIVE_SIGNAL, reduce, shouldRollover, terminal } from './protocol.ts';
-import type { Anchor, BlockReason, ControlActivities, Incident, InvocationBudget, Operation, Pending, Recovery, RecoveryActivities,
+import { DELEGATION_PATCH, POLL_MS, RECOVERY_POLL_MS, REDRIVE_SIGNAL, reduce, shouldRollover, terminal } from './protocol.ts';
+import type { Anchor, BlockReason, ControlActivities, DelegationActivities, Incident, InvocationBudget, Operation, Pending, Recovery, RecoveryActivities,
   RecoveryFailure, RecoveryProgress, Snapshot, Turn } from './protocol.ts';
 import { validateActivityReply, validateCommitReply } from './schema.ts';
 import { nextInvocationFailure, transitionRetry, workflowFailure } from './retry.ts';
@@ -47,6 +48,19 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
   const cleanup = proxyActivities<RecoveryActivities>({
     taskQueue: state.reasoningQueue, ...activityDefaults.cleanup,
   });
+  const delegation = proxyActivities<DelegationActivities>({
+    ...activityDefaults.control, ...testTiming?.control, retry: { ...activityDefaults.control.retry, ...testTiming?.controlRetry },
+  });
+  // #246 B1b: the activity re-reads every authority itself. A refusal or an unavailable issuer is a wait, never a fence.
+  const reserveDelegation = async () => {
+    try {
+      return await validateActivityReply('reserveDelegation', delegation.reserveDelegation(ref));
+    } catch (error) {
+      if (isCancellation(error) || !(error instanceof ActivityFailure || error instanceof ApplicationFailure)) throw error;
+      log.warn('Goal delegation reservation is waiting for the issuer');
+      return null;
+    }
+  };
 
   let current: Recovery = state.recovery ?? { kind: 'Active', generation: 0, parkGeneration: 0 };
   const legacy = !state.recovery;
@@ -509,6 +523,17 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       const result = await execute({ operation: { kind: 'poll', anchor: anchor() }, budget: initialBudget });
       if (result?.kind !== 'idle') continue;
       if (state.admission && (!current.incident || current.through)) {
+        const delegated = state.delegation;
+        // #246 B1b: an opted-in Goal reserves its Run window and then waits in awaiting_claim. It never admits
+        // itself: B2 creates the claim. A replay reads the reservation from history and does not reserve again.
+        if (delegated) {
+          if (!delegated.reservation && !current.incident && patched(DELEGATION_PATCH)) {
+            const outcome = await reserveDelegation();
+            if (outcome?.status === 'awaiting_claim') state.delegation = { mode: 'reserve', reservation: outcome.reservation };
+          }
+          await condition(() => state.wake !== observedWake || rollover(), pollMs);
+          continue;
+        }
         await execute({ operation: { kind: 'admit', anchor: anchor() }, budget: initialBudget });
         continue;
       }

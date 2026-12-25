@@ -17,7 +17,7 @@ import { resolveTelegramBinding, TelegramSenderDenied } from '../persistence/tel
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
 import type { Sql } from '../persistence/postgres.ts';
 import { advanceTelegramRefusal, pendingTelegramRefusals, telegramIntakeCanClose, advanceTelegramIntakeReply, bindTelegramIntakeGoal, claimTelegramIntakeTopic, resolveTelegramIntakeRoute, telegramIntakeBotBound,
-  telegramIntakeCreateGrant, telegramIntakeGoalBound, telegramIntakeGoalPath, telegramIntakeRequestNamespace, TelegramIntakeRouteSchema,
+  telegramIntakeCreateGrant, telegramIntakeGoalBound, telegramIntakeGoalPath, telegramIntakeRequestNamespace, telegramIntakeRequestRevision, TelegramIntakeRouteSchema,
   telegramIntakeTopicTaken } from '../persistence/telegram-intake.ts';
 import type { TelegramIntakeRoute } from '../persistence/telegram-intake.ts';
 import { PostgresTelegramOutbox } from '../persistence/telegram-outbox.ts';
@@ -370,7 +370,8 @@ async function telegramIntakeOnce(config: TelegramOnceConfig, host: TelegramHost
     const commandId = canonicalDigest({ source: 'telegram-intake-create', goalId: path.goalId });
     const command: Extract<Command, { kind: 'create_goal' }> = {
       kind: 'create_goal', path, commandId, eventId: commandId, correlationId: commandId, expectedRevision: 0,
-      request: { requestNamespace: telegramIntakeRequestNamespace, requestId: path.goalId, requestRevision: 1 },
+      request: { requestNamespace: telegramIntakeRequestNamespace, requestId: path.goalId,
+        requestRevision: telegramIntakeRequestRevision },
       goal: { version: 1, path, owner: context.principal.subject, environmentId: deployment.environmentId, phase: 'intake',
         workflowSequence: 0, projectionLag: 0, objective, createdAt: sentAt },
     };
@@ -479,6 +480,9 @@ async function telegramIntakeOnce(config: TelegramOnceConfig, host: TelegramHost
         // The cursor stays at this update until the ACK and its ledger row commit. A restart after the create
         // committed finds its binding and resumes at the ACK without authorizing the create again.
         const committed = await withIntakeFence(bound);
+        // TGP-P1b: with direct intake evidence (production profile), a restart that stopped before the evidence
+        // committed finishes it first; the Goal stays out of the relay until then.
+        if (committed && context !== null && config.intake.provision) await commands.resumeGoalIntake(context, path);
         const created = committed || (context !== null && await createGoal(context, result.authorized).then(() => true, (error: unknown) => {
           if (createRefused(error)) return false;
           throw error;

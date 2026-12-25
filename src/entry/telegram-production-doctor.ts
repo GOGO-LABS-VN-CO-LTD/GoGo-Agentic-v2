@@ -17,7 +17,8 @@ import { requireG5AppLogin } from './g5-app-login.ts';
 import { hostOwnerGateOpen, readHostCredential } from './g5-host-files.ts';
 import { ManagedTelegramBotSchema } from './telegram-config.ts';
 import { TelegramProductionConfigSchema, telegramPollOperator, telegramProductionRoute } from './telegram-production-config.ts';
-import { provisionedGrant, within } from './telegram-production-config.ts';
+import { provisionedGrant, telegramProductionProviderKeys, within } from './telegram-production-config.ts';
+import { productionPlanningProviderCodes, requireProductionPlanningProviders } from './production-planning.ts';
 import type { TelegramProductionConfig, TelegramProductionDeployment, TelegramProductionHost } from './telegram-production-config.ts';
 
 // Each refusal names the check that failed and nothing else: no DSN, token, path or Bot API text.
@@ -27,7 +28,7 @@ export const telegramProductionDoctorCodes = Object.freeze([
   'telegram_production_journal', 'telegram_production_deployment_binding', 'telegram_host_route_lost',
   'telegram_intake_bot_bound', 'telegram_bot_identity', 'telegram_token_custody', 'telegram_host_custody',
   'telegram_production_temporal', 'telegram_production_owner', 'telegram_production_worker_identity',
-  'telegram_production_planning_authority', 'telegram_production_brain_unbound',
+  'telegram_production_planning_authority', 'telegram_production_brain_unbound', ...productionPlanningProviderCodes,
 ] as const);
 
 const isolation = new Set(['telegram_production_isolation']);
@@ -109,7 +110,7 @@ async function custodyIsolated(config: TelegramProductionConfig) {
   const root = await realpath(config.custodyRoot);
   const g5 = await Promise.all(config.g5CustodyRoots.map(real));
   const paths = await Promise.all([config.database.appDsnFile, config.journal.directory, config.journal.witness,
-    config.journal.keyFile, config.gateFile, config.credentialRoot, config.grantsFile].map(real));
+    config.journal.keyFile, config.gateFile, config.credentialRoot, config.grantsFile, ...telegramProductionProviderKeys(config)].map(real));
   return paths.every(path => within(root, path)) && g5.every(path => !within(path, root) && !within(root, path));
 }
 
@@ -172,6 +173,8 @@ export async function doctorTelegramProduction(host: TelegramProductionHost,
     }
     const ports = brain as Record<string, unknown> | undefined;
     if (typeof ports?.routes !== 'function' || typeof ports.credentials !== 'function') refuse('telegram_production_brain_unbound');
+    // TGP-P1b: planner and critic commissioned with independent families, and the privacy/DPA review recorded.
+    await check(() => new Promise(done => done(requireProductionPlanningProviders(config.planning))), 'telegram_production_planning_providers');
   }
   await check(() => host.verifyBot(), 'telegram_bot_identity');
   await check(async () => {

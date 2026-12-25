@@ -28,6 +28,8 @@ export function telegramIntakeRouteId(environmentId: string, scope: Product, bot
 
 // #376 A2: one request per Topic, so the Topic names its Goal and request identity before either exists.
 export const telegramIntakeRequestNamespace = 'telegram-intake';
+// A Topic carries one request, sent once: its revision is fixed, and the intake evidence pins it as its source revision.
+export const telegramIntakeRequestRevision = 1;
 export function telegramIntakeGoalPath(environmentId: string, route: TelegramIntakeRoute, topicId: string): GoalPath {
   return GoalPathSchema.parse({ scope: route.scope,
     goalId: 'tg-' + canonicalDigest({ environmentId, routeId: route.routeId, chatId: route.chatId, topicId }) });

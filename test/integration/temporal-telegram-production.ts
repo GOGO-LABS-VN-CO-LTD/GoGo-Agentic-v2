@@ -10,9 +10,9 @@ import { telegramIntakeGoalPath } from '../../src/persistence/telegram-intake.ts
 import type { TelegramBotTransport } from '../../src/telegram/get-updates.ts';
 import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
 import { gogo } from '../contracts/fixtures.ts';
-import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { address } from '../fixtures/telegram-review.ts';
 import { fixtureDeployment, provision } from './pg-fixture.ts';
+import { commissionTelegramIntakeEvidence, intakeEvidenceState } from './telegram-intake-evidence.ts';
 import { namespace } from './temporal-fixture.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
@@ -88,7 +88,9 @@ export async function telegramProductionTemporalCase(t: TestContext, topology: T
     transport, client, grant: provisionedGrant(config, () => Promise.resolve(Buffer.from('{"version":1,"grants":[]}'))),
     verifyBot: () => Promise.resolve(), gate: () => Promise.resolve(),
     pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' }, close: () => Promise.resolve() };
-  const { once, lane } = telegramProductionLanes(host, { control: { goalArtifacts: emptyGoalIntake } }, client);
+  // TGP-P1b: commissioned intake Brain, key and readers; the lane writes each request's direct evidence itself.
+  const commissioned = await commissionTelegramIntakeEvidence(topology.admin, gogo, owner, 'temporal-lane');
+  const { once, lane } = telegramProductionLanes(host, { control: commissioned.control }, client);
   const run = (updates: unknown[]) => {
     pending = updates;
     return telegramOnce(once);
@@ -132,5 +134,10 @@ export async function telegramProductionTemporalCase(t: TestContext, topology: T
   assert.equal(await execution(501), first);
   assert.equal(await execution(503), second);
   assert.equal(sent.length, 2, 'one ACK per request');
+  // TGP-P1b: across both crash windows and the redelivery, each Goal has exactly one direct intake ref.
+  for (const topic of [501, 503]) {
+    assert.deepEqual(await intakeEvidenceState(topology.admin, goal(topic)), { sources: 1, documents: 1, source_acl: 1, document_acl: 1,
+      artifacts: 1, bindings: 1, inputs: 1, directs: 1, far: true, pending: 0 });
+  }
   t.diagnostic(JSON.stringify({ executions: 2 }));
 }

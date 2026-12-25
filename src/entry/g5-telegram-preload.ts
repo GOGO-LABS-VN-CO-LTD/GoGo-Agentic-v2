@@ -32,7 +32,7 @@ const intakeConfig = config.omit({ runId: true, route: true, reviewRef: true, gr
   intake: TelegramIntakeRouteSchema.pick({ chatId: true, ownerUserId: true, repository: true, baseRef: true, allowedPaths: true }),
 });
 
-export async function preloadG5TelegramOnce(input: unknown, release: string, https: TelegramHttps) {
+function parseHost(input: unknown) {
   const bound = config.safeParse(input).data;
   const intake = bound ? undefined : intakeConfig.safeParse(input).data;
   const host = bound ?? intake;
@@ -43,12 +43,24 @@ export async function preloadG5TelegramOnce(input: unknown, release: string, htt
       && row.roles.includes('owner') && row.resourceKinds.includes('goal') && row.purposes.includes(purpose!)))) {
     throw new Error('telegram_host_config');
   }
+  return { host, bound, intake };
+}
+
+async function requireOpenGate(host: { gateFile: string }, forbidden: readonly string[]) {
+  if (!await hostOwnerGateOpen(host.gateFile, forbidden, 'telegram_gate_closed').catch(() => false)) {
+    throw new Error('telegram_gate_closed');
+  }
+}
+
+export async function checkG5TelegramGate(input: unknown, release: string) {
+  const { host } = parseHost(input);
+  await requireOpenGate(host, [release, ...host.forbiddenRoots]);
+}
+
+export async function preloadG5TelegramOnce(input: unknown, release: string, https: TelegramHttps) {
+  const { host, bound, intake } = parseHost(input);
   const forbidden = [release, ...host.forbiddenRoots];
-  const gate = async () => {
-    if (!await hostOwnerGateOpen(host.gateFile, forbidden, 'telegram_gate_closed').catch(() => false)) {
-      throw new Error('telegram_gate_closed');
-    }
-  };
+  const gate = () => requireOpenGate(host, forbidden);
   await gate();
 
   const { bot, scope, environmentId, rolePolicy } = host;

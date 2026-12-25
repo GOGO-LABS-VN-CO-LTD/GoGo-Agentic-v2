@@ -13,9 +13,11 @@
   <key>EnvironmentVariables</key>
   <dict>
     <key>G5_TELEGRAM_CONFIG</key><string>/private/etc/gogo/telegram/config.json</string>
+    <key>G5_TELEGRAM_STATE</key><string>/private/var/gogo/telegram/state.json</string>
     <key>PATH</key><string>/opt/gogo/node/bin:/usr/bin:/bin</string>
   </dict>
-  <key>KeepAlive</key><false/>
-  <key>RunAtLoad</key><false/>
+  <key>KeepAlive</key><true/>
+  <key>RunAtLoad</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
 </dict>
 </plist>

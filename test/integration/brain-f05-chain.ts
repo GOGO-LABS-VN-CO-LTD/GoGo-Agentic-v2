@@ -6,8 +6,9 @@
 // leaf and the stack's admission key. Only the ingress <-> receiver hop uses a host-local fixture PKI; the gate never
 // sees it.
 import assert from 'node:assert/strict';
-import { createPrivateKey, randomBytes } from 'node:crypto';
+import { createPrivateKey, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import type { TestContext } from 'node:test';
 import { createBrainNativeAuthEndpoint } from '../../src/brain/broker-native-auth.ts';
@@ -15,7 +16,7 @@ import { createBrainIngress } from '../../src/brain/ingress.ts';
 import type { DispatchClock } from '../../src/brain/ingress.ts';
 import { createPreparedBrainForward } from '../../src/brain/prepared-brain-forward.ts';
 import type { PreparedBrainForward } from '../../src/brain/ingress.ts';
-import { listenBrainReceiver } from '../../src/brain/receiver.ts';
+import { admissionHeader, listenBrainReceiver } from '../../src/brain/receiver.ts';
 import { createReceiverAuthority } from '../../src/brain/receiver-authority.ts';
 import type { ReceiverAuthority } from '../../src/brain/receiver-authority.ts';
 import { cogneeSearchResponse, openSealedSearch } from '../../src/brain/adapters/cognee.ts';
@@ -46,6 +47,37 @@ function fixtureLogin(stack: F05Stack, user: string, max: number) {
 }
 
 export type F05Chain = Awaited<ReturnType<typeof startF05Chain>>;
+
+/**
+ * Oracle observation of the admission tokens receivers send to the gate: wraps node:https `request` (and re-syncs the
+ * builtin ESM bindings the receiver imported) to copy the `x-gogo-brain-admission` header and the client leaf, then
+ * calls the original with the same arguments. Nothing is altered; `restore` puts the original property back.
+ */
+export function tapAdmissionTokens() {
+  const https = createRequire(import.meta.url)('node:https') as typeof import('node:https');
+  const descriptor = Object.getOwnPropertyDescriptor(https, 'request');
+  assert.ok(descriptor && typeof descriptor.value === 'function', 'node:https request');
+  const original = descriptor.value as typeof https.request;
+  const tokens: { token: string; cert: Buffer; at: number }[] = [];
+  const tap = (...args: unknown[]) => {
+    for (const arg of args) {
+      if (!arg || typeof arg !== 'object' || arg instanceof URL) continue;
+      const options = arg as { headers?: Record<string, unknown>; cert?: unknown };
+      const token = options.headers?.[admissionHeader];
+      if (typeof token === 'string' && Buffer.isBuffer(options.cert)) tokens.push({ token, cert: options.cert, at: Date.now() });
+    }
+    return Reflect.apply(original, https, args) as ReturnType<typeof https.request>;
+  };
+  Object.defineProperty(https, 'request', { ...descriptor, value: tap });
+  syncBuiltinESMExports();
+  return {
+    tokens,
+    restore() {
+      Object.defineProperty(https, 'request', descriptor);
+      syncBuiltinESMExports();
+    },
+  };
+}
 
 /**
  * Builds the whole issuance-to-gate chain once per suite. `registered` is the one exported chunk the route registers
@@ -167,6 +199,34 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
     } });
 
   type Outcome = { kind: 'response'; status: number; bytes: Buffer } | { kind: 'error'; error: string };
+  const failureKind = (error: unknown) =>
+    error instanceof Error ? (('kind' in error ? String(error.kind) : '') || error.message) : 'error';
+
+  /**
+   * The oracle as a second sender: delivers one recorded frame, byte for byte, to a receiver port over the same pinned
+   * worker mTLS (a duplicate delivery or a replay; never counted as an ingress send).
+   */
+  async function sendFrame(port: number, frame: ReceiverFrame): Promise<Outcome> {
+    try {
+      const signal = AbortSignal.timeout(Math.max(1_000, frame.deadline - Date.now() + 5_000));
+      const senderId = randomUUID();
+      const prepared = await preparedTo(port)(stack.frontOrigin, '/api/v1/search', signal,
+        { senderId, cgroup: '/oracle/' + senderId });
+      const beforeMs = dispatchClock.nowMs();
+      const { response } = await prepared.handoff(copyFrame(frame), signal, frame.deadline, { domain: dispatchClock.domain,
+        beforeMs, afterMs: beforeMs, remainingMicros: Math.max(0, frame.deadline - Date.now()) * 1_000 });
+      const upstream = await response;
+      return { kind: 'response', status: upstream.status, bytes: Buffer.from(await upstream.arrayBuffer()) };
+    } catch (error) {
+      return { kind: 'error', error: failureKind(error) };
+    }
+  }
+
+  /** A second, independent receiver replica: its own receiver login pool (the 16th connection) and backend leaf. */
+  async function startReplica(backendClient: { cert: Buffer; key: Buffer }) {
+    const replicaAuthority = createReceiverAuthority({ pool: open('brain_receiver', 1), denials: journal, inventoryDigest: inventory });
+    return startReceiver({ authority: replicaAuthority, backendClient });
+  }
   /**
    * One fresh invocation end to end: ticket, broker material, ingress dispatch. The outcome is what the caller sees
    * (an HTTP status and bytes, or the failure kind); `frame` is the observed handoff (dispatch ID, handle, bytes).
@@ -184,7 +244,7 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
       const response = await forward(peerA, request, material.handle, 'Bearer ' + material.jwt, t.signal);
       outcome = { kind: 'response', status: response.status, bytes: Buffer.from(await response.arrayBuffer()) };
     } catch (error) {
-      outcome = { kind: 'error', error: error instanceof Error ? (('kind' in error ? String(error.kind) : '') || error.message) : 'error' };
+      outcome = { kind: 'error', error: failureKind(error) };
     }
     const mode = search.mode ?? 'CHUNKS';
     const sealedBody = searchBodyBytes({ datasetIds: [seed.datasetId], searchType: mode, queryText: search.query,
@@ -263,5 +323,5 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
       receiver = await startReceiver();
       return receiver;
     },
-    startReceiver, preparedTo, copyFrame, setTee(next: ((frame: ReceiverFrame) => void) | undefined) { tee = next; } };
+    startReceiver, startReplica, sendFrame, preparedTo, copyFrame, setTee(next: ((frame: ReceiverFrame) => void) | undefined) { tee = next; } };
 }

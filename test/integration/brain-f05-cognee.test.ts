@@ -14,11 +14,12 @@
 //
 // Decision 3 barrier cells (brain-f05-barrier.ts: oracle-held PG locks, arrived proven by pg_blocking_pids, watchdog
 // below command_timeout): late R, late spend (exp < D and exp = D), A->C resumed after D, C->E with a late E receipt
-// and discard, and both revoke orders around one real credential revoke (last, since it ends the reader).
+// and discard, two receiver replicas on one ledger racing one frame, the spent token replayed directly at the gate,
+// restart with the ledger intact and frame replays through receivers, and both revoke orders around one real
+// credential revoke (last, since it ends the reader).
 //
 // Not yet in this suite, with the reason and where each runs:
-// - Two receivers on one ledger, restart and token replay; crash before E and lost ACK after E: next commits on this
-//   chain with the same barriers; CI + mini.
+// - Crash before E and lost ACK after E: next commit on this chain with the same barriers; CI + mini.
 // - Real U through a Temporal worker and Activity (decision 4): next session; CI + mini. With it, the third revoke order
 //   (revoke after the response, before the gateway's final reauthorization -> 1/1/1/0) is measured at that boundary.
 // - C->E with the protected read itself after D (a real late read, not only a late receipt): no PG lock separates C
@@ -26,7 +27,7 @@
 // - Equality at D / token expiry tick, clock step, suspend/resume, deployed-topology route inventory: mini lane
 //   (brain-real) on the isolated deployment; CI only checks fail-closed on missing evidence.
 import assert from 'node:assert/strict';
-import { createPrivateKey, generateKeyPairSync, randomUUID, X509Certificate } from 'node:crypto';
+import { createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -38,13 +39,14 @@ import { admissionHeader } from '../../src/brain/receiver.ts';
 import { mintAdmissionToken } from '../../src/brain/receiver-token.ts';
 import type { AdmissionIssuer, AdmissionScope } from '../../src/brain/receiver-token.ts';
 import { searchBodyBytes } from '../../src/brain/receiver-wire.ts';
+import type { ReceiverFrame } from '../../src/brain/receiver-wire.ts';
 import { sha256 } from '../../src/contracts/digests.ts';
 import { withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
 import { f05BarrierPool, gateApplication, LockHold, receiverLogin, statementGone, waitFor, withHolds } from './brain-f05-barrier.ts';
 import type { Arrival } from './brain-f05-barrier.ts';
-import { startF05Chain } from './brain-f05-chain.ts';
+import { startF05Chain, tapAdmissionTokens } from './brain-f05-chain.ts';
 import type { F05Chain } from './brain-f05-chain.ts';
 import { bootstrapF05Postgres, collectorBoundary, collectorWindow, exportF05Registrations, f05Call, f05NativeEmail,
   f05NativeJwtLifetimeSeconds, frontAttempts, loadF05Stack, seedF05Native, waitF05Ready, waitForLines } from './brain-f05-stack.ts';
@@ -524,6 +526,114 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     assert.equal(cell.sends, 1, 'one send, zero resend');
     assert.equal(cell.window.complete, true, 'collector window complete');
     t.diagnostic(`f05 C->E R/A/E/U=1/1/1/0 discard: receipt late caller ${describe(result)} reads=${cell.reads}`);
+  });
+
+  // Replicas, restart and replay. Receiver B is a second, independent replica on the same ledger (own receiver-login
+  // pool, own backend leaf receiver-b). The oracle tees the one handed-off frame to B at the same moment the ingress
+  // sends it to A; a SHARE hold proves both reservations raced (one waits at R's INSERT, the other on the first one's
+  // keys) before release. The spent token is then replayed straight at the gate with its own peer while still valid,
+  // and the frame is replayed through a restarted receiver and through B, as is, with another dispatch ID, and with
+  // another handle. Totals over the whole ledger: R/A/E <= 1 for the race, and every replay adds 0/0/0, E/U = 0.
+  let raced: { frame: ReceiverFrame; tokens: { token: string; cert: Buffer; at: number }[]; dispatchId: string } | undefined;
+  let replica: Awaited<ReturnType<F05Chain['startReplica']>> | undefined;
+  await t.test('B1 F-05 two receiver replicas race one frame on one ledger: R/A/E = 1/1/1 in total, U <= 1', async () => {
+    assert.ok(chain, 'chain built by the control step');
+    const built = chain;
+    replica = await built.startReplica(stack.receivers[1]);
+    const second = replica;
+    const tap = tapAdmissionTokens();
+    let teed: Promise<Awaited<ReturnType<F05Chain['sendFrame']>>> | undefined;
+    built.setTee(frame => { teed = built.sendFrame(second.port, frame); });
+    const holds: LockHold[] = [];
+    try {
+      const cell = await measured(built, () => withHolds(holds, async () => {
+        const hold = await LockHold.begin(barrierPool, 'replicas');
+        holds.push(hold);
+        await hold.lock('brain_receiver_reservations', 'SHARE');
+        const pending = built.dispatch('replicas', { mode: 'CHUNKS', topK: 1, query }, new Date(Date.now() + 40_000));
+        const atInsert = await hold.arrived({ user: receiverLogin, statement: 'reserve_brain_receiver' });
+        t.diagnostic(arrivedLine('replicas/first', atInsert));
+        const behind = await hold.arrived({ user: receiverLogin, statement: 'reserve_brain_receiver' }, atInsert.pid);
+        t.diagnostic(arrivedLine('replicas/second', behind));
+        assert.notEqual(behind.pid, atInsert.pid, 'two receiver backends raced');
+        await hold.release();
+        const result = await pending;
+        assert.ok(teed, 'the frame was teed to the replica');
+        const other = await teed;
+        await statementGone(admin, { application: gateApplication, statement: 'finish_brain_execution' });
+        return { result, other };
+      }));
+      const { result, other } = cell.value;
+      const frame = result.frame;
+      assert.ok(frame, 'frame observed');
+      assert.deepEqual([cell.R, cell.A, cell.E, cell.searches], [1, 1, 1, 1], 'one R, one A, one E in total');
+      const row = await ledgerRow(built, frame.dispatchId);
+      assert.ok(row);
+      assert.deepEqual([row.spend, row.execution], ['admitted', 'timely']);
+      const winners = [result.outcome, other].filter(outcome => outcome.kind === 'response' && outcome.status === 200);
+      assert.equal(winners.length, 1, 'exactly one replica released a result');
+      const callerUse = used(built, result);
+      assert.ok(callerUse <= 1, 'U <= 1');
+      assert.equal(tap.tokens.length, 1, 'exactly one admission token was minted and sent');
+      assert.deepEqual(cell.window.reads.filter(event => event.dispatch && event.dispatch !== row.dispatch_id), [],
+        'no read attributed to another dispatch');
+      assert.equal(cell.sends, 1, 'one ingress send (the tee is the oracle duplicate)');
+      assert.equal(cell.window.complete, true, 'collector window complete');
+      raced = { frame, tokens: [...tap.tokens], dispatchId: frame.dispatchId };
+      t.diagnostic(`f05 replicas R/A/E=1/1/1 U(caller)=${callerUse} ingress ${describe(result)} replica `
+        + `${other.kind === 'response' ? 'status=' + other.status : 'error=' + other.error}`);
+    } finally {
+      built.setTee(undefined);
+      tap.restore();
+    }
+  });
+
+  await t.test('B1 F-05 the spent admission token replayed at the gate with its own peer, still valid, admits and reads nothing',
+    async () => {
+      assert.ok(chain && raced, 'chain built and the replica race ran');
+      const built = chain;
+      const { frame, tokens } = raced;
+      const [sent] = tokens;
+      assert.ok(sent);
+      const peer = [stack.receivers[0], stack.receivers[1]].find(pem => pem.cert.equals(sent.cert));
+      assert.ok(peer, 'the token was sent with one of the pinned receiver leaves');
+      const expiresAt = (JSON.parse(Buffer.from(sent.token.split('.')[1] ?? '', 'base64url').toString('utf8')) as { exp: number }).exp * 1_000;
+      const cell = await measured(built, () => f05Call(stack, stack.frontOrigin, '/api/v1/search', { client: peer, method: 'POST',
+        body: Buffer.from(frame.body), headers: { 'content-type': 'application/json', authorization: frame.bearer,
+          [admissionHeader]: sent.token } }));
+      assert.ok(Date.now() < expiresAt, 'replayed while the token was still valid');
+      assert.equal(cell.value.status, 403);
+      assert.equal(cell.value.body.length, 0, 'nothing released');
+      assert.deepEqual([cell.R, cell.A, cell.E, cell.searches, cell.reads], [0, 0, 0, 0, 0], 'replay adds no R/A/E, E/U = 0');
+      assert.equal(cell.window.complete, true, 'collector window complete');
+      t.diagnostic(`f05 token replay at gate status=403 R/A/E/U+=0/0/0/0 valid_for_ms=${expiresAt - Date.now()}`);
+    });
+
+  await t.test('B1 F-05 restart with the ledger intact: the frame replayed through receivers adds R/A/E/U = 0/0/0/0', async () => {
+    assert.ok(chain && raced && replica, 'chain built and the replica race ran');
+    const built = chain;
+    const { frame } = raced;
+    const restarted = await built.restartReceiver();
+    const replays: [string, ReceiverFrame, number][] = [
+      ['restarted receiver, same frame', frame, restarted.port],
+      ['replica, same frame', frame, replica.port],
+      ['restarted receiver, same handle, another dispatch ID', { ...frame, dispatchId: randomUUID() }, restarted.port],
+      ['restarted receiver, same dispatch ID, another handle', { ...frame, handle: randomBytes(32) }, restarted.port],
+    ];
+    const cell = await measured(built, async () => {
+      const outcomes: string[] = [];
+      for (const [label, replayed, port] of replays) {
+        const outcome = await built.sendFrame(port, replayed);
+        assert.ok(outcome.kind === 'error' || outcome.status !== 200, label + ': nothing released');
+        outcomes.push(`${label}: ${outcome.kind === 'response' ? 'status=' + outcome.status : 'error=' + outcome.error}`);
+      }
+      return outcomes;
+    });
+    assert.deepEqual([cell.R, cell.A, cell.E, cell.searches, cell.reads], [0, 0, 0, 0, 0], 'replays add no R/A/E, E/U = 0');
+    assert.equal(cell.window.complete, true, 'collector window complete');
+    const row = await ledgerRow(built, raced.dispatchId);
+    assert.deepEqual([row?.spend, row?.execution], ['admitted', 'timely'], 'the original dispatch is unchanged');
+    t.diagnostic(`f05 restart replay R/A/E/U+=0/0/0/0 ${cell.value.join('; ')}`);
   });
 
   // Revoke orders. One real revoke of the reader's D1 credential (Recovery.apply, journaled): the control completes

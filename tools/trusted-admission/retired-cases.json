@@ -1,4 +1,19 @@
 {
   "version": 1,
-  "retired": []
+  "retired": [
+    {
+      "slot": "integration-v2-unit-b",
+      "file": "test/brain/closed-ports.test.ts",
+      "blob": "b266934edf3c250fa59f39626080263e4beece3f",
+      "cases": [
+        "closed ports fit the production root and the PR-A registrations port by type",
+        "inside the window: routes resolve no route; credentials and registrations refuse as not bound",
+        "notAfter is an inclusive UTC calendar date: open on its last millisecond, closed at the next day",
+        "missing, unparsable or past notAfter refuses construction, so the worker does not start",
+        "every call re-checks the window: after expiry all three ports fail with the window error",
+        "an unknown closed-ports identifier is refused",
+        "closed routes at the gateway: unavailable receipt, 0 attempts, 0 credential calls"
+      ]
+    }
+  ]
 }

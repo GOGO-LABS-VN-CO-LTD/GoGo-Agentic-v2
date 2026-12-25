@@ -35,8 +35,11 @@ const pilotEnvelope = z.object({
   }).optional(),
 });
 
-function pilotRejects(envelope: unknown) {
+// #246 B1b: with the host callback opt-in a callback-only update passes to dispatch, which still checks the poll
+// record, sender, Topic binding, one-time token and plan revision. Forwards and channel posts stay rejected.
+function pilotRejects(envelope: unknown, callbacks: boolean) {
   const update = pilotEnvelope.safeParse(envelope).data;
+  if (callbacks && update?.callback_query !== undefined && update.message === undefined) return false;
   const message = update?.message;
   return !message || update.callback_query !== undefined || message.sender_chat !== undefined
     || message.forward_origin !== undefined || message.forward_date !== undefined || message.is_automatic_forward === true;
@@ -122,8 +125,11 @@ export async function telegramOnce(config: TelegramOnceConfig) {
     } };
   const commands = new Commands(broker, policy, config.intake, authority);
   // #356: only a deployment pinned to the Telegram callback registry decides more than Approve from a button. The host
-  // pilot still drops every callback before dispatch (pilotRejects) until its grants are wired.
-  const callbackDecisions = !host && principals.registry.some(row => row.operationId === TELEGRAM_RESPOND_OPERATION);
+  // pilot drops every callback before dispatch (pilotRejects) unless its profile opts in (#246 B1b, default off).
+  // Review F-02: one condition, opt-in AND callback registry, gates provenance, the allowlist, dispatch and wake.
+  const callbackRegistry = principals.registry.some(row => row.operationId === TELEGRAM_RESPOND_OPERATION);
+  const callbackDecisions = (!host || host.callbacks !== undefined) && callbackRegistry;
+  const hostCallbacks = host && callbackDecisions ? host.callbacks : undefined;
   const reviews = new OwnerReview(broker, {
     submit: async (owner, command, poll) => {
       if (!poll) throw new Error('telegram_poll_binding_mismatch');
@@ -132,8 +138,9 @@ export async function telegramOnce(config: TelegramOnceConfig) {
     },
   }, policy, authority, {
     // Request changes needs a report route: without one the ForceReply prompt could never be sent.
+    // The host accepts no prompt replies (pilotRejects keeps its command allowlist), so it never offers Request changes.
     decisions: !callbackDecisions ? ['approve']
-      : TELEGRAM_DECISION_KINDS.filter(kind => kind !== 'request_changes' || config.reportOwner !== undefined),
+      : TELEGRAM_DECISION_KINDS.filter(kind => kind !== 'request_changes' || (!host && config.reportOwner !== undefined)),
     // The Run ticket after an Approve is the one command this entry submits without a poll update (relay() below).
     ...(callbackDecisions && { runIssuer: (owner: TenantContext, command: unknown) =>
       commands.execute(owner, command, deployment.environmentId) }),
@@ -143,7 +150,7 @@ export async function telegramOnce(config: TelegramOnceConfig) {
     ...(roster && { catalog: { environmentId: deployment.environmentId, roster,
       ...(ledgerPath && { readPublication: (actionId, attemptId, intent) => readLedgerPublication(ledgerPath, actionId, attemptId, intent) }),
     } }),
-    ...(host && { commands: ['goal-status'], authorizeCatalog: (context: TenantContext, path: GoalPath) =>
+    ...(host && { commands: ['goal-status'], ...(hostCallbacks && { callbacks: true }), authorizeCatalog: (context: TenantContext, path: GoalPath) =>
       reviews.authorizeTelegram(context, path, 'telegram.command.goal-status') }),
     async resolve(sender) {
       if (host && canonicalDigest(sender) !== canonicalDigest(host.binding.address)) return null;
@@ -213,6 +220,7 @@ export async function telegramOnce(config: TelegramOnceConfig) {
     await lane.finishRequest(poll, response.state);
     if (response.state !== 'success') throw new Error('telegram_poll_' + response.state);
     const dispositions = [];
+    let decided = false;
     let previous = -1;
     for (const envelope of response.updates) {
       const updateId = envelope.update_id;
@@ -231,7 +239,7 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       // authorized only for an update recorded here, never for an update object a caller merely holds.
       const received = callbackDecisions && !prior ? replay.received(envelope) : null;
       if (received) await lane.receive(update, received);
-      const result = host && pilotRejects(envelope) ? { ignored: 'rejected' } as const
+      const result = host && pilotRejects(envelope, hostCallbacks !== undefined) ? { ignored: 'rejected' } as const
         : await replay.dispatch(envelope, { ...update, redelivery: Boolean(prior) }).catch((error: unknown) => {
           if (prior && (error instanceof TelegramSenderDenied
               || (error instanceof DomainDenial && error.message === 'telegram_replay_binding_mismatch'))) {
@@ -266,11 +274,15 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         // The ForceReply prompt was queued with the receipt; relay() below sends it.
         dispositions.push({ updateId, disposition: 'command', eventId: result.prompt.receiptId });
       } else {
+        decided = true;
         dispositions.push({ updateId, disposition: 'command', eventId: result.event.eventId });
       }
     }
     // A row the sender cannot account for blocks the run's later rows; the operator sees which one.
     const delivery = await relay();
+    // #246 B1b: only a hint. The Goal driver's activity re-reads the approval, Run and envelope state itself, and
+    // its next poll finds the same facts if this wake is lost.
+    if (decided && hostCallbacks && host) await hostCallbacks.wake(host.binding.path).catch(() => undefined);
     return { status: 'completed', offset, dispositions, ...(delivery?.halted && { outbox: { blocked: delivery.halted } }) };
   });
 }

@@ -29,7 +29,7 @@ export const callbackDeployment = { environmentId: fixtureDeployment.environment
   version: 1, policyId: fixtureDeployment.rolePolicy.policyId, registry: 'telegram-callback-v1', operations: TELEGRAM_CALLBACK_REGISTRY }) };
 const callbackDigest = rolePolicyDigest(callbackDeployment.rolePolicy);
 
-export type CallbackScenario = 'approve' | 'reject' | 'changes' | 'run' | 'material_replan' | 'negatives' | 'sourced' | 'pinned';
+export type CallbackScenario = 'approve' | 'reject' | 'changes' | 'run' | 'material_replan' | 'negatives' | 'sourced' | 'pinned' | 'host';
 
 export async function telegramCallbackCases(t: TestContext, scenario: CallbackScenario, fixture: {
   admin: ConnectionPool; app: ConnectionPool; journal: DenialAuthority; owner: TenantContext; telegram: TenantContext;
@@ -68,10 +68,16 @@ export async function telegramCallbackCases(t: TestContext, scenario: CallbackSc
   let messageId = 500;
   const pin = (digest: string) => withConnection(admin, sql => sql.query(
     'UPDATE v2.deployment SET policy_digest=$1 WHERE environment_id=$2', [digest, fixtureDeployment.environmentId]));
+  // #246 B1b: scenario 'host' runs the same entry as the G5 Telegram host with its callback opt-in; `oldRegistry` keeps
+  // the deployment on the pre-callback registry (review F-02).
+  let host: NonNullable<Parameters<typeof telegramOnce>[0]['host']> | undefined;
+  let oldRegistry = false;
   const run = async (...updates: unknown[]) => {
-    await pin(callbackDigest);
+    const deployment = oldRegistry ? fixtureDeployment : callbackDeployment;
+    await pin(oldRegistry ? fixturePolicyDigest : callbackDigest);
     try {
-      return await telegramOnce({ pool: app, journal, deployment: { ...callbackDeployment, telegramProduct: candidate.path.scope },
+      return await telegramOnce({ pool: app, journal, deployment: { ...deployment, telegramProduct: candidate.path.scope },
+        ...(host && { host }),
         bot: { botId: address.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' },
         senderSessionId: telegram.sessionId, reportOwner: address,
         pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' },
@@ -184,6 +190,48 @@ export async function telegramCallbackCases(t: TestContext, scenario: CallbackSc
 
   const card = await reviews.open(telegram, target);
   await fixture.project(card.status.revision);
+
+  if (scenario === 'host') {
+    const wakes: GoalPath[] = [];
+    host = { gate: () => Promise.resolve(), verifyBot: () => Promise.resolve(),
+      binding: { address, path: target, bindingId: 'topic-301', reviewRef: v1ReviewRef },
+      callbacks: { wake: path => { wakes.push(path); return Promise.resolve(); } } };
+    const recorded = async (updateId: number) => Number((await withConnection(admin, sql => sql.query(
+      'SELECT count(*)::int AS n FROM v2.telegram_received_updates WHERE bot_id=$1 AND update_id=$2', [address.botId, updateId])))
+      .rows[0]?.n);
+    await t.test('#246/B1b host opt-in on the pre-callback registry records nothing and decides nothing', async () => {
+      oldRegistry = true;
+      try {
+        const before = await effects();
+        const id = next();
+        const batch = await run(callback(button(card.buttons, 'approve'), id));
+        assert.deepEqual(batch.dispositions, [{ updateId: id, disposition: 'rejected', eventId: null }]);
+        assert.equal(await recorded(id), 0, 'no poll provenance without the callback registry');
+        assert.deepEqual([await effects(), wakes.length], [before, 0]);
+      } finally { oldRegistry = false; }
+    });
+    await rejected('#246/B1b host opt-in: a click from another Topic has no effect',
+      id => callback(button(card.buttons, 'approve'), id, undefined, { ...v1ReviewCallback.callback_query.message, message_thread_id: 302 }));
+    assert.equal(wakes.length, 0);
+    await t.test('#246/B1b host opt-in: Approve on the bound Topic is recorded, decides once and wakes the Goal', async () => {
+      const id = next();
+      const batch = await run(callback(button(card.buttons, 'approve'), id));
+      const eventId = telegramReviewCommandId(address.botId, id);
+      assert.deepEqual(batch.dispositions, [{ updateId: id, disposition: 'command', eventId }]);
+      assert.equal(await recorded(id), 1, 'the decision is authorized by its recorded poll update');
+      assert.equal((await fixture.readRows('owner_review_responses')).length, 1);
+      assert.equal((await fixture.readRows('approvals')).length, 1);
+      assert.deepEqual(wakes, [target]);
+      // Redelivery of the same update returns the same receipt and records no second decision.
+      const before = await effects();
+      const again = await run(callback(button(card.buttons, 'approve'), id));
+      assert.deepEqual(again.dispositions, [{ updateId: id, disposition: 'command', eventId }]);
+      assert.deepEqual(await effects(), before);
+      assert.equal((await fixture.readRows('approvals')).length, 1);
+    });
+    await rejected('#246/B1b host opt-in: the used Approve token has no effect', id => callback(button(card.buttons, 'approve'), id));
+    return;
+  }
 
   if (scenario === 'approve' || scenario === 'reject') {
     await t.test(`#356 ${scenario} button decides the whole plan through telegram once`, async () => {

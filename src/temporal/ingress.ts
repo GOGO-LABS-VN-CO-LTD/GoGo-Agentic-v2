@@ -78,7 +78,9 @@ const redriveSchema = z.strictObject({ incidentId: z.uuid(), parkGeneration: z.i
 
 export class GoalIngress {
   constructor(private readonly broker: ConnectionBroker, private readonly commands: Commands,
-    private readonly client: Client, private readonly environmentId: string, private readonly policy: IngressPolicy) {
+    private readonly client: Client, private readonly environmentId: string, private readonly policy: IngressPolicy,
+    // #246 B1b: an opted-in deployment starts new Goal workflows with the delegation reservation step. Default off.
+    private readonly options: { delegation?: 'reserve' } = {}) {
     id.parse(environmentId);
   }
 
@@ -222,7 +224,8 @@ export class GoalIngress {
         } else status = 'closed';
       } else {
         const queue = workflowQueues(this.environmentId, path.scope);
-        const start = ensureEnvelope({ goal, reasoningQueue: queue.reasoning });
+        const start = ensureEnvelope({ goal, reasoningQueue: queue.reasoning,
+          ...(this.options.delegation && { delegation: this.options.delegation }) });
         await this.client.connection.withDeadline(Date.now() + 3_000, () => this.client.workflow.signalWithStart(WORKFLOW_TYPE, {
           taskQueue: queue.control, workflowId: opaqueWorkflowId(goal), workflowIdReusePolicy: 'REJECT_DUPLICATE',
           args: [start], signal: WAKE_SIGNAL, signalArgs: [sequence],

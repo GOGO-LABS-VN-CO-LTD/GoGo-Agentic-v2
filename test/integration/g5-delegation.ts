@@ -16,6 +16,8 @@ import { checkDelegatedUsage, DelegationIssuer, enrollDelegationEnvelope, revoke
 import { g5OwnerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
+import { GoalDelegation } from '../../src/temporal/delegation.ts';
+import type { GoalRef } from '../../src/temporal/workflows/protocol.ts';
 import { postgresPool, migrate, scopeKey, transaction, withConnection, type ConnectionPool, type Sql } from '../../src/persistence/postgres.ts';
 import { bootstrapPilot, identityResolver, provisionPilot, readPilotSecret, recoverPilot, requireDelegationIssuerLogin, type PilotConfig } from '../../tools/g5-pilot.ts';
 import { delegationEnvelope, ownerSigned, revokeDelegation } from '../contracts/delegation-fixtures.ts';
@@ -848,4 +850,81 @@ export async function delegationConcurrentReservation(t: TestContext, fixture: F
   assert.ok('value' in held10, JSON.stringify(held10));
   assert.ok('error' in late, JSON.stringify(late));
   assert.match(String(late.error), /delegation_window_closed|delegation_reservation_stale/u);
+}
+
+// #246 B1b: the Goal driver's delegation activity (src/temporal/delegation.ts) over the real B1a issuer. The activity
+// sends references only; the result before a claim is one reservation in awaiting_claim and nothing else.
+async function goalDriverFixture(t: TestContext, fixture: FixtureFactory) {
+  const f = await fixture(t);
+  await f.enroll(f.envelope());
+  const { environmentId, envelopeId } = f.reserveRequest('dlg-1');
+  const keys = new Map<string, GoalName>(goals.map(goalId => [workflowKey(environmentId, f.runs[goalId].goal), goalId]));
+  // GoalOrder.delegationGoal in production: the Goal behind the workflow key and its logical Run.
+  const resolve = (ref: GoalRef) => {
+    const goalId = keys.get(ref.goal);
+    return Promise.resolve(goalId ? { path: f.runs[goalId].goal, logicalRunId: f.runs[goalId].logicalRunId } : null);
+  };
+  const driver = () => new GoalDelegation(f.issuer(), { environmentId, envelopeId }, resolve);
+  const ref = (goalId: GoalName) => ({ goal: workflowKey(environmentId, f.runs[goalId].goal), lineage: randomUUID() });
+  // Every grant row counts: the activity must not add one, whatever its id.
+  const count = async () => (await f.query(`SELECT
+    (SELECT count(*)::int FROM v2.delegation_reservations) AS reservations,
+    (SELECT count(*)::int FROM v2.delegation_issuances) AS issuances,
+    (SELECT count(*)::int FROM v2.scheduler_claims) AS claims,
+    (SELECT count(*)::int FROM v2.grants) AS grants`)).rows[0] as Record<'reservations' | 'issuances' | 'claims' | 'grants', number>;
+  const baseline = await count();
+  const effects = async () => {
+    const now = await count();
+    return { reservations: now.reservations - baseline.reservations, issuances: now.issuances - baseline.issuances,
+      claims: now.claims - baseline.claims, leaves: now.grants - baseline.grants };
+  };
+  return { f, driver, ref, effects };
+}
+
+export async function delegationGoalDriverRun(t: TestContext, fixture: FixtureFactory = delegationFixture) {
+  const { f, driver, ref, effects } = await goalDriverFixture(t, fixture);
+  const none = { reservations: 0, issuances: 0, claims: 0, leaves: 0 };
+  await f.activate('dlg-2');
+  // Run policy (an Owner Run requirement, as signature_required records it): Duyệt alone opened only the Run card.
+  await f.requireRun('dlg-2');
+  assert.deepEqual(await driver().reserve(ref('dlg-2')), { status: 'waiting', reason: 'run_unconfirmed' });
+  assert.deepEqual(await effects(), none);
+  // The second press records the Run response; the activity now reserves.
+  await f.confirmRun('dlg-2');
+  const first = await driver().reserve(ref('dlg-2'));
+  assert.equal(first.status, 'awaiting_claim', JSON.stringify(first));
+  assert.equal(first.status === 'awaiting_claim' && first.reservation.logicalRunId, f.runs['dlg-2'].logicalRunId);
+  // The same update delivered twice wakes the driver twice: two concurrent activities, then a lost-ACK retry, all read
+  // the one committed reservation. No claim, no leaf, no issuance.
+  const again = await Promise.all([driver().reserve(ref('dlg-2')), driver().reserve(ref('dlg-2'))]);
+  assert.deepEqual([...again, await driver().reserve(ref('dlg-2'))], [first, first, first]);
+  assert.deepEqual(await effects(), { ...none, reservations: 1 });
+  // Review F-03: once the approval the reservation names changes its input (here the Run verdict), B1a refuses a second
+  // generation-0 reservation for the Run; the activity reports conflict and the Goal keeps waiting.
+  f.setVerdict('confirm_run');
+  assert.deepEqual(await driver().reserve(ref('dlg-2')), { status: 'waiting', reason: 'conflict' });
+  f.setVerdict('eligible');
+  assert.deepEqual(await effects(), { ...none, reservations: 1 });
+  // A Goal the workflow key does not name reserves nothing.
+  assert.deepEqual(await driver().reserve({ goal: 'f'.repeat(64), lineage: randomUUID() }), { status: 'waiting', reason: 'goal_unbound' });
+  assert.deepEqual(await effects(), { ...none, reservations: 1 });
+}
+
+export async function delegationGoalDriverRevoke(t: TestContext, fixture: FixtureFactory = delegationFixture) {
+  const { f, driver, ref, effects } = await goalDriverFixture(t, fixture);
+  const none = { reservations: 0, issuances: 0, claims: 0, leaves: 0 };
+  // A later decision between the callback and the activity: the approval the callback saw is no longer current.
+  await f.activate('dlg-4');
+  await f.reject('dlg-4', 'reject-dlg-4');
+  assert.deepEqual(await driver().reserve(ref('dlg-4')), { status: 'waiting', reason: 'approval_stale' });
+  assert.deepEqual(await effects(), none);
+  // Positive control on dlg-3 with the same driver, then the Owner revokes (epoch bump) before the next activity.
+  await f.activate('dlg-3');
+  assert.equal((await driver().reserve(ref('dlg-3'))).status, 'awaiting_claim');
+  await f.activate('dlg-5');
+  await f.revoke(0);
+  assert.deepEqual(await driver().reserve(ref('dlg-5')), { status: 'waiting', reason: 'unavailable' });
+  // The reservation committed before the revoke cannot be replayed into authority either.
+  assert.deepEqual(await driver().reserve(ref('dlg-3')), { status: 'waiting', reason: 'unavailable' });
+  assert.deepEqual(await effects(), { ...none, reservations: 1 });
 }

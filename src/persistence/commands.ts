@@ -41,6 +41,7 @@ import { followsCritiqueAncestor, readPlanCritique, requirePlanCritique } from '
 import { planQuestion, planQuestionReference, reviewButtons, reviewDeadline, ReviewResponse, ReviewTicket,
   ReviewToken, sameResponse } from '../planning/owner-review.ts';
 import { PolicyDenied } from './policy.ts';
+import { telegramIntakeRequestNamespace } from './telegram-intake.ts';
 import { recordTelegramUpdate, TelegramTicketDenied } from './telegram-poll.ts';
 import type { TelegramPollUpdate } from './telegram-poll.ts';
 import { appendUsage } from './usage.ts';
@@ -181,6 +182,9 @@ export type CommandAuthority = {
   resolveHandoffReassignment?: ResolveHandoffReassignment;
   reconcileAdmission?(context: TenantContext, path: GoalPath, live: PlanAuthority): Promise<boolean>;
   verifyLifecycleCompletion?(context: TenantContext, path: GoalPath): Promise<boolean>;
+  // #376 A2: a trusted Telegram intake lane supplies the caller grant for the exact Goal it claimed.
+  resolveCreateGrant?: (context: TenantContext, command: Extract<Command, { kind: 'create_goal' }>,
+    transaction: { sql: Sql; replay: boolean }) => Promise<PolicyRequest['grant']>;
   resolvePreplanCloseGrant?: (context: TenantContext, command: Extract<Command, { kind: 'goal_control' }>,
     transaction: { sql: Sql; original: PolicyRequest['grant']; replay: boolean }) => Promise<{
     grant: NonNullable<PolicyRequest['grant']>; cancelGuardDone?: true;
@@ -250,6 +254,10 @@ type PreparedCommand = {
   decision?: { live: PlanAuthority; decision: DecisionAuthority };
   replan?: { plan: PlanVersion; evidence: ReplanEvidence } | undefined;
 };
+
+export function reservedRequestNamespace(namespace: string) {
+  return namespace === pilotRequestNamespace || namespace === telegramIntakeRequestNamespace;
+}
 
 function validGoalCreation(context: TenantContext, command: Extract<Command, { kind: 'create_goal' }>) {
   return sameGoal(command.path, command.goal.path) && command.expectedRevision === 0
@@ -778,8 +786,11 @@ export class Commands {
       eventId: commandId, correlationId: commandId, expectedRevision: 0, proof }, undefined, environmentId);
   }
 
-  async executeCreateRequest(context: TenantContext, command: Extract<Command, { kind: 'create_goal' }>, environmentId: string) {
-    const event = await this.execute(context, command, environmentId);
+  // `bound` runs inside the create transaction on every path that returns the Goal: first create, exact retry
+  // and request-identity hit. A refusal there rolls the whole create back.
+  async executeCreateRequest(context: TenantContext, command: Extract<Command, { kind: 'create_goal' }>, environmentId: string,
+    bound?: (sql: Sql, path: GoalPath) => Promise<void>) {
+    const event = await this.#submit(context, CommandSchema.parse(command), undefined, environmentId, bound);
     const request = command.request;
     return { event, ...(request && { requestReceipt: requestReceipt(request, 1, businessDigest(command.goal.objective), null, event.commandId) }) };
   }
@@ -813,7 +824,7 @@ export class Commands {
   async reviseRequest(context: TenantContext, input: unknown, environmentId: string) {
     const request = followUpRequest.parse(input);
     const { path, parentDigest, expectedRequestRevision, commandId } = request;
-    if (context.channel !== 'cli' || request.requestNamespace === pilotRequestNamespace) return deny('invalid_goal_cli_command');
+    if (context.channel !== 'cli' || reservedRequestNamespace(request.requestNamespace)) return deny('invalid_goal_cli_command');
     requireContext(context, path.scope, context.scopeEpoch);
     const key = requestKey(environmentId, path, request);
     return this.broker.run(context, { purpose: 'planning', action: 'read' }, async sql => {
@@ -868,10 +879,11 @@ export class Commands {
     return this.#submit(context, CommandSchema.parse(input), OrderedProofSchema.parse(claim));
   }
 
-  async #submit(context: TenantContext, command: Command, proof?: OrderedProof, environmentId?: string): Promise<Event> {
+  async #submit(context: TenantContext, command: Command, proof?: OrderedProof, environmentId?: string,
+    bound?: (sql: Sql, path: GoalPath) => Promise<void>): Promise<Event> {
     if (command.kind !== 'create_goal') return this.#runCommand(context, command, proof, environmentId);
     let intake: ResolvedGoalIntake | undefined;
-    const event = await this.#runCommand(context, command, proof, environmentId, async (sql, replay) => {
+    const stage: StageIntake = async (sql, replay) => {
       const head = replay ? await lockGoal(sql, replay.path, 'metadata') : undefined;
       const target = replay?.path ?? command.path;
       if (head && command.request && await requestGoalClosed(sql, target, head)) return;
@@ -892,6 +904,10 @@ export class Commands {
         const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=$3 WHERE scope_id=$1 AND goal_id=$2', [...goalKey(target), manifest]);
         if (updated.rowCount !== 1) return deny('incomplete_goal_intake');
       }
+    };
+    const event = await this.#runCommand(context, command, proof, environmentId, !bound ? stage : async (sql, replay) => {
+      await stage(sql, replay);
+      await bound(sql, replay?.path ?? command.path);
     });
     if (intake) await this.#finishIntake(context, event.path, intake);
     return event;
@@ -996,6 +1012,11 @@ export class Commands {
     }
     const request = await ingressRequest(this.policy, context, operation, resource, purpose,
       { expectedRevision, correlationId, ...(approval && { approval }) });
+    if (command.kind === 'create_goal' && this.authority?.resolveCreateGrant) {
+      const resolve = this.authority.resolveCreateGrant.bind(this.authority);
+      const grant = await transactionIO(() => resolve(context, command, { sql, replay: Boolean(replay) }));
+      if (grant) request.grant = grant;
+    }
     if (head && command.kind === 'goal_control' && this.authority?.resolvePreplanCloseGrant) {
       const resolved = await transactionIO(() => this.authority!.resolvePreplanCloseGrant!(context, command,
         { sql, original: request.grant, replay: Boolean(replay) }));
@@ -1170,7 +1191,10 @@ export class Commands {
       if (!identityKey || command.goal.environmentId !== environmentId || !validGoalCreation(context, command)
           || command.goal.phase !== 'intake' || command.goal.workflowSequence !== 0 || command.goal.projectionLag !== 0
           || (request.requestNamespace === pilotRequestNamespace
-            && command.path.goalId !== 'g5-' + canonicalDigest({ scope: command.path.scope, runId: request.requestId }))) {
+            && command.path.goalId !== 'g5-' + canonicalDigest({ scope: command.path.scope, runId: request.requestId }))
+          // A Telegram intake request names its own Goal and comes only from the Owner's Telegram session.
+          || (request.requestNamespace === telegramIntakeRequestNamespace
+            && (context.channel !== 'gogo_telegram' || command.path.goalId !== request.requestId))) {
         return deny('invalid_goal_binding');
       }
       await lockRequest(sql, identityKey);

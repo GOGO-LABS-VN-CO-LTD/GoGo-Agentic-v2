@@ -1129,6 +1129,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await telegramLongPollCase(suite, {
       ...fixture, buttons: card.buttons, admin: db.admin, adminUrl: databaseUri(name), appUrl: databaseUri(name, 'app'),
       directory, journalKey, owner: contexts.gogo,
+      project: sequence => orderThrough(db.broker, fixture.commands, sequence, fixture.orderState),
     });
   });
 
@@ -1145,6 +1146,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
         return orderThrough(db.broker, binding.commands, 3, binding.orderState);
       },
     });
+  });
+
+  await t.test('#269 A1 Telegram intake route resolves before any Goal binding', { timeout: 60_000 }, async suite => {
+    const name = 'v2_telegram_intake';
+    const { db, caseJournal } = await telegramDatabase(suite, name);
+    const { telegramIntakeCase } = await import('./telegram-intake.ts');
+    await telegramIntakeCase(suite, { admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo });
   });
 
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {

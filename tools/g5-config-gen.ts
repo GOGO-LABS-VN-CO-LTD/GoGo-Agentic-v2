@@ -15,7 +15,7 @@ const absolutePath = z.string().refine(path => isAbsolute(path) && !path.include
 const identity = z.strictObject({ epoch: revision, sessionId: id, proofFile: absolutePath, publicKeyFile: absolutePath });
 const passwords = z.strictObject({ passwordFile: absolutePath, probePasswordFile: absolutePath });
 const decisionsSchema = z.strictObject({
-  policyProfile: z.literal('telegram-v3').optional(),
+  policyProfile: z.enum(['telegram-v3', 'telegram-v4']).optional(),
   identities: z.strictObject({ owner: identity, worker: identity }),
   database: configSchema.shape.database.required()
     .and(z.record(z.string(), absolutePath)),

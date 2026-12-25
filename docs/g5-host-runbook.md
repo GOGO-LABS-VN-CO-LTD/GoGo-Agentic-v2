@@ -55,6 +55,33 @@ Retry yêu cầu grant do lệnh tạo có cùng cửa sổ thời gian đã duy
 Telegram catalog readback cần migration `0097_telegram_catalog_read.sql`.
 `commission` áp dụng migration này qua registry chuẩn.
 
+Intake Telegram (#269) dùng profile `telegram-v4` (v3 thêm `goal.create` cho
+`gogo_telegram`). Owner duyệt trường `telegramIntake` trong custody plan: `botId`,
+`chatId`, `ownerUserId`, `repository`, `baseRef`, `allowedPaths`. Lệnh
+`g5-pilot bind-telegram-intake <config>` ghi một route active cho mỗi chat, poll
+operator và identity Telegram của Owner. Lệnh không tạo Goal, binding hay grant;
+membership Owner cần purpose `command` và `planning`. Route khác hoặc đã thu hồi thì
+lệnh dừng ở `telegram_intake_conflict`. Config host dùng `intake` thay cho `runId`,
+`route`, `reviewRef`, `grants`. Host chỉ poll khi route trong DB khớp config. Khi
+mất route, host dừng ở `telegram_host_route_lost` trước `getUpdates`. Ở A1, yêu cầu
+hợp lệ tạo đúng một Goal (#376 A2, migration 0100): Goal id `tg-<digest>` suy từ
+môi trường, route, chat và Topic; lệnh tạo đi qua `executeCreateRequest` với namespace
+`telegram-intake` (CLI và `reviseRequest` không dùng được namespace này). Cùng
+transaction ghi grant tạo 15 phút (definer `telegram_intake_create_grant`) và binding
+Topic không review (`bind_telegram_intake_goal`); Topic đó thành Topic của Goal. Sau đó
+host gọi `wake` nếu có (host Telegram hiện chưa có Temporal client, Goal ở trạng thái
+chờ flush), rồi trả lời `telegram_intake_goal_created`. Restart giữa commit và câu trả
+lời thì lần replay thấy binding đã commit và chỉ gửi tiếp câu trả lời, không xin lại
+grant tạo. Câu trả lời chỉ gửi khi binding còn active (thu hồi binding cũng lấy fence
+của bot). Topic từng có binding, kể cả đã thu hồi, không được intake gắn lại. Nếu yêu cầu bị từ chối sau claim khi Topic chưa có Goal, host ghi `rejected`, giữ claim, đóng Topic rồi yêu cầu Owner mở Topic mới. Bot cần quyền quản trị `can_manage_topics` và quyền gửi tin trong Topic. Lỗi đóng Topic vẫn cho phép thử gửi hướng dẫn. Xem `close_result` và `reply_state` trên claim khi cần đối soát ACK. Tin hay nút bấm sau đó trong Topic của Goal vẫn bị bỏ qua như A1 (lane Goal chưa nhận lệnh).
+Host đang ở v3 lên v4 bằng `transition-telegram-policy` có Owner ký; CLI chỉ nhận hai
+bước mặc định → v3 và v3 → v4. Mỗi Topic nhận một yêu cầu: tin đầu tiên hợp lệ giữ
+Topic, tin sau trong Topic đó bị bỏ qua (kể cả khi Topic đã thuộc Product khác). Sau
+restart, update đã giữ Topic không gửi lại câu trả lời. `repo:` không rõ thì bot hỏi
+lại bằng `telegram_intake_repo_unclear`. Khi bot đã có Goal binding active ở bất kỳ
+Product nào, intake dừng ở `telegram_intake_bot_bound` trước `getUpdates` để không
+lấy mất update của Goal đang chạy.
+
 Module services đã duyệt nối OpenRouter planner với Claude critic qua
 `configurePilotPlanning()`. Provision và planning cùng suy window từ `dispatch.runId`. Với run dạng `pilot-<suffix>`, window là `w-<suffix>`. Các run ID khác dùng `run-` nối với `canonicalDigest(runId)`.
 Custodian dùng config của run và file JSON mode `0600` chứa điều khoản đã được

@@ -103,11 +103,15 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
   // Matrix sessions have no Telegram channel or bot binding, so RLS filters every granted operation.
   telegram_bindings: rule(rows([])),
+  // 0099: same filter as telegram_bindings; only the commission (v2_provision) writes routes.
+  telegram_intake_routes: rule(rows([])), telegram_intake_topics: rule(rows([]), insert([]), update([])),
   telegram_polls: rule(rows([]), insert([]), update([])), telegram_updates: rule(rows([]), insert([])),
   // The matrix has no Telegram seat. Slot C exercises the owner-review Telegram insert.
   telegram_review_feedback: rule(rows(['command'], { roles: ['owner'], goalOwner: true }), insert([])),
   // Only the owner-review reset function writes this audit. v2_app has no direct table privileges.
   telegram_poll_resets: rule(none),
+  // #355: v2_app reaches the Topic outbox only through route-fenced definer functions.
+  telegram_outbox: rule(none),
   usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   v1_import_history: rule(rows(['goal_read', 'command'])),
@@ -154,6 +158,14 @@ export const S5_COLUMN_GRANTS: Readonly<Record<string, { readonly [privilege in 
   // migrations 0053
   telegram_bindings: { SELECT: ['binding_id', 'environment_id', 'bot_id', 'chat_id', 'topic_id', 'scope_id',
     'goal_id', 'review_ref', 'allowed_user_ids', 'active'] },
+  // migrations 0099
+  telegram_intake_routes: { SELECT: ['route_id', 'environment_id', 'bot_id', 'chat_id', 'scope_id', 'owner_user_id',
+    'repository', 'base_ref', 'allowed_paths', 'active'] },
+  // migration 0100: reserved Goal and refusal delivery
+  telegram_intake_topics: { SELECT: ['environment_id', 'bot_id', 'chat_id', 'topic_id', 'scope_id', 'route_id', 'generation',
+    'update_id', 'message_digest', 'reply_state', 'accepted_at', 'goal_id', 'close_result'], UPDATE: ['reply_state', 'close_result'],
+  INSERT: ['environment_id', 'bot_id', 'chat_id', 'topic_id', 'scope_id', 'route_id', 'generation', 'update_id', 'message_digest',
+    'goal_id'] },
   // migrations 0052
   telegram_polls: { UPDATE: ['epoch', 'state', 'next_offset', 'confirmed_offset', 'request_digest'] },
 };

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { lost } from '../../src/reasoning/receipt.ts';
-import { worker } from '../contracts/fixtures.ts';
+import { claimedEffectsPolicy, expectedLauncher } from '../../src/reasoning/activity.ts';
+import type { EffectsPolicy } from '../../src/persistence/effects.ts';
+import { launcherTool } from '../../src/reasoning/routes.ts';
+import type { LaunchArguments } from '../../src/reasoning/store.ts';
+import { gogo, grant, worker } from '../contracts/fixtures.ts';
 import { harness } from './reasoning-harness.ts';
 
 // TGP-P1b step 2 (#574, tgp1b-grant.md §4.2): the create-origin synthesis of a claimed production Telegram attempt runs
@@ -16,8 +20,42 @@ function port(live = true) {
   return { seen, planning: {
     verify: () => { seen.verify++; return live ? Promise.resolve(true) : Promise.reject(new Error('planning_grant_revoked')); },
     fence: () => { seen.fence++; return Promise.resolve(); },
+    grantOf: () => Promise.resolve(undefined),
   } };
 }
+
+// tgp1b-producer.md §2a/2b: the claimed turn's registry proof uses the attempt's own caller grant for its slot.
+void test('#574 TGP-P1b 2b a claimed turn resolves its preplan caller grant by (attempt, binding), never by tool alone', async () => {
+  const tool = launcherTool('openrouter', 'window-1');
+  const resource = { scope: gogo, kind: 'tool' as const, resourceId: tool.manifestId };
+  const callerGrant = { ...grant(worker, { version: 1, capabilityId: 'tgp-grant-' + '5'.repeat(64), purpose: 'reason', action: 'read',
+    exportAllowed: true, resource }, 'tgp-grant-' + '5'.repeat(64)), revision: 1, revokeEpoch: 0 };
+  const asked: [string, string][] = [];
+  const planning = { verify: () => Promise.resolve(true), fence: () => Promise.resolve(),
+    grantOf: (claim: { attemptId: string }, binding: string) => { asked.push([claim.attemptId, binding]);
+      return Promise.resolve(binding === 'caller_preplan_synthesis' ? callerGrant : undefined); } };
+  const fallback: string[] = [];
+  const base = { gate: {} as EffectsPolicy['gate'], grant: (_context: unknown, request: { operation: string }) => {
+    fallback.push(request.operation); return Promise.resolve(undefined); } } as unknown as EffectsPolicy;
+  const args = { role: 'synthesis', planningClaim } as unknown as LaunchArguments;
+  const policy = claimedEffectsPolicy(base, planning, args);
+  const request = (resourceId: string) => ({ version: 1 as const, operation: 'effect.preplan_read' as const, purpose: 'reason' as const,
+    resource: { ...resource, resourceId }, correlationId: 'c' });
+  assert.deepEqual(await policy.grant(worker as never, request(tool.manifestId)), { grantId: callerGrant.grantId, revision: 1, revokeEpoch: 0 });
+  assert.deepEqual(asked, [[planningClaim.attemptId, 'caller_preplan_synthesis']]);
+  // Another tool than the attempt's pinned synthesis launcher: no grant.
+  assert.equal(await policy.grant(worker as never, request('reasoning-launcher-claude')), undefined);
+  // The challenger slot asks for its own binding.
+  await claimedEffectsPolicy(base, planning, { ...args, role: 'challenger' } as unknown as LaunchArguments)
+    .grant(worker as never, request(tool.manifestId));
+  assert.deepEqual(asked.at(-1), [planningClaim.attemptId, 'caller_preplan_challenger']);
+  // Other operations keep the configured port; a claim without a port, or another role, is refused.
+  await policy.grant(worker as never, { ...request(tool.manifestId), operation: 'effect.dispatch' });
+  assert.deepEqual(fallback, ['effect.dispatch']);
+  assert.throws(() => claimedEffectsPolicy(base, undefined, args), { message: 'planning_claim_unverified' });
+  assert.throws(() => claimedEffectsPolicy(base, planning, { ...args, role: 'investigator' } as unknown as LaunchArguments),
+    { message: 'planning_claim_role' });
+});
 
 void test('#574 TGP-P1b an unclaimed synthesis without a checkpoint is still refused before the Brain gate', async t => {
   const h = await harness(t, 'synthesis');
@@ -89,4 +127,10 @@ void test('#574 TGP-P1b an effect refused before any provider start is released 
   assert.equal(h.calls.apiTurn, 0);
   assert.equal(h.calls.retryable, 1);
   assert.equal(h.calls.settle, 1);
+});
+
+void test('#574 TGP-P1b 2b a claimed turn expects its window-bound launcher; other turns keep the historical identity', () => {
+  assert.deepEqual(expectedLauncher('openrouter', { planningClaim }, 'window-1'), launcherTool('openrouter', 'window-1'));
+  assert.notEqual(expectedLauncher('openrouter', { planningClaim }, 'window-1').manifestVersion, launcherTool('openrouter').manifestVersion);
+  assert.deepEqual(expectedLauncher('openrouter', {}, 'window-1'), launcherTool('openrouter'));
 });

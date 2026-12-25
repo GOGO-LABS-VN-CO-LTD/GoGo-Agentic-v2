@@ -77,7 +77,7 @@ function committed(broker: Pick<ConnectionBroker, 'run'>, outcomes: BrainTurnOut
 // attempt port; `reserve` lets the budget reservation succeed; `dispatch` replaces the effect dispatch (a real Effects
 // needs PostgreSQL) and `apiTurn` the provider call, so the start/settle path of the Activity itself is observable.
 export type PlanningHarness = {
-  planningClaim?: PlanningClaimRef; planning?: Pick<TelegramPlanningAttempts, 'verify' | 'fence'>; reserve?: boolean;
+  planningClaim?: PlanningClaimRef; planning?: Pick<TelegramPlanningAttempts, 'verify' | 'fence' | 'grantOf'>; reserve?: boolean;
   dispatch?: (invoke: Parameters<Effects['dispatch']>[4]) => Promise<'confirmed' | 'unknown'>;
   apiTurn?: ApiTurn; attemptStart?: 'started' | 'pending' | 'absent';
 };

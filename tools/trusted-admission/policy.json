@@ -8,7 +8,7 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1155,
+      "minimum": 1157,
       "skipped": 53,
       "conditionalCases": []
     },

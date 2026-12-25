@@ -60,7 +60,8 @@ type Config = {
   decision?: (path: GoalPath, questionId: string, signal: AbortSignal) => Promise<DecisionNeed | undefined>;
   // TGP-P1b: the claimed production Telegram attempt (0114). `verify` rechecks it before a claimed synthesis may start
   // without a checkpoint; `fence` rechecks it inside every provider-start transaction on that transaction's connection.
-  planning?: Pick<TelegramPlanningAttempts, 'verify' | 'fence'>;
+  // `grantOf` resolves the turn's caller grant by (attempt, binding) for the registry proof (tgp1b-producer.md §2a).
+  planning?: Pick<TelegramPlanningAttempts, 'verify' | 'fence' | 'grantOf'>;
   recipient(path: GoalPath, role: Role): Subject;
   // A trusted operator adapter ensures the shared V1 credential slot and measured host reserve.
   v1Permit(provider: Provider): Promise<(() => void) | null>;
@@ -78,6 +79,12 @@ function reconcileStartup(launcher: DockerLauncher, slots: ProviderSlots) {
   return started;
 }
 
+// A claimed production turn runs on the launcher registered for its signed window (the claim checked that pin); every
+// other turn keeps the historical window-free identity.
+export function expectedLauncher(provider: ReasoningProvider, args: Pick<LaunchArguments, 'planningClaim'>, window: string) {
+  return launcherTool(provider, args.planningClaim ? window : undefined);
+}
+
 // Pass this adapter to Effects for the dedicated read-only tool. #43 invokes
 // it again in its start transaction, after asynchronous launch preparation.
 export function authorizeReasoningEvidence(store: ReasoningStore, resolve: ResolveEffect, turn: TurnRequest,
@@ -88,7 +95,7 @@ export function authorizeReasoningEvidence(store: ReasoningStore, resolve: Resol
     const args = LaunchArguments.parse(input);
     if (args.grantEpoch !== state.scopeEpoch) return deny('stale_reasoning_grant_epoch');
     const { provider } = turnRoute(turn);
-    const expected = launcherTool(provider);
+    const expected = expectedLauncher(provider, args, window);
     const { capability, tool } = intent.approvedAction;
     const registered = readout.manifest;
     if (!tool || !registered || registered.approvalClass !== 'read_only' || canonicalDigest(registered) !== tool.manifestHash
@@ -116,6 +123,24 @@ export function authorizeReasoningEvidence(store: ReasoningStore, resolve: Resol
     const reasoning = await store.authorizeStart(intent.path, intent.expectedRevision, window, turn, manifestDigest, nonce, readout, claim);
     return { ...facts, reasoning };
   };
+}
+
+// The registry proof of a claimed turn: its `effect.preplan_read` caller grant is the attempt's own binding for the turn's
+// slot, looked up by (attempt, binding), never by tool alone (two Goals of one Product share the launcher). Any other
+// request keeps the configured port.
+const callerBinding = { synthesis: 'caller_preplan_synthesis', challenger: 'caller_preplan_challenger' } as const;
+export function claimedEffectsPolicy(policy: EffectsPolicy, planning: Config['planning'], args: LaunchArguments): EffectsPolicy {
+  const claim = args.planningClaim;
+  if (!claim || !planning) return deny('planning_claim_unverified');
+  const binding = args.role === 'synthesis' || args.role === 'challenger' ? callerBinding[args.role] : deny('planning_claim_role');
+  return { gate: policy.gate, grant: async (context, request) => {
+    if (request.operation !== 'effect.preplan_read') return policy.grant(context, request);
+    const grant = await planning.grantOf(claim, binding);
+    const resource = grant?.capability.resource;
+    if (!grant || !resource || request.resource.kind !== 'tool' || resource.kind !== 'tool'
+        || resource.resourceId !== request.resource.resourceId || !sameScope(resource.scope, request.resource.scope)) return undefined;
+    return { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch };
+  } };
 }
 
 export async function createReasoningActivity(config: Config): Promise<RunReasoning> {
@@ -310,7 +335,8 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       }
 
       const effects = new Effects(config.broker, authorizeReasoningEvidence(store, config.resolveEffect, turn, config.window, manifestDigest, slot.nonce, signal, candidateRef, claim, config.planning),
-        config.resolvePlanDigests, config.effectPolicy, input.checkWorkflowDispatch);
+        config.resolvePlanDigests, args.planningClaim ? claimedEffectsPolicy(config.effectPolicy, config.planning, args) : config.effectPolicy,
+        input.checkWorkflowDispatch);
       let observation: Observation | undefined;
       let apiResult: Awaited<ReturnType<ApiTurn>> | undefined;
       let critiqueUsage: Observation['receipt'] | undefined;

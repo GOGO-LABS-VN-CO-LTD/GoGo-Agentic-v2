@@ -1,0 +1,51 @@
+import { generateKeyPairSync, sign } from 'node:crypto';
+import type { KeyObject } from 'node:crypto';
+import type { Product } from '../../src/contracts/scope.ts';
+import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
+import type { TelegramIntakeRoute } from '../../src/persistence/telegram-intake.ts';
+import { modelIdentity } from '../../src/reasoning/routes.ts';
+import { g5OwnerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
+import { telegramPlanningManifestBytes, telegramPlanningRouteDigest } from '../../src/planning/telegram-planning-manifest.ts';
+import type { SignedTelegramPlanningManifest, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
+
+// Test qualification only: a manifest signed with a per-process test key. Production manifests are Owner inputs.
+export function planningTestKey() {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  return { privateKey, publicKey, signerKeyId: g5OwnerSpkiDigest(publicKey) };
+}
+
+export const planningTestNow = new Date('2026-12-25T00:00:00.000Z');
+export const planningWorker = { actorId: 'worker', principalId: 'worker' };
+
+export function planningTestClaims(input: { environmentId: string; scope: Product; route: TelegramIntakeRoute; signerKeyId: string;
+  worker?: { actorId: string; principalId: string }; capMicros?: number; privacyReviewId?: string }): TelegramPlanningClaims {
+  const owner = { actorId: 'owner', principalId: 'owner' };
+  return {
+    version: 1, kind: 'telegram-planning-manifest', environmentId: input.environmentId, scope: input.scope,
+    routeId: input.route.routeId, routeDigest: telegramPlanningRouteDigest(input.route), revision: 1,
+    notBefore: '2026-12-01T00:00:00.000Z', notAfter: '2099-12-31T00:00:00.000Z', signerKeyId: input.signerKeyId,
+    worker: input.worker ?? planningWorker,
+    repositories: [{ repositoryId: 'sandbox', installationId: 'installation-1', repository: input.route.repository,
+      baseRef: input.route.baseRef, allowedPaths: ['src', 'test'], riskFloor: 'medium',
+      commandIds: ['unit'], checkIds: ['unit-green'], actionIds: [] }],
+    catalog: {
+      commands: [{ commandId: 'unit', argv: ['npm', 'test'] }],
+      checks: [{ checkId: 'unit-green', commandId: 'unit', requiredCommands: ['unit'], owner, environmentId: input.environmentId,
+        acceptance: ['AC-1'], dod: { version: 1, dodId: 'unit-green', assertion: 'Unit tests pass', verificationCheckId: 'unit-green',
+          evidenceRequired: true } }],
+      actions: [],
+    },
+    requirements: { acceptance: ['AC-1'], contracts: [] },
+    rollback: 'Revert the merge commit.',
+    approvalCapabilityId: 'approval-capability-1', grantPolicyRef: 'grant-policy-1',
+    budget: { windowId: 'window-1', billingAccountId: 'account-1', costCenterId: 'cost-center-1', capMicros: input.capMicros ?? 300_000 },
+    models: { planner: modelIdentity(productionPlannerRoute), critic: modelIdentity(productionCriticRoute) },
+    critique: { profile: 'standard' },
+    skillDigests: ['a'.repeat(64)],
+    privacyReviewId: input.privacyReviewId ?? 'privacy-review-1',
+  };
+}
+
+export function signPlanningManifest(claims: TelegramPlanningClaims, key: KeyObject): SignedTelegramPlanningManifest {
+  return { claims, signature: sign(null, telegramPlanningManifestBytes(claims), key).toString('base64url') };
+}

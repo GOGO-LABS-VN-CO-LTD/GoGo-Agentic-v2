@@ -21,6 +21,7 @@ import { address } from '../fixtures/telegram-review.ts';
 import { fixtureDeployment, provision } from './pg-fixture.ts';
 import { commissionTelegramIntakeEvidence, intakeEvidenceCases, intakeEvidenceState } from './telegram-intake-evidence.ts';
 import { seedTelegramPollOperator } from './telegram-long-poll.ts';
+import { telegramPlanningCommissionCases } from './telegram-planning-commission.ts';
 
 const text = (updateId: number, body: string, topicId: number, overrides: Record<string, unknown> = {}) => ({ update_id: updateId,
   message: { message_id: updateId, date: 1_766_448_000 + updateId, text: body, from: { id: Number(address.userId), is_bot: false },
@@ -134,5 +135,7 @@ export async function telegramProductionLaneCase(t: TestContext, { admin, app, j
   const stored = await withConnection(admin, async sql => GoalSchema.parse((await sql.query(
     'SELECT body FROM v2.goals WHERE scope_id=$1 AND goal_id=$2', [scopeKey(gogo), goal(501).goalId])).rows[0]?.body));
   await intakeEvidenceCases(admin, app, commissioned, stored, route, 1);
+  // TGP-P1b step 2: the planning manifest commission and the worker membership, on the same database and Goal.
+  await telegramPlanningCommissionCases({ admin, app, journal, owner, route, goal: goal(501) });
   t.diagnostic(JSON.stringify({ starts: starts.length, replies: sent.length }));
 }

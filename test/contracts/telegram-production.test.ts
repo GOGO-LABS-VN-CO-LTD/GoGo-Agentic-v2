@@ -23,6 +23,9 @@ import { workflowQueues } from '../../src/temporal/wire.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { gogo, owner, session } from './fixtures.ts';
+import { telegramPlanningManifestBytes } from '../../src/planning/telegram-planning-manifest.ts';
+import type { SignedTelegramPlanningManifest, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
+import { planningTestClaims, planningTestKey, signPlanningManifest } from '../fixtures/telegram-planning-manifest.ts';
 
 const cli = createTrustedAdapter(() => session(owner, gogo, 'owner'))(null);
 
@@ -52,21 +55,42 @@ function configInput(root = custody, overrides: Record<string, unknown> = {}) {
 }
 
 type Facts = { appOnly?: boolean; login?: string; database?: string; dbDigest?: string; route?: boolean; botBound?: boolean;
-  owner?: boolean; planning?: boolean };
+  owner?: boolean; planning?: boolean; workerPrivileges?: string[]; workerPurposes?: string[];
+  manifest?: (config: TelegramProductionConfig) => SignedTelegramPlanningManifest | null };
+
+// The deployment's pinned Owner key (test key) and the planning manifest it signed for the profile's route.
+const ownerKey = planningTestKey();
+const manifestFor = (config: TelegramProductionConfig, change: (claims: TelegramPlanningClaims) => void = () => {}) => {
+  const claims = planningTestClaims({ environmentId: config.environmentId, scope: config.scope, route: telegramProductionRoute(config),
+    signerKeyId: ownerKey.signerKeyId });
+  change(claims);
+  return signPlanningManifest(claims, ownerKey.privateKey);
+};
 
 function fakePool(config: TelegramProductionConfig, facts: Facts = {}): ConnectionPool {
   return {
     end: () => Promise.resolve(),
-    connect: () => Promise.resolve({
+    connect: () => {
+      let actor = '';
+      return Promise.resolve({
       release() {},
       query(statement: string, args: unknown[] = []) {
         const rows: Record<string, unknown>[] = [];
-        if (statement.includes('pg_has_role')) rows.push({ app_only: facts.appOnly ?? true });
+        if (statement.includes("set_config('v2.actor'")) actor = String(args[0]);
+        if (statement.includes('v2.telegram_planning_manifest(')) {
+          const signed = (facts.manifest ?? manifestFor)(config);
+          if (signed) rows.push({ revision: signed.claims.revision, manifest_digest: sha256(telegramPlanningManifestBytes(signed.claims)),
+            signer_digest: signed.claims.signerKeyId, body: signed });
+        } else if (statement.includes('privileges, purposes::text[] AS purposes FROM v2.policy_facts') && actor === 'worker') {
+          rows.push({ privileges: facts.workerPrivileges ?? ['command'], purposes: facts.workerPurposes ?? ['command'] });
+        } else if (statement.includes('pg_has_role')) rows.push({ app_only: facts.appOnly ?? true });
         else if (statement.includes('current_user AS login')) rows.push({ login: facts.login ?? config.database.login,
           database: facts.database ?? config.database.name });
         else if (statement.includes('v2.lock_open_gate')) rows.push({ ready: true });
         else if (statement.includes('v2.resolve_principal')) {
-          if (args[0] !== 'gogo_telegram') rows.push({ scope_id: scopeKey(config.scope), actor_id: 'poll', principal_id: 'poll', role: 'service', epoch: 1 });
+          if (args[0] === 'worker' && args[1] === sha256('control')) {
+            rows.push({ scope_id: scopeKey(config.scope), actor_id: 'worker', principal_id: 'worker', role: 'service', epoch: 1 });
+          } else if (args[0] !== 'gogo_telegram') rows.push({ scope_id: scopeKey(config.scope), actor_id: 'poll', principal_id: 'poll', role: 'service', epoch: 1 });
           else if (facts.owner !== false) rows.push({ scope_id: scopeKey(config.scope), actor_id: 'owner', principal_id: 'owner', role: 'owner', epoch: 1 });
         } else if (statement.includes('has_function_privilege')) rows.push({ allowed: facts.planning ?? true });
         else if (statement.includes('v2.policy_facts')) rows.push({ role: 'service', active: true, epoch: 1, purposes: ['telegram-poll'],
@@ -80,7 +104,8 @@ function fakePool(config: TelegramProductionConfig, facts: Facts = {}): Connecti
         else if (statement.includes('v2.telegram_intake_bot_bound')) rows.push({ bound: facts.botBound ?? false });
         return Promise.resolve({ rows, rowCount: rows.length });
       },
-    }),
+      });
+    },
   };
 }
 
@@ -193,6 +218,24 @@ void test('#574 TGP-P1b doctor refuses without planning providers, without a pri
   // A provider key outside the profile's custody root is refused when the config is parsed.
   assert.throws(() => parseTelegramProductionConfig({ ...base, planning: { ...base.planning,
     planner: { ...base.planning.planner, keyFile: join(g5Root, 'planner.key') } } }), { message: 'telegram_production_isolation' });
+});
+
+void test('#574 TGP-P1b doctor refuses without the worker command membership or a matching pinned planning manifest', async () => {
+  // Origin read alone (goal_read) or another purpose cannot write the Brain `none` audit.
+  for (const facts of [{ workerPrivileges: ['goal_read'] }, { workerPurposes: ['reason'] }]) {
+    await assert.rejects(doctorTelegramProduction(fakeHost(configInput(), facts), installed()), { message: 'telegram_production_worker_membership' });
+  }
+  for (const manifest of [
+    () => null,
+    (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.worker = { actorId: 'other', principalId: 'other' }; }),
+    (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.budget.capMicros = 400_000; }),
+    (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.privacyReviewId = 'privacy-review-2'; }),
+    (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.notAfter = '2026-01-01T00:00:00.000Z'; }),
+    (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.routeDigest = 'd'.repeat(64); }),
+  ]) {
+    await assert.rejects(doctorTelegramProduction(fakeHost(configInput(), { manifest }), installed()),
+      { message: 'telegram_production_planning_manifest' });
+  }
 });
 
 void test('#574 TGP-P1 doctor refuses a custody file that resolves into a G5 pilot custody root', async t => {

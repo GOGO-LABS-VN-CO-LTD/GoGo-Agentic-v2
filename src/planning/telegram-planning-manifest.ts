@@ -1,0 +1,154 @@
+import { verify } from 'node:crypto';
+import type { KeyObject } from 'node:crypto';
+import { z } from 'zod';
+import { ContextRequirements } from '../context/assessment.ts';
+import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
+import { ApprovedActionSchema, DoDSchema, PlanTaskSchema, RiskSchema } from '../contracts/domain.ts';
+import { digest, id, ProductSchema, sameScope, SubjectSchema, text } from '../contracts/scope.ts';
+import type { Product } from '../contracts/scope.ts';
+import { TelegramIntakeRouteSchema } from '../persistence/telegram-intake.ts';
+import type { TelegramIntakeRoute } from '../persistence/telegram-intake.ts';
+import { Profile } from './critique-ledger.ts';
+
+// TGP-P1b step 2 §2 (#574): the commissioned planning authority of one production Telegram route. The Owner signs
+// the canonical bytes of these claims with the deployment's pinned Ed25519 Owner key; the installer verifies the
+// signature against that pin, refuses a revision rollback and pins the digest in the database; the doctor and every
+// planning attempt read back the same digest. Every value is an Owner input: repository scope, catalogs, approval
+// capability, grant and budget policy, worker identity, models, skills and the privacy review. Nothing here supplies a
+// default for any of them.
+
+const ids = z.array(id).max(64);
+// The path ceiling a planned task may only narrow: the planner's own path rule, no `.` or `..` segment.
+const ceiling = z.string().regex(/^[^/\\\p{Cc}\p{Cf}][^\\\p{Cc}\p{Cf}]*$/u).max(512)
+  .refine(path => !path.split('/').some(part => part === '.' || part === '..' || part === ''), 'unsafe_plan_path');
+const model = z.strictObject({ provider: z.string().min(1).max(64), model: z.string().min(1).max(128), family: z.string().min(1).max(64) });
+export type PlanningModel = z.infer<typeof model>;
+
+const Repository = z.strictObject({
+  repositoryId: id, installationId: id,
+  repository: TelegramIntakeRouteSchema.shape.repository, baseRef: TelegramIntakeRouteSchema.shape.baseRef,
+  allowedPaths: z.array(ceiling).min(1).max(32), riskFloor: RiskSchema,
+  commandIds: ids.min(1), checkIds: ids.min(1), actionIds: ids,
+});
+
+export const TelegramPlanningClaimsSchema = z.strictObject({
+  version: z.literal(1), kind: z.literal('telegram-planning-manifest'),
+  environmentId: id, scope: ProductSchema, routeId: id,
+  // The canonical digest of the bound intake route's facts: an edited route is another commission.
+  routeDigest: digest,
+  revision: z.int().positive().max(Number.MAX_SAFE_INTEGER),
+  notBefore: z.iso.datetime(), notAfter: z.iso.datetime(),
+  // The SPKI digest of the deployment's pinned Owner key that signed these bytes.
+  signerKeyId: digest,
+  // The reasoning worker's service membership: it assembles, critiques through its slots and publishes.
+  worker: SubjectSchema,
+  repositories: z.array(Repository).min(1).max(8),
+  catalog: z.strictObject({
+    commands: z.array(PlanTaskSchema.shape.commands.element).min(1).max(64),
+    checks: z.array(z.strictObject({ checkId: id, dod: DoDSchema, commandId: id, requiredCommands: ids, owner: SubjectSchema,
+      environmentId: id, acceptance: ContextRequirements.shape.acceptance })).min(1).max(64),
+    actions: z.array(z.strictObject({ actionId: id, binding: ApprovedActionSchema })).max(64),
+  }),
+  // The Product profile's requirements; every check's acceptance IDs are among them.
+  requirements: ContextRequirements,
+  rollback: text.max(500),
+  approvalCapabilityId: id,
+  grantPolicyRef: id,
+  budget: z.strictObject({ windowId: id, billingAccountId: id, costCenterId: id, capMicros: z.int().positive().max(100_000_000) }),
+  models: z.strictObject({ planner: model, critic: model }),
+  critique: z.strictObject({ profile: Profile }),
+  skillDigests: z.array(digest).min(1).max(16),
+  privacyReviewId: id,
+});
+export type TelegramPlanningClaims = z.infer<typeof TelegramPlanningClaimsSchema>;
+
+export const SignedTelegramPlanningManifestSchema = z.strictObject({
+  claims: TelegramPlanningClaimsSchema,
+  signature: z.string().regex(/^[A-Za-z0-9_-]{85}[AQgw]$/u),
+});
+export type SignedTelegramPlanningManifest = z.infer<typeof SignedTelegramPlanningManifestSchema>;
+
+export const telegramPlanningManifestCodes = ['planning_manifest_invalid', 'planning_manifest_signature', 'planning_manifest_binding',
+  'planning_manifest_expired', 'planning_manifest_models', 'planning_manifest_catalog', 'planning_manifest_route_scope'] as const;
+export type TelegramPlanningManifestCode = (typeof telegramPlanningManifestCodes)[number];
+const refuse = (code: TelegramPlanningManifestCode): never => { throw new Error(code); };
+
+export function telegramPlanningManifestBytes(claims: TelegramPlanningClaims) {
+  return Buffer.from(canonicalize(claims.version, claims), 'utf8');
+}
+
+export function telegramPlanningRouteDigest(route: TelegramIntakeRoute) {
+  return canonicalDigest(TelegramIntakeRouteSchema.parse(route));
+}
+
+export type PlanningManifestBinding = {
+  // The deployment's pinned Owner key and its SPKI digest.
+  key: KeyObject; signerKeyId: string;
+  environmentId: string; scope: Product; route: TelegramIntakeRoute;
+  // The release's fixed planner and critic identities: a manifest naming another model is a later signed revision.
+  planner: PlanningModel; critic: PlanningModel; now: Date;
+};
+
+const within = (top: string, requested: string) => requested === top || requested.startsWith(top + '/');
+
+function unique(items: readonly string[]) {
+  return new Set(items).size === items.length;
+}
+
+// Every catalog reference resolves, every ID is unique, and each repository's checks run commands it may run.
+function catalogConsistent(claims: TelegramPlanningClaims) {
+  const { catalog, repositories, requirements } = claims;
+  const commands = new Set(catalog.commands.map(command => command.commandId));
+  const checks = new Map(catalog.checks.map(check => [check.checkId, check]));
+  const actions = new Set(catalog.actions.map(action => action.actionId));
+  const acceptance = new Set(requirements.acceptance);
+  if (!unique(catalog.commands.map(item => item.commandId)) || !unique(catalog.checks.map(item => item.checkId))
+      || !unique(catalog.actions.map(item => item.actionId)) || !unique(repositories.map(item => item.repositoryId))
+      || !unique(repositories.map(item => item.repository)) || !unique(requirements.acceptance)) return false;
+  if (!catalog.checks.every(check => check.acceptance.every(item => acceptance.has(item)))) return false;
+  return repositories.every(repo => unique(repo.commandIds) && unique(repo.checkIds) && unique(repo.actionIds)
+    && repo.commandIds.every(commandId => commands.has(commandId)) && repo.actionIds.every(actionId => actions.has(actionId))
+    && repo.checkIds.every(checkId => {
+      const check = checks.get(checkId);
+      return check !== undefined && check.dod.verificationCheckId === check.checkId && repo.commandIds.includes(check.commandId)
+        && check.requiredCommands.every(commandId => repo.commandIds.includes(commandId));
+    }));
+}
+
+export type PlanningClaimsBinding = Omit<PlanningManifestBinding, 'key' | 'signerKeyId'>;
+
+// The checks that hold at install and again at every read: deployment, Product, route, window, release models,
+// catalog and repository scope. The signature is checked only where the pinned Owner key is readable (install).
+export function requireTelegramPlanningClaims(claims: TelegramPlanningClaims, binding: PlanningClaimsBinding) {
+  if (claims.environmentId !== binding.environmentId || !sameScope(claims.scope, binding.scope)
+      || claims.routeId !== binding.route.routeId || !sameScope(binding.route.scope, binding.scope)
+      || claims.routeDigest !== telegramPlanningRouteDigest(binding.route)) refuse('planning_manifest_binding');
+  const now = binding.now.getTime();
+  if (!(Date.parse(claims.notBefore) <= now && now < Date.parse(claims.notAfter))) refuse('planning_manifest_expired');
+  if (canonicalDigest(claims.models.planner) !== canonicalDigest(binding.planner)
+      || canonicalDigest(claims.models.critic) !== canonicalDigest(binding.critic)
+      || claims.models.planner.family === claims.models.critic.family) refuse('planning_manifest_models');
+  if (!catalogConsistent(claims)) refuse('planning_manifest_catalog');
+  // The bound Telegram route lies inside exactly one commissioned repository: same repository and base, paths within.
+  const repos = claims.repositories.filter(repo => repo.repository === binding.route.repository);
+  const repo = repos.length === 1 ? repos[0] : undefined;
+  if (!repo || repo.baseRef !== binding.route.baseRef
+      || !binding.route.allowedPaths.every(requested => repo.allowedPaths.some(top => within(top, requested)))) {
+    refuse('planning_manifest_route_scope');
+  }
+  return claims;
+}
+
+// Verifies one signed manifest for this deployment, Product, route and release. Returns the claims and the digest
+// that the installer pins and every attempt records.
+export function verifyTelegramPlanningManifest(input: unknown, binding: PlanningManifestBinding) {
+  const parsed = SignedTelegramPlanningManifestSchema.safeParse(input);
+  if (!parsed.success) return refuse('planning_manifest_invalid');
+  const { claims, signature } = parsed.data;
+  const bytes = telegramPlanningManifestBytes(claims);
+  if (binding.key.asymmetricKeyType !== 'ed25519' || claims.signerKeyId !== binding.signerKeyId
+      || !verify(null, bytes, binding.key, Buffer.from(signature, 'base64url'))) refuse('planning_manifest_signature');
+  requireTelegramPlanningClaims(claims, binding);
+  return Object.freeze({ claims, digest: sha256(bytes) });
+}
+export type VerifiedTelegramPlanningManifest = ReturnType<typeof verifyTelegramPlanningManifest>;

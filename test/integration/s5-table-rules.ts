@@ -112,6 +112,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   telegram_poll_resets: rule(none),
   // #355: v2_app reaches the Topic outbox only through route-fenced definer functions.
   telegram_outbox: rule(none),
+  // 0112: the commission (v2_provision) installs planning manifests; v2_app reads the pin only through a definer.
+  telegram_planning_manifests: rule(none),
   usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   v1_import_history: rule(rows(['goal_read', 'command'])),

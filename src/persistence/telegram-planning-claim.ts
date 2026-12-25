@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import type { TenantContext } from '../contracts/identity.ts';
-import { GrantRefSchema } from '../contracts/expansion.ts';
+import { canonicalDigest } from '../contracts/digests.ts';
+import { GrantRefSchema, GrantSchema } from '../contracts/expansion.ts';
+import type { Grant } from '../contracts/expansion.ts';
 import { deny, digest, GoalPathSchema, id, revision, sameScope } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import type { PlanningClaimsBinding, VerifiedTelegramPlanningManifest } from '../planning/telegram-planning-manifest.ts';
@@ -13,9 +15,21 @@ import { readTelegramPlanningManifest } from './telegram-planning-manifest.ts';
 // order: shared recovery lock (171, 2) -> journal head and tenant -> recovery gate exclusively -> manifest/route fence
 // -> Goal head -> attempt. The definer checks every fact again in PostgreSQL and derives every identifier; TypeScript
 // never computes an attempt, plan or grant ID.
+// tgp1b-producer.md §2a: the seven bindings of an attempt's grant set. Caller grants (registry proofs) and business
+// grants (`approvedAction.grant`) are distinct rows with distinct purposes.
+export const planningGrantBindings = ['business_challenger', 'business_synthesis', 'caller_evidence_export', 'caller_evidence_read',
+  'caller_preplan_challenger', 'caller_preplan_synthesis', 'publish'] as const;
+export type PlanningGrantBinding = (typeof planningGrantBindings)[number];
+const GrantPin = z.strictObject({ binding: z.enum(planningGrantBindings), grantId: id, revision: z.literal(1), revokeEpoch: z.literal(0),
+  resourceKind: z.enum(['plan', 'tool', 'brain']), resourceId: id, capabilityDigest: digest, expiresAt: z.iso.datetime() });
+
 export const PlanningClaimReceiptSchema = z.strictObject({
   attemptId: id, planId: id, planRevision: z.literal(1),
   grant: z.strictObject({ grantId: id, revision: z.literal(1), revokeEpoch: z.literal(0) }),
+  // Ordered by binding, exactly one row each; the digest is over these exact pins.
+  grants: z.array(GrantPin).length(planningGrantBindings.length)
+    .refine(pins => pins.every((pin, index) => pin.binding === planningGrantBindings[index]), 'planning_grant_set'),
+  grantSetDigest: digest,
   manifestRevision: revision.min(1), manifestDigest: digest, routeId: id, requestRevision: revision.min(1), requestDigest: digest,
   scopeEpoch: revision, membershipEpoch: revision, issuedAt: z.iso.datetime(), expiresAt: z.iso.datetime(),
 });
@@ -23,7 +37,7 @@ export type PlanningClaimReceipt = z.infer<typeof PlanningClaimReceiptSchema>;
 
 // A refusal parks the Run; none of them is retried into a new grant.
 export const planningClaimRefusals = ['unclaimable', 'manifest_unpinned', 'manifest_mismatch', 'attempt_conflict', 'manifest_changed',
-  'grant_expired', 'grant_revoked'] as const;
+  'grant_expired', 'grant_revoked', 'grant_set_mismatch'] as const;
 export type PlanningClaimRefusal = (typeof planningClaimRefusals)[number];
 const Refusal = z.enum(planningClaimRefusals);
 
@@ -77,6 +91,12 @@ export async function claimTelegramPlanning(broker: Pick<ConnectionBroker, 'run'
     if (receipt.manifestDigest !== manifest.digest || receipt.manifestRevision !== manifest.claims.revision) {
       return { kind: 'parked', code: 'manifest_changed' } as const;
     }
+    // The set digest covers exactly the returned pins, and the publish pin is the receipt's publish grant.
+    const publish = receipt.grants.find(pin => pin.binding === 'publish');
+    if (canonicalDigest(receipt.grants) !== receipt.grantSetDigest || publish?.grantId !== receipt.grant.grantId
+        || publish.resourceId !== receipt.planId) {
+      return { kind: 'parked', code: 'grant_set_mismatch' } as const;
+    }
     return { kind: 'claimed', receipt, manifest } as const;
   });
 }
@@ -85,18 +105,19 @@ export async function claimTelegramPlanning(broker: Pick<ConnectionBroker, 'run'
 // request took the shared recovery lock first (`recoveryShared`); this takes the route/binding/pin keys shared and asks
 // the 0114 definer. Anything but 'live' denies with the parking code, so the transaction rolls back before any start.
 export const planningLiveCodes = ['unclaimable', 'manifest_changed', 'manifest_unpinned', 'manifest_mismatch', 'grant_expired',
-  'grant_revoked'] as const;
+  'grant_revoked', 'grant_set_mismatch'] as const;
 const Live = z.union([z.literal('live'), z.enum(planningLiveCodes)]);
 
-export type PlanningClaimRef = { attemptId: string; planId: string; grantId: string };
+export type PlanningClaimRef = { attemptId: string; planId: string; grantId: string; grantSetDigest: string };
 
 export async function requireTelegramPlanningLive(sql: Sql, binding: PlanningClaimsBinding, claim: PlanningClaimRef) {
   for (const key of telegramPlanningFenceKeys(binding)) {
     await sql.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))', [key]);
   }
-  // The definer matches the attempt, its plan and its grant together: the receipt the turn carries must name exactly them.
-  const { rows } = await sql.query('SELECT v2.telegram_planning_live($1, $2, $3) AS live',
-    [id.parse(claim.attemptId), id.parse(claim.planId), id.parse(claim.grantId)]);
+  // The definer matches the attempt, its plan, its publish grant and its grant-set digest together: the receipt the turn
+  // carries must name exactly them.
+  const { rows } = await sql.query('SELECT v2.telegram_planning_live($1, $2, $3, $4) AS live',
+    [id.parse(claim.attemptId), id.parse(claim.planId), id.parse(claim.grantId), digest.parse(claim.grantSetDigest)]);
   const live = Live.parse(rows[0]?.live);
   if (live !== 'live') return deny(`planning_${live}`);
 }
@@ -115,6 +136,15 @@ export class TelegramPlanningAttempts {
 
   fence(sql: Sql, claim: PlanningClaimRef): Promise<void> {
     return requireTelegramPlanningLive(sql, this.binding(), claim);
+  }
+
+  // One grant of the attempt's set by (attempt, binding), read on the caller's transaction when given: never looked up
+  // by tool or Brain alone, which two concurrent Goals of one Product share. The stored body, parsed; undefined if none.
+  async grantOf(claim: Pick<PlanningClaimRef, 'attemptId'>, binding: PlanningGrantBinding, sql?: Sql): Promise<Grant | undefined> {
+    const read = async (tx: Sql) => (await tx.query('SELECT v2.telegram_planning_grant($1, $2) AS body',
+      [id.parse(claim.attemptId), z.enum(planningGrantBindings).parse(binding)])).rows[0]?.body;
+    const body = sql ? await read(sql) : await this.broker.run(this.worker, { purpose: 'reason', action: 'read' }, read);
+    return body === null || body === undefined ? undefined : GrantSchema.parse(body);
   }
 
   readonly grant: IngressPolicy['grant'] = async (context, request) => {

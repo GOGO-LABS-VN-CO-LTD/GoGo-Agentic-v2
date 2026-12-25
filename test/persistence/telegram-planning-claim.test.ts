@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { OPERATION_REGISTRY, RolePolicySchema, rolePolicyDigest } from '../../src/contracts/policy.ts';
 import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
-import { claimTelegramPlanning } from '../../src/persistence/telegram-planning-claim.ts';
+import { claimTelegramPlanning, planningGrantBindings } from '../../src/persistence/telegram-planning-claim.ts';
 import { telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts';
 import { telegramPlanningManifestBytes } from '../../src/planning/telegram-planning-manifest.ts';
 import type { SignedTelegramPlanningManifest } from '../../src/planning/telegram-planning-manifest.ts';
@@ -27,8 +27,16 @@ const signed = signPlanningManifest(planningTestClaims({ environmentId, scope: g
 const manifestDigest = sha256(telegramPlanningManifestBytes(signed.claims));
 const path = { scope: gogo, goalId: 'tg-' + 'a'.repeat(64) };
 const input = { path, logicalRunId: 'goal-' + 'b'.repeat(64), createCursor: { sequence: 1, token: 'c'.repeat(64) } };
+// The seven pins in binding order, as the 0115 definer returns them.
+const pins = planningGrantBindings.map((name, index) => ({ binding: name,
+  grantId: name === 'publish' ? 'tgp-publish-' + '3'.repeat(64) : 'tgp-grant-' + String(index).repeat(64),
+  revision: 1, revokeEpoch: 0, resourceKind: name === 'publish' ? 'plan' : name.startsWith('caller_evidence') ? 'brain' : 'tool',
+  resourceId: name === 'publish' ? 'tgp-plan-' + '2'.repeat(64) : name.startsWith('caller_evidence') ? 'planning-brain'
+    : name.endsWith('synthesis') ? 'reasoning-launcher-openrouter' : 'reasoning-launcher-claude',
+  capabilityDigest: String(index).repeat(64), expiresAt: '2026-12-25T00:30:00.000Z' }));
 const receipt = { attemptId: 'tgp-attempt-' + '1'.repeat(64), planId: 'tgp-plan-' + '2'.repeat(64), planRevision: 1,
-  grant: { grantId: 'tgp-publish-' + '3'.repeat(64), revision: 1, revokeEpoch: 0 }, manifestRevision: 1, manifestDigest,
+  grant: { grantId: 'tgp-publish-' + '3'.repeat(64), revision: 1, revokeEpoch: 0 }, grants: pins, grantSetDigest: canonicalDigest(pins),
+  manifestRevision: 1, manifestDigest,
   routeId: route.routeId, requestRevision: 1, requestDigest: 'd'.repeat(64), scopeEpoch: 1, membershipEpoch: 1,
   issuedAt: '2026-12-25T00:00:00.000Z', expiresAt: '2026-12-25T00:30:00.000Z' };
 
@@ -89,10 +97,19 @@ void test('#574 TGP-P1b the planning claim runs in the recovery lock order and r
 
 void test('#574 TGP-P1b a planning claim the definer refuses, or one pinned to another manifest, parks without a receipt', async () => {
   for (const code of ['unclaimable', 'manifest_unpinned', 'manifest_mismatch', 'attempt_conflict', 'manifest_changed', 'grant_expired',
-    'grant_revoked']) {
+    'grant_revoked', 'grant_set_mismatch']) {
     assert.deepEqual((await claim({ claim: code })).outcome, { kind: 'parked', code });
   }
   assert.deepEqual((await claim({ claim: { ...receipt, manifestDigest: 'e'.repeat(64) } })).outcome, { kind: 'parked', code: 'manifest_changed' });
+  // tgp1b-producer.md §2a: a set digest over other pins, or a publish pin that is not the receipt's grant, parks.
+  assert.deepEqual((await claim({ claim: { ...receipt, grantSetDigest: 'e'.repeat(64) } })).outcome, { kind: 'parked', code: 'grant_set_mismatch' });
+  const swapped = pins.map(pin => pin.binding === 'publish' ? { ...pin, grantId: 'tgp-publish-' + '4'.repeat(64) } : pin);
+  assert.deepEqual((await claim({ claim: { ...receipt, grants: swapped, grantSetDigest: canonicalDigest(swapped) } })).outcome,
+    { kind: 'parked', code: 'grant_set_mismatch' });
+  // A receipt missing a binding (a publish-only 0114 receipt) or out of order is an error, never a claim.
+  await assert.rejects(claim({ claim: { ...receipt, grants: pins.slice(-1), grantSetDigest: canonicalDigest(pins.slice(-1)) } }));
+  const reordered = [...pins].reverse();
+  await assert.rejects(claim({ claim: { ...receipt, grants: reordered, grantSetDigest: canonicalDigest(reordered) } }));
   // No pinned manifest, or one past its window: the claim never reaches the Goal or the definer.
   for (const [manifest, code] of [[null, 'planning_manifest_unpinned'],
     [signPlanningManifest({ ...signed.claims, notAfter: '2026-12-24T00:00:00.000Z' }, key.privateKey), 'planning_manifest_expired']] as const) {

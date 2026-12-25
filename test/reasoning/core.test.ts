@@ -103,7 +103,8 @@ void test('checkpoint loss, old versions, poisoned scratch, stale route and othe
   assert.throws(() => nextScratch(record, turn), /stale_reasoning_checkpoint/);
   assert.throws(() => nextScratch({ ...record, path: { ...record.path, scope: productB } }, turn), /stale_reasoning_checkpoint/);
   // #574 TGP-P1b: only a synthesis carrying a 0114 claim that the caller verified live starts without a checkpoint.
-  const planningClaim = { attemptId: 'tgp-attempt-' + '1'.repeat(64), planId: 'tgp-plan-' + '2'.repeat(64), grantId: 'tgp-publish-' + '3'.repeat(64) };
+  const planningClaim = { attemptId: 'tgp-attempt-' + '1'.repeat(64), planId: 'tgp-plan-' + '2'.repeat(64), grantId: 'tgp-publish-' + '3'.repeat(64),
+    grantSetDigest: '4'.repeat(64) };
   const synthesis = { ...turn, args: { ...turn.args, role: 'synthesis' as const, previous: null } };
   const claimed = { ...synthesis, args: { ...synthesis.args, planningClaim } };
   assert.throws(() => nextScratch(null, synthesis), /reasoning_checkpoint_required/);

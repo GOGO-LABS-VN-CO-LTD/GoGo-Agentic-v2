@@ -116,6 +116,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   telegram_planning_manifests: rule(none),
   // 0114: the worker reads only its own planning claims; only the claim definer (v2_policy) writes them.
   telegram_planning_attempts: rule(rows(['command'], { actor: true })),
+  telegram_planning_attempt_grants: rule(rows(['command'], { actor: true })),
   usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   v1_import_history: rule(rows(['goal_read', 'command'])),

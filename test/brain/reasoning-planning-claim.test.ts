@@ -9,7 +9,7 @@ import { harness } from './reasoning-harness.ts';
 // dispatch and provider call are replaced (a real Effects needs PostgreSQL), so these cases observe the Activity's own
 // start/settle and retry decisions.
 const planningClaim = { attemptId: 'tgp-attempt-' + '1'.repeat(64), planId: 'tgp-plan-' + '2'.repeat(64),
-  grantId: 'tgp-publish-' + '3'.repeat(64) };
+  grantId: 'tgp-publish-' + '3'.repeat(64), grantSetDigest: '4'.repeat(64) };
 
 function port(live = true) {
   const seen = { verify: 0, fence: 0 };

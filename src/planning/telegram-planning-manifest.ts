@@ -8,6 +8,8 @@ import { digest, id, ProductSchema, sameScope, SubjectSchema, text } from '../co
 import type { Product } from '../contracts/scope.ts';
 import { TelegramIntakeRouteSchema } from '../persistence/telegram-intake.ts';
 import type { TelegramIntakeRoute } from '../persistence/telegram-intake.ts';
+import { launcherTool } from '../reasoning/routes.ts';
+import type { ReasoningProvider } from '../reasoning/routes.ts';
 import { Profile } from './critique-ledger.ts';
 
 // TGP-P1b step 2 §2 (#574): the commissioned planning authority of one production Telegram route. The Owner signs
@@ -30,6 +32,10 @@ const Repository = z.strictObject({
   allowedPaths: z.array(ceiling).min(1).max(32), riskFloor: RiskSchema,
   commandIds: ids.min(1), checkIds: ids.min(1), actionIds: ids,
 });
+
+// A registered read-only launcher manifest, pinned by exact id, version, registered digest and destination.
+const LauncherPin = z.strictObject({ manifestId: id, manifestVersion: id, manifestHash: digest,
+  destination: z.enum(['openrouter', 'claude']) });
 
 export const TelegramPlanningClaimsSchema = z.strictObject({
   version: z.literal(1), kind: z.literal('telegram-planning-manifest'),
@@ -62,6 +68,14 @@ export const TelegramPlanningClaimsSchema = z.strictObject({
     operation: z.literal('plan.publish'), resourceKind: z.literal('plan'), purpose: z.literal('planning'),
     delegationAllowed: z.literal(false), exportAllowed: z.literal(false),
   }),
+  // TGP-P1b 2a (tgp1b-producer.md §2a): the Owner's standing order for the per-attempt provider grants the planning
+  // claim mints beside the publish grant: caller grants for effect.preplan_read on both pinned launchers and for
+  // evidence.read/export on the signed Brain, and the launchers' business grants. The grantor is
+  // publishGrantPolicy.grantor (the Goal Owner); the grantee is `worker`. A manifest without it parks the claim.
+  providerGrantPolicy: z.strictObject({
+    policyVersion: id, ttlSeconds: z.int().positive().max(3600), brainId: id,
+    launchers: z.strictObject({ synthesis: LauncherPin, challenger: LauncherPin }),
+  }),
   budget: z.strictObject({ windowId: id, billingAccountId: id, costCenterId: id, capMicros: z.int().positive().max(100_000_000) }),
   models: z.strictObject({ planner: model, critic: model }),
   critique: z.strictObject({ profile: Profile }),
@@ -82,11 +96,16 @@ export const publishGrantTtlCeilingSeconds = 3600;
 // `none` audit (purpose `command`) and publishes the plan (purpose `planning`); the claimed synthesis starts through
 // the generic preplan effect `effect.preplan_read`, which the registry admits only with privilege `dispatch` under
 // purpose `reason`. Installer and doctor require all of them; nothing is implied.
-export const planningWorkerPrivileges = ['command', 'dispatch'] as const;
-export const planningWorkerPurposes = ['command', 'planning', 'reason'] as const;
+// Astra 2a §0: it also reads (`read`, purpose `reason`) and exports (`export`, purpose `verify`) evidence. No
+// `execution`, `effect.dispatch`, `plan.decide` or Owner role.
+export const planningWorkerPrivileges = ['command', 'dispatch', 'read', 'export'] as const;
+export const planningWorkerPurposes = ['command', 'planning', 'reason', 'verify'] as const;
+// The slot each pinned launcher serves, and its registered identity for the signed budget window.
+export const planningLauncherSlots = { synthesis: 'openrouter', challenger: 'claude' } as const;
 
 export const telegramPlanningManifestCodes = ['planning_manifest_subjects', 'planning_manifest_invalid', 'planning_manifest_signature', 'planning_manifest_binding',
-  'planning_manifest_expired', 'planning_manifest_models', 'planning_manifest_catalog', 'planning_manifest_route_scope'] as const;
+  'planning_manifest_expired', 'planning_manifest_models', 'planning_manifest_catalog', 'planning_manifest_route_scope',
+  'planning_manifest_launchers'] as const;
 export type TelegramPlanningManifestCode = (typeof telegramPlanningManifestCodes)[number];
 const refuse = (code: TelegramPlanningManifestCode): never => { throw new Error(code); };
 
@@ -152,6 +171,14 @@ export function requireTelegramPlanningClaims(claims: TelegramPlanningClaims, bi
   if (!repo || repo.baseRef !== binding.route.baseRef
       || !binding.route.allowedPaths.every(requested => repo.allowedPaths.some(top => within(top, requested)))) {
     refuse('planning_manifest_route_scope');
+  }
+  // Each pinned launcher is the registered read-only launcher of its slot for the signed budget window.
+  for (const [slot, destination] of Object.entries(planningLauncherSlots) as [keyof typeof planningLauncherSlots, ReasoningProvider][]) {
+    const pin = claims.providerGrantPolicy.launchers[slot];
+    const tool = launcherTool(destination, claims.budget.windowId);
+    if (pin.destination !== destination || pin.manifestId !== tool.manifestId || pin.manifestVersion !== tool.manifestVersion) {
+      refuse('planning_manifest_launchers');
+    }
   }
   return claims;
 }

@@ -7,6 +7,7 @@ import { integrationShards, v2UnitShards, verificationShard } from './ci-shards.
 import { policySchema, unitExpectation, type Policy } from './trusted-admission/contract.ts';
 import { observeSuite } from './trusted-admission/gate.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
+import { checkoutBans } from './trusted-admission/retirement.ts';
 import { pilotCasesForGate } from './trusted-admission/temporal-pilot.ts';
 
 type Gate = Extract<Policy['roster'][number], { kind: 'tap' }>;
@@ -38,14 +39,15 @@ function directNames(lines: readonly string[], title: string): { names: string[]
   return inside ? { names, failed } : undefined;
 }
 
-export function slotReport(gate: Gate, tap: string): SlotReport {
+/** `retiredCases`: standing bans of the retirement ledger for this slot (retirement.ts). */
+export function slotReport(gate: Gate, tap: string, retiredCases?: readonly string[]): SlotReport {
   const lines = tap.split(/\r?\n/u);
   const report: SlotReport = { slot: gate.slot, minimum: gate.minimum, observed: undefined, failed: undefined,
     missingRequired: [], unprotectedTopLevel: [], problems: [], edits: [] };
   const unit = unitExpectation(gate);
   if (unit) {
     try {
-      const observation = observeSuite(gate, tap);
+      const observation = observeSuite(retiredCases?.length ? { ...gate, retiredCases: [...retiredCases] } : gate, tap);
       if (observation.kind !== 'tap') throw new Error('Expected V2 unit TAP observation');
       const conditionalPassed = observation.conditionalPassed ?? 0;
       report.observed = observation.directPassed - conditionalPassed;
@@ -177,7 +179,7 @@ export function unitPartitionProblems(scripts: Record<string, string>, cwd: stri
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const policy = policySchema.parse(JSON.parse(readFileSync(new URL('./trusted-admission/policy.json', import.meta.url), 'utf8')));
-  const [slot, file] = process.argv.slice(2);
+  const [slot, file, target] = process.argv.slice(2);
   if (!slot) {
     const { scripts } = JSON.parse(readFileSync('package.json', 'utf8')) as { scripts: Record<string, string> };
     const problems = [...registryProblems(policy, integrationShards), ...unitPartitionProblems(scripts, process.cwd())];
@@ -188,10 +190,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
   const gate = policy.roster.find(entry => entry.slot === slot);
   if (gate?.kind !== 'tap' || !file) {
-    console.error('Usage: slot-report.ts [<slot> <tap-log>]  (no arguments: registry consistency check)');
+    console.error('Usage: slot-report.ts [<slot> <tap-log> [<target-sha>]]  (no arguments: registry consistency check)');
     process.exit(2);
   }
-  const report = slotReport(gate, readFileSync(file, 'utf8'));
+  const retiredCases = checkoutBans(process.cwd(), gate.slot, target);
+  const report = slotReport(gate, readFileSync(file, 'utf8'), retiredCases);
   console.log(JSON.stringify(report, null, 2));
   // Owner 2026-12-10: the minimum covers every observed case. A pending raise fails like a lost case.
   for (const problem of report.problems) console.error(`::error::${slot}: ${problem}`);

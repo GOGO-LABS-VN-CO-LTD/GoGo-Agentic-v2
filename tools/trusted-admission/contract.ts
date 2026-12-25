@@ -27,13 +27,26 @@ const tapGate = z.strictObject({
   skipped: count.optional(),
   conditionalCases: z.array(label).refine(names => new Set(names).size === names.length, 'Duplicate conditional case').optional(),
   pilotCases: z.array(label).min(1).refine(names => new Set(names).size === names.length, 'Duplicate pilot case').optional(),
+  // #578: derived only by the protected retirement rule (retirement.ts), never read from a policy file.
+  retiredCases: z.array(z.string().min(1).max(4096)).min(1)
+    .refine(names => new Set(names).size === names.length, 'Duplicate retired case').optional(),
+  retirement: z.strictObject({ from: id, to: id, count: id, measurementDigest: z.string().regex(/^[0-9a-f]{64}$/),
+    proofDigest: z.string().regex(/^[0-9a-f]{64}$/) }).optional(),
 }).refine(({ slot, skipped, conditionalCases, pilotCases }) =>
   (skipped === undefined && conditionalCases === undefined) ||
   (v2UnitShard(slot) !== undefined && skipped !== undefined && conditionalCases !== undefined &&
     skipped >= conditionalCases.length && pilotCases === undefined),
-  'Unit skip expectations require both skipped and conditionalCases on a V2 unit slot');
+  'Unit skip expectations require both skipped and conditionalCases on a V2 unit slot')
+  .refine(({ skipped, conditionalCases, retiredCases, retirement }) => (retiredCases === undefined && retirement === undefined) ||
+    (skipped !== undefined && conditionalCases !== undefined &&
+      (retiredCases ?? []).every(name => !conditionalCases.includes(name))),
+  'Retired cases require unit skip expectations and cannot name a conditional case')
+  .refine(({ minimum, retirement }) => retirement === undefined ||
+    (retirement.to === minimum && retirement.to < retirement.from && retirement.from - retirement.count <= retirement.to),
+  'A retirement must lower the minimum by at most its counted cases');
 const gate = z.discriminatedUnion('kind', [checkGate, tapGate]);
-export const policySchema = z.strictObject({
+/** The policy the protected checkout enforces, including gate fields only protected code derives. */
+export const effectivePolicySchema = z.strictObject({
   version: id,
   gateVersion: id,
   roster: z.array(gate).min(2).max(256).refine(
@@ -41,6 +54,11 @@ export const policySchema = z.strictObject({
     'Policy requires v2 first and unique slot IDs',
   ),
 });
+/** A policy file. A candidate cannot declare retired cases. */
+export const policySchema = effectivePolicySchema.refine(
+  policy => policy.roster.every(entry => entry.kind !== 'tap' || (entry.retiredCases === undefined && entry.retirement === undefined)),
+  'Retired cases come only from the protected retirement rule',
+);
 
 export const scopeSchema = z.enum(['none', 'v2', 'full']);
 export const evaluationSchema = z.strictObject({
@@ -158,6 +176,10 @@ const caseLabels = {
   'integration-g5-stop': ['VerifiedStopUnder20ContendedRuns'],
   'integration-g5-workspace': ['FixRoundResumesSameSessionAndTree', 'G4 #272 Telegram catalog poll and publication replay'],
 } satisfies Record<string, readonly string[]>;
+/** Any label of the protected case registry, in any slot (pilot lists included). */
+export function isProtectedCaseLabel(name: string): boolean {
+  return Object.values(caseLabels).some(labels => (labels as readonly string[]).includes(name));
+}
 export function protectedCaseLabel(gateSlot: string, name: string) {
   return Object.entries(caseLabels).find(([key]) => key === gateSlot)?.[1].find(label => label === name) ?? unknownEvidence;
 }
@@ -303,7 +325,7 @@ const payload = z.strictObject({
 export const contextSchema = z.strictObject({
   // Resolved from the current protected policy, PR and bound execution request.
   binding: requestBinding,
-  policy: policySchema,
+  policy: effectivePolicySchema,
   controller: expectedRun,
   executor: expectedRun,
   // Protected scheduler assignment for this attempt. Job/step display names carry no identity.

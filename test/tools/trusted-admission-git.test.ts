@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -8,6 +9,7 @@ import type { TestContext } from 'node:test';
 import { v2UnitShards } from '../../tools/ci-shards.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 import { executorRequest, gateCommand, hash, policyPath, policySchema, rosterDigest, selectRoster } from '../../tools/trusted-admission/contract.ts';
+import { forwardsToSurvivor, gitBaseMeasurer, ledgerPath, readLedger, valueImports } from '../../tools/trusted-admission/retirement.ts';
 import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
@@ -685,7 +687,7 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
 });
 
 void test('#558 inspect admits only the exact recovery cut-over to the protected resume slot', t => {
-  const { dir, write, snapshot } = newRepo(t);
+  const { dir, write, snapshot, reset } = newRepo(t);
   type Tap = Extract<(typeof protectedPolicy.roster)[number], { kind: 'tap' }>;
   // The stage-1 protected gates, fixed so the cut-over keeps proving its own admission after it merges.
   const kept = ['#415/A-02 Owner quarantine resolution requires trusted proof', '#415/A-05 abandon decision belongs to its Owner command'];
@@ -758,4 +760,230 @@ void test('#558 inspect admits only the exact recovery cut-over to the protected
   // The resume slot can only move cases it already names in the protected policy.
   assert.throws(() => inspect(dir, 'develop', staged, snapshot('Move through an unprotected resume edit', widened), staged),
     /recovery minimum must be at least 16/);
+
+  // #578: the standing retirement rule. A V2 unit slot drops at most the counted cases of whole test files deleted with
+  // a production module they import; the counts come from running each deleted file alone on the evaluated base, and the
+  // append-only ledger keeps the names banned. Kept inside this test so the stage keeps the unit A and B counts.
+  const blobOid = (bytes: string) => createHash('sha1').update(`blob ${Buffer.byteLength(bytes)}\0`).update(bytes).digest('hex');
+  const slotB = 'integration-v2-unit-b';
+  const unitB = find(slotB);
+  assert.ok(unitB?.kind === 'tap' && unitB.skipped !== undefined && unitB.conditionalCases !== undefined);
+  assert.deepEqual(readLedger(new Map([[ledgerPath, { mode: '100644', oid: '1'.repeat(40) }]]),
+    () => readFileSync(join(root, ledgerPath))), (JSON.parse(readFileSync(join(root, ledgerPath), 'utf8')) as { retired: unknown[] }).retired);
+  // Real data: while #577 has not landed, the closed-ports test imports the module it retires with.
+  const liveTest = 'test/brain/closed-ports.test.ts';
+  if (existsSync(join(root, liveTest))) {
+    assert.ok(valueImports(liveTest, readFileSync(join(root, liveTest), 'utf8')).includes('src/brain/closed-ports.ts'));
+  }
+
+  const FROM = unitB.minimum;
+  const activeB: Tap = { ...unitB };
+  const prefix = 'V2_PG_IT=0 V2_G5_WORKSPACE_IT=0 V2_TEMPORAL_IT=0 V2_TEMPORAL_UNIT=0 node --import tsx --test --test-reporter=tap --test-concurrency=1';
+  const [alpha, beta, gamma, delta] = ['test/brain/alpha.test.ts', 'test/brain/beta.test.ts', 'test/brain/gamma.test.ts', 'test/brain/delta.test.ts'];
+  const deltaHelper = 'test/brain/delta-helper.ts';
+  const cases = (names: string[], body = '') => names.map(name => `void test(${JSON.stringify(name)}, () => { ${body} });`).join('\n');
+  const alphaModule = ['export const alpha = () => 1;', 'export function alphaTwice(value: number): number {',
+    '  return value * 2 + alpha();', '}', "export const alphaLabel = 'alpha implementation';", ''].join('\n');
+  const alphaSource = (more = '', module = '../../src/alpha.ts') => [
+    "import { test } from 'node:test';", `import { alpha } from '${module}';`, "import type { Shared } from '../../src/shared.ts';",
+    "import { registerExtra } from './alpha-extra.ts';", cases(['alpha one'], 'alpha();'),
+    // 'alpha two' is registered by a helper: the base run credits it to the file that runs it.
+    'registerExtra();', more, ''].join('\n');
+  const sources: Record<string, string> = {
+    [alpha]: alphaSource(),
+    'test/brain/alpha-extra.ts': "import { test } from 'node:test';\nexport function registerExtra() { void test('alpha two', () => {}); }\n",
+    [beta]: ["import { test } from 'node:test';", "import { beta } from '../../src/beta.ts';", cases(['beta one', 'beta two'], 'beta();'), ''].join('\n'),
+    [gamma]: ["import { test } from 'node:test';", "import type { Shared } from '../../src/shared.ts';", cases(['gamma one', 'gamma two']), ''].join('\n'),
+    'src/alpha.ts': alphaModule, 'src/beta.ts': 'export const beta = () => 2;\n',
+    'src/shared.ts': 'export type Shared = number;\n',
+    [delta]: ["import { test } from 'node:test';", "import { help } from './delta-helper.ts';", cases(['delta one'], 'help();'), ''].join('\n'),
+    [deltaHelper]: 'export const help = () => 3;\n',
+  };
+  const command = (files: string[], runner = prefix) => [runner, ...files].join(' ');
+  const packageJson = (files: string[], runner?: string) => JSON.stringify({ scripts: { 'test:v2:b': command(files, runner) } }, null, 2);
+  const counted: Record<string, string[]> = { [alpha]: ['alpha one', 'alpha two'], [beta]: ['beta one', 'beta two'], [gamma]: ['gamma one', 'gamma two'],
+    [delta]: ['delta one'] };
+  const ledgerJson = (entries: object[]) => JSON.stringify({ version: 1, retired: entries });
+  const entry = (file: string) => ({ slot: slotB, file, blob: blobOid(sources[file]!), cases: counted[file]! });
+  const policyWithB = (b: Tap) => JSON.stringify({ ...protectedPolicy, roster: protectedPolicy.roster.map(gate => gate.slot === slotB ? b : gate) });
+  const origin: { commit?: string } = {};
+  const baseWith = (message: string, change: () => void = () => {}, parents: string[] = []) => {
+    const from = parents[0] ?? origin.commit;
+    if (from) reset(from);
+    for (const [path, bytes] of Object.entries(sources)) write(path, bytes);
+    write(policyPath, policyWithB(activeB));
+    write('package.json', packageJson([alpha, beta, gamma, delta]));
+    write(ledgerPath, ledgerJson([]));
+    change();
+    return snapshot(message, ...parents);
+  };
+  const retireBase = baseWith('#578 protected base with retirable files');
+  origin.commit = retireBase;
+  type Cut = { remove?: string[]; files?: string[]; b?: Tap; ledger?: object[]; runner?: string; extra?: () => void };
+  const cut = (message: string, parent: string, { remove = [alpha, 'src/alpha.ts'], files = [beta, gamma, delta], b = { ...activeB, minimum: FROM - 2 },
+    ledger = [entry(alpha)], runner, extra }: Cut = {}) => {
+    reset(parent);
+    for (const path of remove) rmSync(join(dir, path), { recursive: true, force: true });
+    write('package.json', packageJson(files, runner));
+    write(policyPath, policyWithB(b));
+    write(ledgerPath, ledgerJson(ledger));
+    extra?.();
+    return snapshot(message, parent);
+  };
+  const admit = (head: string, base = retireBase, control = base) => inspect(dir, 'develop', base, head, control);
+  const gateB = (policy: typeof protectedPolicy) => policy.roster.find((gate): gate is Tap => gate.kind === 'tap' && gate.slot === slotB)!;
+
+  // GREEN: one file, the measured N (a helper-registered case included), proof and bans bound into the request digest.
+  // A cold batch that runs out of time cannot publish or cache partial measurements.
+  const fixtureScript = command([alpha, beta, gamma, delta]);
+  assert.equal(gitBaseMeasurer(dir, retireBase, 1)(fixtureScript, [alpha, beta]), undefined);
+  const measureSlots = gitBaseMeasurer(dir, retireBase);
+  assert.deepEqual(measureSlots(fixtureScript, [alpha])?.get(alpha)?.counted, counted[alpha]);
+  // Simulate time spent in the first slot. The next cold file cannot start a fresh controller budget.
+  const later = Date.now() + 8 * 60_000;
+  const clock = t.mock.method(Date, 'now', () => later);
+  try {
+    assert.equal(measureSlots(fixtureScript, [beta]), undefined);
+  } finally {
+    clock.mock.restore();
+  }
+  const alphaHead = cut('Retire alpha', retireBase);
+  const alphaCut = admit(alphaHead);
+  const alphaGate = gateB(alphaCut.policy);
+  assert.deepEqual(alphaGate, { ...activeB, minimum: FROM - 2, retiredCases: ['alpha one', 'alpha two'],
+    retirement: { from: FROM, to: FROM - 2, count: 2, measurementDigest: alphaGate.retirement!.measurementDigest,
+      proofDigest: alphaGate.retirement!.proofDigest } });
+  assert.throws(() => requireUnchangedPolicy(alphaCut.evaluation), /policy changed/);
+  const request = executorRequest({ ...alphaCut.evaluation, repositoryId: 1, pullRequest: 577 }, alphaCut.policy, { runId: 21, attempt: 1 }, 'a'.repeat(64));
+  assert.equal(rosterDigest(request.roster), alphaCut.evaluation.rosterDigest);
+  // F-06: lowering by less than N (new cases added in the same PR) is admitted and binds N and the actual target.
+  const partial = gateB(admit(cut('N-1', retireBase, { b: { ...activeB, minimum: FROM - 1 } })).policy);
+  assert.deepEqual([partial.minimum, partial.retirement?.from, partial.retirement?.to, partial.retirement?.count], [FROM - 1, FROM, FROM - 1, 2]);
+  const beyond = { ...partial, minimum: FROM - 3, retirement: { ...partial.retirement!, to: FROM - 3 } };
+  assert.throws(() => rosterDigest(protectedPolicy.roster.map(gate => gate.slot === slotB ? beyond : gate)), /at most its counted cases/);
+  // Another file with the same N yields a different proof and request digest.
+  const betaCut = admit(cut('Retire beta', retireBase, { remove: [beta, 'src/beta.ts'], files: [alpha, gamma, delta], ledger: [entry(beta)] }));
+  assert.equal(gateB(betaCut.policy).minimum, FROM - 2);
+  assert.notEqual(gateB(betaCut.policy).retirement?.proofDigest, alphaGate.retirement?.proofDigest);
+  assert.notEqual(betaCut.evaluation.rosterDigest, alphaCut.evaluation.rosterDigest);
+  // GREEN: two files in one slot.
+  const both = admit(cut('Retire alpha and beta', retireBase, { remove: [alpha, beta, 'src/alpha.ts', 'src/beta.ts'], files: [gamma, delta],
+    b: { ...activeB, minimum: FROM - 4 }, ledger: [entry(alpha), entry(beta)] }));
+  assert.deepEqual([gateB(both.policy).minimum, gateB(both.policy).retiredCases], [FROM - 4, ['alpha one', 'alpha two', 'beta one', 'beta two']]);
+  // GREEN: a re-export whose target is deleted with it still proves the implementation is gone.
+  const viaEntry = baseWith('Alpha imported through a re-export', () => {
+    write('src/alpha-entry.ts', "export { alpha } from './alpha.ts';\n");
+    write(alpha, alphaSource('', '../../src/alpha-entry.ts'));
+  });
+  const viaEntryLedger = [{ ...entry(alpha), blob: blobOid(alphaSource('', '../../src/alpha-entry.ts')) }];
+  assert.equal(gateB(admit(cut('Retire alpha and its re-export', viaEntry, { remove: [alpha, 'src/alpha.ts', 'src/alpha-entry.ts'],
+    ledger: viaEntryLedger }), viaEntry).policy).minimum, FROM - 2);
+  const survivor = new Map([['src/shared.ts', { mode: '100644', oid: blobOid(sources['src/shared.ts']!) }]]);
+  const forwards = (source: string) => forwardsToSurvivor('src/config.ts', source, survivor);
+  assert.equal(forwards("import type { Shared } from './shared.ts'; export default { value: 1 } satisfies Shared;"), false);
+  assert.equal(forwards("import { type Shared } from './shared.ts'; export type { Shared };"), false);
+  assert.equal(forwards("export { type Shared } from './shared.ts';"), false);
+  assert.equal(forwards("import { config as original } from './shared.ts'; export { original as default };"), true);
+  assert.equal(forwards("import config from './shared.ts'; export default config;"), true);
+  // GREEN: an ordinary PR under the stage rule gains no field and keeps the protected roster digest.
+  reset(retireBase);
+  write('README.md', '# Ordinary\n');
+  const ordinary = admit(snapshot('Ordinary PR', retireBase));
+  assert.deepEqual(gateB(ordinary.policy), activeB);
+
+  // Runtime: the reduced gate rejects any record that still carries a banned name, header only included.
+  const counts = { minimum: FROM - 2, skipped: activeB.skipped!, conditionalCases: activeB.conditionalCases! };
+  requireObservation(observeSuite(alphaGate, unitTap(counts)), alphaGate);
+  const withName = (line: string) => unitTap(counts).replace('ok 1 - case 1\n', line);
+  for (const tap of [
+    withName('ok 1 - alpha one\n'),
+    withName('ok 1 - alpha two # TODO later\n'),
+    unitTap(counts).replace(/^(ok \d+) - offline case # SKIP offline$/m, '$1 - alpha one # SKIP offline'),
+    withName(['# Subtest: suite', '    ok 1 - alpha one', '    1..1', 'ok 1 - suite', '  ---', "  type: 'suite'", '  ...', ''].join('\n'))
+      .replace('# suites 0', '# suites 1'),
+    withName(['# Subtest: alpha one', '    ok 1 - case 1', '    1..1', 'ok 1 - case 1 wrapper', '  ---', "  type: 'suite'", '  ...', ''].join('\n'))
+      .replace('# suites 0', '# suites 1'),
+    withName('not ok 1 - alpha one\n'),
+  ]) assert.throws(() => observeSuite(alphaGate, tap), /V2 unit TAP reports a retired case/);
+
+  // GREEN (F-01): the next PR keeps the minimum without a policy edit and still carries the standing ban.
+  reset(alphaHead);
+  write('README.md', '# Next PR\n');
+  const nextHead = snapshot('Next PR after the cut', alphaHead);
+  const next = admit(nextHead, alphaHead);
+  assert.deepEqual(gateB(next.policy), { ...activeB, minimum: FROM - 2, retiredCases: ['alpha one', 'alpha two'] });
+  assert.throws(() => observeSuite(gateB(next.policy), withName('ok 1 - alpha one\n')), /retired case/);
+  reset(alphaHead);
+  write(policyPath, policyWithB({ ...activeB, minimum: FROM - 2, conditionalCases: [...activeB.conditionalCases!, 'alpha one'] }));
+  assert.throws(() => admit(snapshot('Propose a retired conditional name', alphaHead), alphaHead), /protected list contains a retired case/i);
+  // F-04: restoring the old test path outside the slot command exempts nothing.
+  reset(alphaHead);
+  write(alpha, sources[alpha]!);
+  write('test/brain/alpha-extra.ts', sources['test/brain/alpha-extra.ts']!);
+  assert.deepEqual(gateB(admit(snapshot('Restore the retired path', alphaHead), alphaHead).policy).retiredCases, ['alpha one', 'alpha two']);
+  // GREEN: a second retirement on the new base appends to the ledger.
+  const betaHead = cut('Retire beta after alpha', alphaHead, { remove: [beta, 'src/beta.ts'], files: [gamma, delta],
+    b: { ...activeB, minimum: FROM - 4 }, ledger: [entry(alpha), entry(beta)] });
+  const second = admit(betaHead, alphaHead);
+  assert.deepEqual([gateB(second.policy).minimum, gateB(second.policy).retirement?.from], [FROM - 4, FROM - 2]);
+  // GREEN: a branch behind the tip keeps its older ledger (no removal is read) and gets every standing ban of the target.
+  const behind = admit(nextHead, betaHead);
+  assert.deepEqual(gateB(behind.policy).retiredCases, ['alpha one', 'alpha two', 'beta one', 'beta two']);
+
+  // A head without the ledger delta isolates the proof: with the guard removed the derived entry no longer matches the
+  // empty ledger, so the assertion still fails, with the ledger error instead of the minimum error.
+  const refused = (reason: string, head: string, base = retireBase, control = base) =>
+    assert.throws(() => admit(head, base, control), new RegExp(`${slotB} minimum must be at least`), reason);
+  const bare = (message: string, parent: string, options: Cut = {}) => cut(message, parent, { ledger: [], ...options });
+  const alphaBare = bare('Retire alpha without the ledger delta', retireBase);
+  assert.throws(() => admit(alphaBare), /ledger must append/);
+  // RED: proof guards, each varied alone.
+  refused('Production module survives', bare('Keep the module', retireBase, { remove: [alpha] }));
+  refused('Unrelated module deleted', bare('Delete beta module', retireBase, { remove: [alpha, 'src/beta.ts'] }));
+  refused('Type-only import is no witness', bare('Delete gamma and shared', retireBase, { remove: [gamma, 'src/shared.ts'], files: [alpha, beta, delta] }));
+  refused('Module moved outside src/tools', bare('Move the module', retireBase, { extra: () => write('lib/alpha.ts', alphaModule) }));
+  refused('Module renamed with edits', bare('Rename the module with edits', retireBase,
+    { extra: () => write('src/impl/alpha-impl.ts', `${alphaModule}export const alphaNote = 'edited while moving';\n`) }));
+  refused('Implementation appended to an existing module', bare('Fold alpha into beta', retireBase,
+    { extra: () => write('src/beta.ts', sources['src/beta.ts']! + alphaModule) }));
+  refused('Re-export of a surviving module', bare('Delete only the re-export', viaEntry, { remove: [alpha, 'src/alpha-entry.ts'] }), viaEntry);
+  refused('One of two files has no witness', bare('Alpha with beta but beta module kept', retireBase, {
+    remove: [alpha, beta, 'src/alpha.ts'], files: [gamma, delta], b: { ...activeB, minimum: FROM - 4 } }));
+  refused('Only a test helper is a witness', bare('Delete delta and its helper', retireBase, { remove: [delta, deltaHelper], files: [alpha, beta, gamma],
+    b: { ...activeB, minimum: FROM - 1 } }));
+  refused('Directory at the test path', bare('Directory at test path', retireBase, { extra: () => write(`${alpha}/index.ts`, 'export {};\n') }));
+  refused('Directory at the module path', bare('Directory at module path', retireBase, { extra: () => write('src/alpha.ts/index.ts', 'export {};\n') }));
+  refused('Runner edited', bare('Edit the runner', retireBase, { runner: `${prefix} --test-timeout=1000` }));
+  refused('Files reordered', bare('Reorder', retireBase, { files: [gamma, beta, delta] }));
+  refused('Another file dropped', bare('Drop gamma too', retireBase, { files: [beta, delta] }));
+  refused('Lowers by N + 1', cut('N+1', retireBase, { b: { ...activeB, minimum: FROM - 3 } }));
+  refused('Changes skip', cut('Skip', retireBase, { b: { ...activeB, minimum: FROM - 2, skipped: activeB.skipped! - 1 } }));
+  const altControl = baseWith('Control with another alpha blob', () => write(alpha, `${sources[alpha]}// edited\n`), [retireBase]);
+  refused('Control tree differs', alphaBare, retireBase, altControl);
+  const altBase = baseWith('Target tip with another alpha blob', () => write(alpha, `${sources[alpha]}// edited\n`), [retireBase]);
+  refused('Target tree differs', alphaBare, altBase, retireBase);
+  const altOrigin = baseWith('Origin with another alpha blob', () => write(alpha, `${sources[alpha]}// edited\n`));
+  const restored = baseWith('Tip restores alpha', () => {}, [altOrigin]);
+  refused('Merge-base tree differs', bare('Cut from the other origin', altOrigin), restored);
+  // RED: the base measurement decides what counts (F-05), each property varied alone.
+  for (const [reason, more] of [
+    ['Measured skip', "void test('alpha skipped', { skip: 'offline' }, () => {});"],
+    ['Measured failure', "void test('alpha fails', () => { throw new Error('broken'); });"],
+    ['Protected label', cases([activeB.conditionalCases![0]!])],
+    ['Protected registry label', cases(['#289 G5 attempt cancellation via Owner CLI and worker entry: running'])],
+  ] as const) {
+    const base = baseWith(reason, () => write(alpha, alphaSource(more)));
+    refused(reason, bare(reason, base), base);
+  }
+  // RED: the ledger must append exactly the derived entries.
+  assert.throws(() => admit(cut('Missing ledger entry', retireBase, { ledger: [] })), /ledger must append/);
+  reset(alphaHead);
+  write(ledgerPath, ledgerJson([]));
+  assert.throws(() => admit(snapshot('Drop the ledger entry', alphaHead), alphaHead), /ledger must append/);
+  reset(alphaHead);
+  write(ledgerPath, ledgerJson([entry(alpha), entry(alpha)]));
+  assert.throws(() => admit(snapshot('Claim alpha again', alphaHead), alphaHead), /ledger must append/);
+  // RED: a candidate cannot declare the proof or the bans itself.
+  assert.throws(() => policySchema.parse(JSON.parse(policyWithB(alphaGate))), /protected retirement rule/);
+  assert.throws(() => admit(cut('Declares the proof', retireBase, { b: alphaGate })), /protected retirement rule/);
 });

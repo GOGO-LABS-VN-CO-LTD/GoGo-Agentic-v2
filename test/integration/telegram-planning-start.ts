@@ -6,6 +6,7 @@ import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import { snapshotTarget, telegramSnapshotWriter } from '../../src/context/telegram-snapshot.ts';
 import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
+import type { PlannerTurn } from '../../src/entry/production-planning.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../../src/persistence/policy.ts';
@@ -15,7 +16,7 @@ import { TelegramPlanningAttempts } from '../../src/persistence/telegram-plannin
 import type { PlanningClaimReceipt, PlanningClaimRef } from '../../src/persistence/telegram-planning-claim.ts';
 import { ClaimedPlanningStore, ClaimedTurnInProgress, CLAIMED_SYNTHESIS_LEASE_MS, startClaimedPlanningTurn }
   from '../../src/persistence/telegram-planning-start.ts';
-import { ClaimedProviderRequests, ClaimedReceiptVerifier, ClaimedReconciler } from '../../src/persistence/telegram-planning-trusted.ts';
+import { ClaimedPlannerDispatch, ClaimedProviderRequests, ClaimedReceiptVerifier, ClaimedReconciler } from '../../src/persistence/telegram-planning-trusted.ts';
 import type { ProviderRequestReadback } from '../../src/persistence/telegram-planning-trusted.ts';
 import { buildClaimedTurn, TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
@@ -302,36 +303,52 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   const dispatchState = async (live: { turn: ClaimedTurn }) => z.string().parse((await withConnection(admin, sql => sql.query(
     'SELECT dispatch_state FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2', [scope, live.turn.turnId]))).rows[0]?.dispatch_state);
 
-  // Dispatch, then the worker's sealed observation (its receipt says 0.05 USD on its request).
+  // Dispatch through the provider adapter (tgp1b-adapter.md): its compare-and-set pending -> dispatched, one POST, the
+  // provider's request ID bound before it answers. The provider here is a counting fake (the worker holds no key).
   const reconciler = new ClaimedReconciler(admin, environmentId);
   const proof = (live: { turn: ClaimedTurn }, tag: string) => 'tgp-proof-' + canonicalDigest([live.turn.turnId, tag]);
   const stopEvidence = { evidenceId: 'tgp-stop-evidence', revision: 1, digest: 'a'.repeat(64) };
-  await started.checkLease(new AbortController().signal, true);
-  assert.equal(await dispatchState(winner), 'dispatched');
-  // Row 6, lost ACK / replayed dispatch: only the pending -> dispatched winner may call the provider; a second dispatch
-  // of the same start is refused, so a replay never sends a second request.
-  await assert.rejects(started.checkLease(new AbortController().signal, true), denied('claimed_planning_deadline'));
-  // Row 7: a live lease is never closed by the reconciler.
-  assert.equal(await reconciler.reconcile(winner.turn, proof(winner, 'live')), 'in_progress');
   const requestId = 'gen-' + winner.turn.turnId.slice(-16);
   const receipt = { raw: { source: 'provider', eventId: requestId, sourceVersion: 'openrouter-chat-v1', usage: { input_tokens: 10, output_tokens: 5 } },
     served: winner.turn.invocation.requested, servedSource: 'provider_reported', providerRequestId: requestId } as const;
+  const output = { candidate: { title: 'Kế hoạch' } };
+  let posts = 0;
+  const planner: PlannerTurn = async () => {
+    posts += 1;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    return { ok: true, receipt, proposal: output, billedMicros: 50_000 };
+  };
+  const dispatcher = new ClaimedPlannerDispatch(admin, environmentId, planner);
+  // A lease that is not the start's never dispatches.
+  assert.deepEqual(await dispatcher.dispatch(winner.turn, 'tgp-lease-' + '0'.repeat(64), 'Plan'), { kind: 'refused' });
+  assert.equal(await dispatchState(winner), 'pending');
+  // Row 6: two concurrent IPC requests for the same start, then a replay (a lost ACK retried): exactly one POST.
+  const dispatched = await Promise.all([dispatcher.dispatch(winner.turn, started.leaseId, 'Plan'),
+    dispatcher.dispatch(winner.turn, started.leaseId, 'Plan')]);
+  assert.deepEqual(dispatched.map(outcome => outcome.kind).sort(), ['answered', 'refused']);
+  assert.deepEqual(await dispatcher.dispatch(winner.turn, started.leaseId, 'Plan'), { kind: 'refused' });
+  assert.equal(posts, 1);
+  assert.equal(await dispatchState(winner), 'dispatched');
+  // The worker has no dispatch of its own any more, and cannot run the adapter's compare-and-set.
+  assert.equal(await workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read', recoveryShared: true }, async sql =>
+    (await sql.query('SELECT v2.check_telegram_planning_start($1,$2,$3,true) AS ok',
+      [winner.turn.turnId, winner.claimRef.grantSetDigest, started.leaseId])).rows[0]?.ok), false);
+  await assert.rejects(asWorker(`SELECT v2.dispatch_claimed_turn('${winner.turn.turnId}', '${started.leaseId}')`),
+    (error: unknown) => sqlState(error) === '42501');
+  // Row 7: a live lease is never closed by the reconciler.
+  assert.equal(await reconciler.reconcile(winner.turn, proof(winner, 'live')), 'in_progress');
   const generations = new Map<string, Awaited<ReturnType<ProviderRequestReadback>>>();
   const readback: ProviderRequestReadback = id => Promise.resolve(generations.get(id) ?? { kind: 'missing' });
   const observationKey = randomBytes(32);
   const store = new ClaimedPlanningStore(workerBroker.transactions, worker, winner.turn,
     new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',
     new ClaimedReceiptVerifier(admin, environmentId, readback));
-  const output = { candidate: { title: 'Kế hoạch' } };
   await store.observe({ output, receipt, billedUsd: 0.05 });
   // Row 7, observation first: the sealed observation is the fact; the reconciler never closes the start over it.
   assert.equal(await reconciler.reconcile(winner.turn, proof(winner, 'observed')), 'observed');
-  // No request bound by the adapter: the worker's own receipt never settles; the reservation stays.
-  await assert.rejects(store.settle(), denied('claimed_planning_reconciliation_required'));
   const adapter = new ClaimedProviderRequests(admin, environmentId);
-  // The adapter binds only under the live start's lease, once.
+  // The adapter bound the request under the live start's lease, once: another lease or another ID is refused.
   await assert.rejects(adapter.bind(winner.turn, 'tgp-lease-' + '0'.repeat(64), requestId), denied('claimed_planning_provider_request_unbound'));
-  await adapter.bind(winner.turn, started.leaseId, requestId);
   await adapter.bind(winner.turn, started.leaseId, requestId);
   await assert.rejects(adapter.bind(winner.turn, started.leaseId, 'gen-other'), (error: unknown) => sqlState(error) === '23505');
   // Row 7: a stop proof for another request than the bound one, or with the CLI's terminal kind on an API turn, is refused.
@@ -375,7 +392,8 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   // superuser's write). Its settlement (failed, cost unknown, not reported) still runs while the grant is expired.
   const loserExpiry = await exportGrant(loser);
   await setGrantExpiry(loser, "issued_at + interval '1 millisecond'");
-  await assert.rejects(loserStarted.checkLease(new AbortController().signal, true), denied('planning_grant_expired'));
+  assert.deepEqual(await dispatcher.dispatch(loser.turn, loserStarted.leaseId, 'Plan'), { kind: 'refused' });
+  assert.equal(posts, 1);
   assert.equal(await dispatchState(loser), 'pending');
   await assert.rejects(reconciler.recordStop(loser.turn, { terminal: 'provider_terminal', proofId: proof(loser, 'pending'),
     launcherManifestId: loser.turn.tool.manifestId, providerRequestId: 'gen-' + loser.turn.turnId.slice(-16), evidence: stopEvidence }),

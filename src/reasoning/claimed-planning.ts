@@ -1,9 +1,9 @@
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { deny } from '../contracts/scope.ts';
-import type { PlannerTurn } from '../entry/production-planning.ts';
 import { ClaimedPlanningStore, startClaimedPlanningTurn } from '../persistence/telegram-planning-start.ts';
 import type { ClaimedStart } from '../persistence/telegram-planning-start.ts';
+import type { ClaimedDispatch } from '../persistence/telegram-planning-trusted.ts';
 import { MAX_PROMPT_BYTES } from './routes.ts';
 import type { RouteSelection } from './routes.ts';
 
@@ -17,7 +17,9 @@ import type { RouteSelection } from './routes.ts';
 export type ClaimedSynthesisPorts = {
   start: (input: ClaimedStart) => ReturnType<typeof startClaimedPlanningTurn>;
   store: Pick<ClaimedPlanningStore, 'observe' | 'settle' | 'author'>;
-  planner: PlannerTurn;
+  // The provider adapter's port (IPC): its compare-and-set dispatches the start, it sends the one POST and binds the
+  // provider's request ID before it answers (tgp1b-adapter.md). The worker holds no provider key.
+  dispatch: ClaimedDispatch;
 };
 
 export async function runClaimedSynthesis(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string) {
@@ -33,10 +35,11 @@ export async function runClaimedSynthesis(input: ClaimedStart, ports: ClaimedSyn
   const stopped = new AbortController();
   const signal = AbortSignal.any([input.signal, stopped.signal, AbortSignal.timeout(remaining)]);
   try {
-    // Dispatch is the last fence: refused or unreached, the start stays pending and settles absent once its lease
-    // ends. After dispatch a lost reply is never settled as absent: it needs reconciliation.
-    await lease.checkLease(signal, true);
-    const result = await ports.planner(prompt, signal);
+    // The adapter's dispatch is the last fence: refused, the start stays pending and settles absent once its lease ends.
+    // After dispatch a lost reply (the IPC answer never arrived) is never settled as absent: it needs reconciliation.
+    const outcome = await ports.dispatch(input.turn, lease.leaseId, prompt, signal);
+    if (outcome.kind === 'refused') return deny('claimed_planning_dispatch_refused');
+    const { result } = outcome;
     await ports.store.observe({ output: result.ok ? canonicalJson(result.proposal) : null, receipt: result.receipt,
       ...(result.ok ? { billedUsd: result.billedMicros / 1_000_000 } : {}) });
   } finally {

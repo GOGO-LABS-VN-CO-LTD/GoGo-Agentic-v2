@@ -97,6 +97,23 @@ compose() { # run-dir, compose args...
   F05_RUN_DIR="$run" docker compose --project-directory "$here" -f "$here/compose.yml" --env-file "$run/stack.env" \
     --env-file "$run/ports.env" "$@"
 }
+# Service logs and the front's attempt lines on stderr, after the TAP stream ended, with every per-run secret value
+# (secrets mount, stack.env JWT secret, gate DSN password) and anything bearer- or JWT-shaped replaced.
+dump_logs() {
+  local run=$1 expressions=() value
+  for value in "$(cat "$run/secrets/pg-admin-password")" "$(sed -n 's/^BRAIN_JWT_SECRET=//p' "$run/stack.env")" \
+    "$(sed -n 's#^postgres://[^:]*:\([^@]*\)@.*#\1#p' "$run/secrets/gate-dsn")"; do
+    [[ -n "$value" ]] && expressions+=(-e "s#${value}#<redacted>#g")
+  done
+  expressions+=(-e 's#[Bb]earer [A-Za-z0-9._~+/=-]*#Bearer <redacted>#g'
+    -e 's#eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*#<jwt-redacted>#g')
+  compose "$run" logs --no-color --timestamps front cognee-gate collector > "$run/services.log" 2>&1 || true
+  { echo "F05 log: --- front, cognee-gate, collector (last 400 lines, redacted) ---"
+    tail -n 400 "$run/services.log" | sed "${expressions[@]}" | sed 's/^/F05 log: /'
+    echo "F05 log: --- front attempts ---"
+    sed "${expressions[@]}" "$run/front/attempts.log" 2>/dev/null | sed 's/^/F05 log: /' || true
+  } >&2
+}
 if [[ "$command" == up && -n "$out" && -n "${3:-}" && -n "${4:-}" ]]; then
   run=$(cd "$out" && pwd)
   [[ -f "$run/stack.env" && ! -e "$run/ports.env" ]] || { echo "F05 up: needs a fresh pki run dir" >&2; exit 1; }
@@ -125,12 +142,13 @@ if [[ "$command" == up && -n "$out" && -n "${3:-}" && -n "${4:-}" ]]; then
   printf 'F05_PG_PORT=%s\nF05_ADMIN_PORT=%s\nF05_FRONT_PORT=%s\nF05_MODELS_DIR=%s\n' "$(free)" "$(free)" "$(free)" "$models" \
     > "$run/ports.env"
   compose "$run" up --detach --no-build --pull never postgres collector cognee-gate front \
-    > "$run/compose-up.log" 2>&1 || { tail -n 40 "$run/compose-up.log" >&2; exit 1; }
+    > "$run/compose-up.log" 2>&1 || { tail -n 40 "$run/compose-up.log" >&2; dump_logs "$run"; exit 1; }
   echo "F05 up: $run"
   exit 0
 fi
 if [[ "$command" == down && -n "$out" ]]; then
   run=$(cd "$out" && pwd)
+  dump_logs "$run"
   compose "$run" logs --no-color > "$run/compose.log" 2>&1 || true
   compose "$run" down --volumes --timeout 20 > "$run/compose-down.log" 2>&1
   echo "F05 down: $run"

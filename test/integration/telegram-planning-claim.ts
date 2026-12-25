@@ -89,7 +89,15 @@ export async function telegramPlanningClaimCases({ admin, goal, owner, commissio
   assert.deepEqual(publish.grant, receipt.grant);
   assert.equal(await attempts.grant(worker, { ...publish, resource: { ...planResource, resourceId: 'tgp-plan-' + '9'.repeat(64) } }), undefined);
   assert.equal(await attempts.grant(worker, { ...publish, operation: 'goal.read' }), undefined);
-  await new PolicyGate(workerBroker as never).authorize(worker, publish, { kind: 'read' }, () => Promise.resolve());
+  // PolicyGate accepts the minted grant (caller-grant lookup + decision). Checked without recording: an allow for
+  // plan.publish is recorded only with the publish command's own `command` binding (0075 record_policy_allow), which
+  // the publish path supplies; a `read` binding is refused there by design (Linux run 51790708464).
+  await workerBroker.transactions.run(worker, { purpose: 'planning', action: 'read' },
+    sql => new PolicyGate(workerBroker as never).checkIn(sql, worker, publish, { kind: 'explain' }));
+  // The same check for another plan's resource refuses.
+  await assert.rejects(workerBroker.transactions.run(worker, { purpose: 'planning', action: 'read' },
+    sql => new PolicyGate(workerBroker as never).checkIn(sql, worker,
+      { ...publish, resource: { ...planResource, resourceId: 'tgp-plan-' + '9'.repeat(64) } }, { kind: 'explain' })));
 
   // No runtime role writes claims or publish grants directly.
   for (const statement of [`INSERT INTO v2.telegram_planning_attempts (attempt_id) VALUES ('tgp-attempt-${'0'.repeat(64)}')`,

@@ -14,6 +14,9 @@ import { DatabaseError } from 'pg';
 import { DomainDenial } from '../../src/contracts/scope.ts';
 import { telegramIntakeGoalCreatedReply, telegramIntakeRepoUnclearReply, telegramOnce } from '../../src/entry/telegram.ts';
 import { telegramIntakeGoalPath } from '../../src/persistence/telegram-intake.ts';
+import { OPERATION_REGISTRY } from '../../src/contracts/policy.ts';
+import type { TelegramProductionHost } from '../../src/entry/telegram-production-config.ts';
+import type { TelegramBotTransport } from '../../src/telegram/get-updates.ts';
 import { ArtifactEncryption, BrainQueries } from '../../src/persistence/brain.ts';
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
@@ -248,15 +251,41 @@ type IntakeClaim = { generation: string; update_id: string; message_digest: stri
 
 // #376 A2: committed Goal state behind the intake lane. A transaction that rolls back leaves no trace.
 type IntakeGoals = { goals: Map<string, number>; inbox: Map<string, Record<string, unknown>>;
-  requests: Map<string, Record<string, unknown>>; bindings: Map<string, string> };
-const emptyIntakeGoals = (): IntakeGoals => ({ goals: new Map(), inbox: new Map(), requests: new Map(), bindings: new Map() });
+  requests: Map<string, Record<string, unknown>>; bindings: Map<string, string>; wakes: Map<string, number>; keys: Map<string, string> };
+const emptyIntakeGoals = (): IntakeGoals => ({ goals: new Map(), inbox: new Map(), requests: new Map(), bindings: new Map(), wakes: new Map(), keys: new Map() });
 const copyIntakeGoals = (state: IntakeGoals): IntakeGoals => ({ goals: new Map(state.goals), inbox: new Map(state.inbox),
-  requests: new Map(state.requests), bindings: new Map(state.bindings) });
+  requests: new Map(state.requests), bindings: new Map(state.bindings), wakes: new Map(state.wakes), keys: new Map(state.keys) });
+
+// TGP-P1 (#574): the production composition over the fixture database. Only Telegram and Temporal are faked.
+// Loaded on use, so the cases before #574 do not depend on the production modules.
+async function productionFixtureHost(pool: ConnectionPool, transport: TelegramBotTransport, client: Client, route: typeof intakeRoute,
+  statusGrants: readonly string[]): Promise<TelegramProductionHost> {
+  const { TelegramProductionConfigSchema } = await import('../../src/entry/telegram-production-config.ts');
+  const config = TelegramProductionConfigSchema.parse({
+    profile: 'telegram-production', environmentId: fixtureDeployment.environmentId, scope: gogo, rolePolicy: fixtureDeployment.rolePolicy,
+    pins: { policyDigest: fixturePolicyDigest, registryDigest: canonicalDigest(OPERATION_REGISTRY) },
+    bot: { botId: route.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' },
+    intake: { chatId: route.chatId, ownerUserId: route.ownerUserId, repository: route.repository, baseRef: route.baseRef,
+      allowedPaths: route.allowedPaths },
+    senderSessionId: 'tg-intake-owner',
+    database: { appDsnFile: '/fixture/app.dsn', login: 'gogo_telegram_app', name: 'gogo_production' },
+    temporal: { address: '127.0.0.1:7233', namespace: 'gogo-telegram-production', controlBuildId: 'control-1', reasoningBuildId: 'reasoning-1' },
+    reasoningNotAfter: '2026-12-31',
+    journal: { directory: '/fixture/journal', witness: '/fixture/witness.json', keyFile: '/fixture/journal.key' },
+    gateFile: '/fixture/gate', credentialRoot: '/fixture/credentials', forbiddenRoots: ['/fixture/share'], pollIntervalMs: 1000,
+    grants: statusGrants.map(topic => ({ goalId: intakeGoal(Number(topic)).goalId, operation: 'telegram.command.goal-status',
+      grant: { grantId: 's4a-status-' + topic, revision: 1, revokeEpoch: 1 } })),
+  });
+  return { config, route, bot: config.bot, pool, journal: { head: () => Promise.resolve(genesis) }, transport,
+    verifyBot: () => Promise.resolve(), gate: () => Promise.resolve(), client,
+    pollOperator: { externalId: 'poll-service', sessionId: 'poll-service' }, close: () => Promise.resolve() };
+}
 
 async function telegramIntakeFixture({ routeRows = true, botBound = false, owner = true, route = intakeRoute,
   claims = new Map<string, IntakeClaim>(), failLedgerOnce = false, afterGate, loseAck = false, grantRef = true,
-  closeResponse, replyResponse, bindConflict = false, wake, stopAfterCreate = false, revokeAfterCreate = false, revokeAfterSending = false, bindError }:
-  { routeRows?: boolean; botBound?: boolean; owner?: boolean; route?: typeof intakeRoute; claims?: Map<string, IntakeClaim>;
+  closeResponse, replyResponse, bindConflict = false, wake, stopAfterCreate = false, revokeAfterCreate = false, revokeAfterSending = false, bindError,
+  production, temporalDown = false }:
+  { production?: { statusGrants: readonly string[] }; temporalDown?: boolean; routeRows?: boolean; botBound?: boolean; owner?: boolean; route?: typeof intakeRoute; claims?: Map<string, IntakeClaim>;
     failLedgerOnce?: boolean; afterGate?: (claims: Map<string, IntakeClaim>, pollStarted: boolean) => boolean; loseAck?: boolean;
     closeResponse?: { status: number; body: unknown }; replyResponse?: { status: number; body: unknown }; grantRef?: boolean; bindConflict?: boolean; wake?: (path: unknown) => Promise<'sent' | 'pending' | 'closed'>;
     stopAfterCreate?: boolean; revokeAfterCreate?: boolean; revokeAfterSending?: boolean; bindError?: Error } = {}) {
@@ -295,6 +324,10 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
       grantCalls.push([...args]);
       return [{ ref: grantRef ? { grantId: createGrant(String(args[1])).grantId, revision: 1, revokeEpoch: 0 } : null }];
     }
+    if (sql.includes('v2.policy_caller_grants') && args[6] === 'telegram.command.goal-status') {
+      return [{ body: { ...direct({ scope: gogo, kind: 'goal', resourceId: String(args[5]) }, 'owner-review', 'read', false, cli),
+        grantId: String(args[1]) } }];
+    }
     if (sql.includes('v2.policy_caller_grants')) return [{ body: createGrant(String(args[5])) }];
     if (sql.includes('v2.bind_telegram_intake_goal')) {
       bindCalls.push([...args]);
@@ -332,12 +365,33 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
     if (sql.includes('SELECT * FROM v2.goal_heads')) {
       const sequence = state.goals.get(String(args[1]));
       return sequence === undefined ? [] : [{ revision: sequence, sequence, scope_epoch: cli.scopeEpoch, plan_id: null,
-        admission_open: false, intake_digest: null, workflow_terminal_pending: false }];
+        admission_open: false, intake_digest: null, workflow_terminal_pending: false,
+        workflow_wake_sequence: state.wakes.get(String(args[1])) ?? 0, workflow_key: state.keys.get(String(args[1])) ?? null }];
+    }
+    // TGP-P1 (#574): GoalIngress.wake reads the Goal's environment and records the wake cursor after Temporal accepted it.
+    if (sql.includes('AS environment FROM v2.goals')) {
+      return state.goals.has(String(args[1])) ? [{ environment: fixtureDeployment.environmentId }] : [];
+    }
+    if (sql.includes('SET workflow_key=$3')) {
+      state.keys.set(String(args[1]), String(args[2]));
+      return [{}];
+    }
+    if (sql.includes('SET workflow_wake_sequence=GREATEST')) {
+      state.wakes.set(String(args[1]), Math.max(state.wakes.get(String(args[1])) ?? 0, Number(args[2])));
+      return [{}];
+    }
+    if (sql.includes('SELECT topic_id FROM v2.telegram_intake_topics')) {
+      return [...claims].filter(([topic, claim]) => claim !== 'foreign' && topic > String(args[2])
+        && ['pending', 'sending', 'sent'].includes(claim.reply_state ?? '')).map(([topic_id]) => ({ topic_id }))
+        .sort((a, b) => a.topic_id.localeCompare(b.topic_id)).slice(0, Number(args[3]));
     }
     if (sql.includes('SET revision=$3')) { state.goals.set(String(args[1]), Number(args[3])); return [{}]; }
     if (sql.includes('v2.policy_command_replay')) return [{ linked: true }];
     if (sql.includes('SELECT owner_id,owner_actor')) return [{ owner_id: cli.principal.subject.principalId,
       owner_actor: cli.principal.subject.actorId }];
+    // OwnerReview's Goal Owner check behind a bound Topic command.
+    if (sql.includes('SELECT owner_actor,owner_id FROM v2.goals')) return state.goals.has(String(args[1])) ? [{
+      owner_actor: cli.principal.subject.actorId, owner_id: cli.principal.subject.principalId }] : [];
     if (sql.includes('SELECT clock_timestamp')) return [{ now: new Date('2026-12-23T00:00:00Z') }];
     if (sql.includes("pg_advisory_xact_lock(hashtextextended('telegram-intake-binding:'")) fenced = true;
     if (sql.includes('v2.resolve_principal') && args[0] === 'worker') return [{
@@ -399,7 +453,32 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
       return [{}];
     }
   } });
-  const run = (updates: unknown[]) => telegramOnce({
+  const starts: unknown[] = [];
+  const temporal = { connection: { withDeadline: (_deadline: number, work: () => Promise<unknown>) => work() },
+    workflow: { signalWithStart: (...args: unknown[]) => {
+      if (temporalDown) return Promise.reject(new Error('fixture_temporal_unavailable'));
+      starts.push(args);
+      return Promise.resolve();
+    } } } as unknown as Client;
+  const transport: TelegramBotTransport = request => {
+    requests.push(request);
+    if (request.method === 'getUpdates') return Promise.resolve({ status: 200, body: { ok: true, result: pending } });
+    if (request.method === 'closeForumTopic') {
+      assert.ok(fenced);
+      assert.equal(recorded.get(Number((claims.get(String(request.body.message_thread_id)) as { update_id: string }).update_id)), 'rejected');
+      return Promise.resolve(closeResponse ?? { status: 200, body: { ok: true, result: true } });
+    }
+    if (request.body.text === telegramIntakeGoalCreatedReply.text) assert.ok(fenced, 'ACK must hold the revocation fence');
+    if (loseAck) throw new Error('fixture_ack_lost');
+    return Promise.resolve(replyResponse ?? { status: 200, body: { ok: true, result: { message_id: 1 } } });
+  };
+  let pending: unknown[] = [];
+  const production574 = production && (async () => {
+    const { telegramProductionOnceConfig } = await import('../../src/entry/telegram-production.ts');
+    return telegramProductionOnceConfig(await productionFixtureHost(f.pool, transport, temporal, route, production.statusGrants),
+      { control: { goalArtifacts: emptyGoalIntake } }, temporal);
+  });
+  const run = async (updates: unknown[]) => production574 ? (pending = updates, telegramOnce(await production574())) : telegramOnce({
     pool: f.pool, journal: { head: () => Promise.resolve(genesis) }, deployment: { ...fixtureDeployment, telegramProduct: gogo },
     bot: { botId: address.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' },
     pollOperator: { externalId: 'poll-service', sessionId: 'poll-service' }, senderSessionId: 'tg-intake-owner',
@@ -432,7 +511,8 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
   const sent = () => requests.filter(({ method }) => method === 'sendMessage');
   const committed = () => state;
   const revoke = (topic: string) => revoked.add(topic);
-  return { ...f, run, requests, goalWrites, ledger, sent, claims, committed, grantCalls, bindCalls, wakes, revoke };
+  return { ...f, run, requests, goalWrites, ledger, sent, claims, committed, grantCalls, bindCalls, wakes, revoke, starts,
+    revived: () => { temporalDown = false; }, stopNextCreate: () => { stopCreate = true; } };
 }
 
 const intakeGoal = (topicId: number) => telegramIntakeGoalPath(fixtureDeployment.environmentId, intakeRoute, String(topicId));
@@ -1868,4 +1948,95 @@ void test('Goal ingress and command entry points reject malformed payloads befor
   assert.deepEqual(f.writes, []);
   assert.deepEqual(f.decisions, []);
   assert.deepEqual(f.signals, []);
+});
+
+// TGP-P1 (#574): the production composition polls one bot through the intake route and serves its bound Goal Topics in
+// the same lane. GoalIngress.wake is real; Temporal records signalWithStart calls and Telegram is faked.
+const productionLane = { production: { statusGrants: ['501'] } } as const;
+const lanes = (result: { dispositions: readonly { updateId: number; disposition: string }[] }) =>
+  result.dispositions.map(({ updateId, disposition }) => [updateId, disposition]);
+const goalStatus = (updateId: number, topicId: number, overrides: Record<string, unknown> = {}) =>
+  intakeText(updateId, '/goal-status@ProjectBot', { message_thread_id: topicId, ...overrides });
+
+void test('#574 TGP-P1 one production poll reads a bound Goal Topic and accepts a new Topic', async () => {
+  const f = await telegramIntakeFixture(productionLane);
+  await f.run([intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 })]);
+  const result = await f.run([goalStatus(2, 501), intakeText(3, 'Thêm regression test cho validation', { message_thread_id: 503 })]);
+  assert.deepEqual(lanes(result), [[2, 'reply'], [3, 'reply']]);
+  const status = result.dispositions[0]?.reply as { code: string; text: string } | undefined;
+  assert.ok(status && status.code !== telegramIntakeGoalCreatedReply.code && status.text.length > 0);
+  assert.deepEqual(f.sent().map(({ body }) => [body.message_thread_id, body.text]), [
+    [501, telegramIntakeGoalCreatedReply.text], [501, status.text], [503, telegramIntakeGoalCreatedReply.text]]);
+  assert.deepEqual([...f.committed().goals.keys()], [intakeGoal(501).goalId, intakeGoal(503).goalId]);
+  assert.deepEqual(f.decisions.map(({ outcome, operation }) => [outcome, operation]), [['allow', 'goal.create'],
+    ['allow', 'telegram.command.goal-status'], ['allow', 'goal.create']]);
+  // One workflow per Goal, started with the Goal's own workflow ID; the relay found both already notified.
+  assert.deepEqual(f.starts.map(args => ((args as unknown[])[1] as { workflowId: string }).workflowId),
+    [501, 503].map(topic => opaqueWorkflowId(workflowKey(fixtureDeployment.environmentId, intakeGoal(topic)))));
+  assert.deepEqual([...f.committed().wakes], [[intakeGoal(501).goalId, 1], [intakeGoal(503).goalId, 1]]);
+});
+
+void test('#574 TGP-P1 a duplicate intake update and a later Topic message keep one Goal and one workflow', async () => {
+  const f = await telegramIntakeFixture(productionLane);
+  const request = intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 });
+  await f.run([request]);
+  const again = await f.run([request, intakeText(2, 'Thêm validation cho input', { message_thread_id: 501 })]);
+  assert.deepEqual(lanes(again), [[1, 'reply'], [2, 'rejected']]);
+  assert.equal(f.committed().goals.size, 1);
+  assert.equal(f.grantCalls.length, 1);
+  assert.equal(f.writes.filter(sql => sql.includes('INSERT INTO v2.goals')).length, 1);
+  assert.equal(f.sent().length, 1);
+  assert.equal(f.starts.length, 1);
+});
+
+void test('#574 TGP-P1 a Goal committed before its workflow started is started once by the relay', async () => {
+  // The host stops right after the create commit: no wake, no ACK. The restarted lane relays it with no update at all.
+  const stopped = await telegramIntakeFixture({ ...productionLane, stopAfterCreate: true });
+  const request = intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 });
+  await assert.rejects(stopped.run([request]), /fixture_host_stopped/);
+  assert.deepEqual([stopped.committed().goals.size, stopped.starts.length, stopped.sent().length], [1, 0, 0]);
+  await stopped.run([]);
+  assert.equal(stopped.starts.length, 1);
+  // Telegram redelivers the request later: the ACK is sent once and nothing starts again.
+  assert.deepEqual(lanes(await stopped.run([request])), [[1, 'reply']]);
+  await stopped.run([]);
+  assert.deepEqual([stopped.starts.length, stopped.sent().length, stopped.grantCalls.length], [1, 1, 1]);
+  // Temporal is down when the create commits: the ACK is sent and the Goal stays behind its workflow until the relay.
+  const down = await telegramIntakeFixture({ ...productionLane, temporalDown: true });
+  assert.deepEqual(lanes(await down.run([request])), [[1, 'reply']]);
+  assert.deepEqual([down.starts.length, down.committed().wakes.size], [0, 0]);
+  await down.run([]);
+  assert.equal(down.starts.length, 0, 'still down: nothing recorded as woken');
+  down.revived();
+  await down.run([]);
+  await down.run([]);
+  assert.equal(down.starts.length, 1);
+  assert.deepEqual([...down.committed().wakes], [[intakeGoal(501).goalId, 1]]);
+});
+
+void test('#574 TGP-P1 a foreign sender, an unbound Topic, another chat and a callback write nothing', async () => {
+  const f = await telegramIntakeFixture({ production: { statusGrants: [] } });
+  await f.run([intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 })]);
+  const goals = f.goalWrites().length;
+  const updates = [
+    goalStatus(2, 501, { from: { id: 999, is_bot: false } }),
+    goalStatus(3, 777),
+    goalStatus(4, 501, { chat: { id: -9999 } }),
+    { update_id: 5, callback_query: { id: 'cb', from: { id: Number(address.userId), is_bot: false }, data: 'approve',
+      message: goalStatus(5, 501).message } },
+    // The Owner in the bound Topic, but no provisioned grant covers this Goal's status: denied, recorded, no reply.
+    goalStatus(6, 501),
+    intakeText(7, 'Bot echo', { message_thread_id: 501, from: { id: Number(address.botId), is_bot: true } }),
+  ];
+  const result = await f.run(updates);
+  assert.deepEqual(lanes(result), [[2, 'rejected'], [3, 'rejected'], [4, 'rejected'], [5, 'rejected'], [6, 'rejected'], [7, 'bot_origin']]);
+  assert.equal(f.sent().length, 1, 'only the first ACK');
+  assert.equal(f.goalWrites().length, goals);
+  assert.equal(f.committed().goals.size, 1);
+  assert.equal(f.starts.length, 1);
+  assert.deepEqual(f.decisions.filter(({ operation }) => operation === 'telegram.command.goal-status').map(({ outcome }) => outcome), ['deny']);
+  // A lost route stops the production lane before getUpdates.
+  const lost = await telegramIntakeFixture({ ...productionLane, routeRows: false });
+  await assert.rejects(lost.run([intakeText(1, 'x')]), /telegram_host_route_lost/);
+  assert.deepEqual(lost.requests, []);
 });

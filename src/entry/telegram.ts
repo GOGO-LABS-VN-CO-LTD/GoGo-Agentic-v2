@@ -431,6 +431,12 @@ async function telegramIntakeOnce(config: TelegramOnceConfig, host: TelegramHost
         continue;
       }
       if (updateId < offset) return lane.markCursorConflict(poll);
+      // TGP-P1 (#574): one lane per bot. A Topic already bound to an intake Goal is served before intake classifies it.
+      const served = await config.host?.bound?.dispatch({ lane, envelope, update, fence: withIntakeFence });
+      if (served) {
+        dispositions.push(served);
+        continue;
+      }
       const result = await authorize(envelope);
       if (result.ignored) {
         const disposition = result.ignored;
@@ -522,6 +528,7 @@ async function telegramIntakeOnce(config: TelegramOnceConfig, host: TelegramHost
       await withIntakeFence(sql => lane.discardIn(sql, update, 'reply'));
       dispositions.push({ updateId, disposition: 'reply', eventId: null, reply: { ...telegramIntakeGoalCreatedReply } });
     }
+    await config.host?.bound?.afterBatch({ lane, fence: withIntakeFence });
     return { status: 'completed', offset, dispositions };
   });
 }

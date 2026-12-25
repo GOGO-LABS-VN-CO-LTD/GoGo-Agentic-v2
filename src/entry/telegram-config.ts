@@ -4,8 +4,9 @@ import type { GoalPath, Product } from '../contracts/scope.ts';
 import type { AuthenticatedIdentity } from '../persistence/principal-broker.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
-import type { ConnectionPool, DenialAuthority, DeploymentPolicy } from '../persistence/postgres.ts';
+import type { ConnectionPool, DenialAuthority, DeploymentPolicy, Sql } from '../persistence/postgres.ts';
 import type { TelegramIntakeRoute } from '../persistence/telegram-intake.ts';
+import type { TelegramPoll, TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import { telegramPublicBot } from '../planning/telegram-help.ts';
 import type { TelegramRoleCatalog } from '../planning/telegram-help.ts';
 import type { TelegramBotTransport } from '../telegram/get-updates.ts';
@@ -16,6 +17,20 @@ export const ManagedTelegramBotSchema = telegramPublicBot.extend({
 export type ManagedTelegramBot = Readonly<z.infer<typeof ManagedTelegramBotSchema>>;
 
 export type TelegramHostGate = { gate(): Promise<void>; verifyBot(): Promise<void> };
+
+// TGP-P1 (#574): the production lane serves Topics already bound to an intake Goal in the same poll as
+// intake. The intake loop asks it first for every update it has not recorded yet.
+export type TelegramBoundDisposition = { updateId: number; disposition: 'bot_origin' | 'rejected' | 'reply';
+  eventId: null; reply?: { code: string; text: string } };
+export type TelegramIntakeFence = <T>(work: (sql: Sql) => Promise<T>) => Promise<T>;
+export type TelegramBoundLane = {
+  // undefined: no Goal Topic of this route owns the update; intake classifies it.
+  // `fence` holds the intake bot fence and rechecks the route, as every intake cursor write does.
+  dispatch(input: { lane: TelegramPoll; envelope: unknown; update: TelegramPollUpdate; fence: TelegramIntakeFence }):
+    Promise<TelegramBoundDisposition | undefined>;
+  // Runs inside the poll lease after every batch, also an empty one.
+  afterBatch(input: { lane: TelegramPoll; fence: TelegramIntakeFence }): Promise<void>;
+};
 
 // Trusted deployment configuration binds one receiving bot to its Bot API transport.
 export type TelegramOnceConfig = {
@@ -33,9 +48,9 @@ export type TelegramOnceConfig = {
   // The bound Owner whose committed notifications are sent. Host mode uses host.binding.address.
   reportOwner?: TelegramAddress;
   host?: TelegramHostGate & (
-    | { binding: { address: TelegramAddress; path: GoalPath; bindingId: string; reviewRef: string }; intakeRoute?: never }
+    | { binding: { address: TelegramAddress; path: GoalPath; bindingId: string; reviewRef: string }; intakeRoute?: never; bound?: never }
     // A commissioned intake route polls before any Goal binding exists (#269).
-    | { intakeRoute: TelegramIntakeRoute; binding?: never }
+    | { intakeRoute: TelegramIntakeRoute; binding?: never; bound?: TelegramBoundLane }
   );
   authority: CommandAuthority;
   grant: IngressPolicy['grant'];

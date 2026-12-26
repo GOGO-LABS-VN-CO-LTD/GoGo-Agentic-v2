@@ -167,7 +167,7 @@ export async function startClaimedPlanningTurn(input: ClaimedStart) {
 
 export type { ClaimedObservation };
 const Envelope = z.strictObject({ keyId: id, digest, ciphertext: z.base64() });
-const ClaimedAuthor = z.strictObject({ replyDigest: digest, outputDigest: digest, observationDigest: digest, invocationId: id,
+export const ClaimedAuthor = z.strictObject({ replyDigest: digest, outputDigest: digest, observationDigest: digest, invocationId: id,
   providerRequestId: id });
 const ClaimedState = z.strictObject({ dispatchState: z.enum(['pending', 'dispatched', 'absent']), observation: z.unknown(),
   author: z.unknown(), reconciled: z.boolean(), invocation: z.unknown(), settlement: z.unknown(), receipt: z.boolean(),

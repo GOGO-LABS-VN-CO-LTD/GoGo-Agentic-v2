@@ -1166,6 +1166,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await telegramProductionLaneCase(suite, { admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo, race });
     });
 
+  await t.test('#574 TGP-P1b I3b a fresh claimed attempt is critiqued, attested, bound and published once through Commands',
+    { timeout: 60_000 }, async suite => {
+      const { db, caseJournal } = await telegramDatabase(suite, 'v2_telegram_publish');
+      const { telegramPublishCase } = await import('./telegram-publish.ts');
+      await telegramPublishCase(suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, journal: caseJournal, owner: contexts.gogo });
+    });
+
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
     const binding = (activityId: string, attempt = 1) => Object.freeze({
       temporal: Object.freeze({ workflowId: 'goal-' + 'f'.repeat(64), runId: 'run-s10', activityId, attempt }),

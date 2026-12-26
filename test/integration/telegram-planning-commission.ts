@@ -1,20 +1,19 @@
 import assert from 'node:assert/strict';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
-import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
-import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
+import { sha256 } from '../../src/contracts/digests.ts';
 import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
-import { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority } from '../../src/persistence/postgres.ts';
 import type { TelegramIntakeRoute } from '../../src/persistence/telegram-intake.ts';
 import { installTelegramPlanningManifest, readTelegramPlanningManifest } from '../../src/persistence/telegram-planning-manifest.ts';
-import { modelIdentity } from '../../src/reasoning/routes.ts';
 import { gogo, workspace } from '../contracts/fixtures.ts';
-import { planningLauncherManifest, planningLauncherPin, planningTestClaims, planningTestKey, planningTestWindow, signPlanningManifest }
+import { planningLauncherManifest, planningLauncherPin, planningTestKey, planningTestWindow, signPlanningManifest }
   from '../fixtures/telegram-planning-manifest.ts';
 import type { TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { fixtureDeployment, provision } from './pg-fixture.ts';
+import { seedTelegramPlanningCommission, telegramPlanningBinding, telegramPlanningClaims, telegramPlanningWorkers }
+  from './fixtures/telegram-planning-lane.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
 
@@ -27,40 +26,11 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
 }) {
   const key = planningTestKey();
   const scope = scopeKey(gogo);
-  await provision(admin, async sql => {
-    await sql.query('INSERT INTO v2.g5_owner_key_pin (environment_id,spki_digest,spki) VALUES ($1,$2,$3)',
-      [fixtureDeployment.environmentId, key.signerKeyId, key.publicKey.export({ format: 'der', type: 'spki' })]);
-    for (const [service, privileges, purposes] of [['planning-worker', ['command', 'dispatch', 'read', 'export'], ['command', 'planning', 'reason', 'verify']],
-      ['origin-reader', ['goal_read'], ['command']]] as const) {
-      await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-        VALUES ($1,$2,$2,'service',$3,$5,$4)`, [scope, service, owner.scopeEpoch, privileges, purposes]);
-      await sql.query(`INSERT INTO v2.identity_bindings (channel,external_digest,actor_id,scope_id,principal_id,epoch,active)
-        VALUES ('worker',$1,$2,$3,$2,$4,true)`, [sha256(service), service, scope, owner.scopeEpoch]);
-    }
-    // tgp1b-producer.md §2a: both slots' read-only launchers registered and enabled for the signed window, and that
-    // window open (lane g3) around now. Test qualification values; production ones are Owner commissions.
-    for (const destination of ['openrouter', 'claude'] as const) {
-      const manifest = planningLauncherManifest(gogo, destination);
-      const key = [scope, manifest.manifestId, manifest.manifestVersion];
-      await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5)', [...key, canonicalDigest(manifest), manifest]);
-      await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true)', key);
-    }
-    await sql.query(`INSERT INTO v2.reasoning_windows (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
-      VALUES ($1,$2,statement_timestamp()-interval '1 minute',statement_timestamp()+interval '23 hours',20,5000000,'g3')`,
-    [scope, planningTestWindow]);
-  });
-  const binding = { environmentId: fixtureDeployment.environmentId, scope: gogo, route, planner: modelIdentity(productionPlannerRoute),
-    critic: modelIdentity(productionCriticRoute), now: new Date() };
+  await seedTelegramPlanningCommission(admin, owner, key);
+  const binding = telegramPlanningBinding(route);
   // tgp1b-cap.md §1 defaults: the signed route window total holds two planner turns (2 x 425984), so the start cases can
   // show both Goals reserving on one window and a race for the last reservation.
-  const claims = planningTestClaims({ environmentId: fixtureDeployment.environmentId, scope: gogo, route, signerKeyId: key.signerKeyId,
-    capMicros: 851_968, worker: { actorId: 'planning-worker', principalId: 'planning-worker' }, grantor: owner.principal.subject,
-    policyVersion: fixtureDeployment.rolePolicy.policyId,
-    // tgp1b-intake-design.md §1, test qualification only: the harness Owner key signs the direct-input authorization.
-    directInput: true,
-    // tgp1b-intake-design.md §4: signed acceptance requirements park before spend until an acceptance register is
-    // collected (Owner item); the lane commissions none so the claimed synthesis positive path can run.
-    acceptance: [] });
+  const claims = telegramPlanningClaims(route, owner, key, 851_968);
   const claimsFor = (draft: TelegramPlanningClaims) => signPlanningManifest(draft, key.privateKey);
   const edit = (change: (draft: TelegramPlanningClaims) => void, signer = key.privateKey) => {
     const draft = structuredClone(claims);
@@ -155,12 +125,7 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
   await assert.rejects(provision(admin, sql => sql.query('DELETE FROM v2.telegram_planning_manifests').then(() => undefined)),
     (error: unknown) => sqlState(error) === '42501');
 
-  const brokerFor = (service: string) => new PrincipalBroker(app, journal, fixtureDeployment, () => Promise.resolve({
-    externalId: service, sessionId: service, channel: 'worker' }));
-  const workerBroker = brokerFor('planning-worker');
-  const readerBroker = brokerFor('origin-reader');
-  const worker = await workerBroker.resolve(undefined, gogo);
-  const reader = await readerBroker.resolve(undefined, gogo);
+  const { workerBroker, readerBroker, worker, reader } = await telegramPlanningWorkers(app, journal);
   const command = { purpose: 'command', action: 'read' } as const;
   const origins = (sql: { query: (text: string, values: unknown[]) => Promise<{ rows: { n?: number }[] }> }) =>
     sql.query(`SELECT count(*)::int AS n FROM v2.goal_evidence_origins WHERE scope_id=$1 AND goal_id=$2 AND origin='direct'`,

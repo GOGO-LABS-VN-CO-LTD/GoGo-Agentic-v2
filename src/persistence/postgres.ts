@@ -637,7 +637,7 @@ const recovery099Manifest = new Map([...recovery098Manifest,
 const recovery100Manifest = new Map([...recovery099Manifest,
   ['0100_telegram_intake_goal.sql', '119cf36375e9f35270549867f0c31fee70ab774d6fd6a565b02ad32736d3aa9a']]);
 const recovery111Manifest = new Map([...recovery100Manifest,
-  ['0111_brain_receiver_consume.sql', 'bab5f8bb2ef7572009b29e45c416b5fa72ec8053c91f28e11a6582e4d035be9f']]);
+  ['0111_brain_receiver_consume.sql', '15631aeec7621ed717b340965ff1d932261cd3d33238fbd6fcd1d827729734b5']]);
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },

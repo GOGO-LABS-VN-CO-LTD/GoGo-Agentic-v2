@@ -129,9 +129,11 @@ async function registerCases(t: TestContext, scope: PhaseScope, open: (probe: Te
       // PG-A 51780807514: `SELECT ROW(...)::v2.brain_read_head INTO proof` put the whole row into the bigint watermark
       // field. A must select the three columns into the composite variable.
       const { rows: [spend] } = await sql.query(`SELECT pg_get_functiondef(
-        'v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,text,integer,uuid)'::regprocedure) AS body`);
+        'v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,text,integer,uuid,v2.digest)'::regprocedure) AS body`);
       assert.match(String(spend?.body), /SELECT x\.proof_watermark, x\.proof_head_hash, x\.proof_inventory_digest INTO proof/);
       assert.doesNotMatch(String(spend?.body), /ROW\([^)]*proof_watermark/);
+      // F-01: A compares the presented bearer with the JWT the issuance behind R verified.
+      assert.match(String(spend?.body), /verified = spend_brain_admission\.jwt_fingerprint/);
     });
   });
 
@@ -179,7 +181,7 @@ async function registerCases(t: TestContext, scope: PhaseScope, open: (probe: Te
 async function serviceLogins({ receiver, gate }: { receiver: ConnectionPool; gate: ConnectionPool }) {
   await withConnection(receiver, async sql => {
     await assert.rejects(sql.query('SELECT reservation_id FROM v2.brain_receiver_reservations'), { code: '42501' });
-    await assert.rejects(sql.query('SELECT * FROM v2.spend_brain_admission(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)'),
+    await assert.rejects(sql.query('SELECT * FROM v2.spend_brain_admission(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)'),
       { code: '42501' });
     // Not provisioned in v2.brain_read_service_logins: the definer refuses before any lock or write.
     const { rows } = await sql.query(`SELECT * FROM v2.reserve_brain_receiver(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,

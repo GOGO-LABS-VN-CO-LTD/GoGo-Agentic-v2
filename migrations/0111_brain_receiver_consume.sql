@@ -261,8 +261,11 @@ GRANT EXECUTE ON FUNCTION v2.brain_receiver_mint_window(uuid,v2.digest) TO v2_br
 
 -- A. Only the backend gate login, under the same gate/keys order as revoke. Returns a row only to the winner.
 -- The gate holds no denial journal: it re-proves the head R proved, so a denial applied since R closes A.
+-- `jwt_fingerprint` is the digest of the bearer the gate actually received; it must be the JWT the issuance behind R
+-- verified, so a missing or different native credential never burns A under the original principal (F-01).
 CREATE FUNCTION v2.spend_brain_admission(reservation uuid, jti_digest v2.digest, request_digest v2.digest,
-  token_peer_digest v2.digest, scope_binding_digest v2.digest, search_mode text, top_k integer, dataset_id uuid)
+  token_peer_digest v2.digest, scope_binding_digest v2.digest, search_mode text, top_k integer, dataset_id uuid,
+  jwt_fingerprint v2.digest)
 RETURNS TABLE (spend_sequence bigint, token_expires_at timestamptz, deadline timestamptz)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE
@@ -272,6 +275,7 @@ DECLARE
   environment v2.id := v2.brain_issuance_service_environment('v2_brain_gate');
   sequence bigint;
   proof v2.brain_read_head;
+  verified v2.digest;
 BEGIN
   IF environment IS NULL THEN RETURN; END IF;
   -- Reservation rows are append-only; reading the proven head before the gate lock reads an immutable value.
@@ -286,7 +290,9 @@ BEGIN
   PERFORM v2.brain_issuance_lock_keys(v2.brain_ticket_invocation(t),t.principal_id);
   t := v2.brain_reservation_ticket(reservation);
   SELECT x.* INTO r FROM v2.brain_receiver_reservations x WHERE x.reservation_id = reservation;
+  SELECT y.jwt_fingerprint INTO verified FROM v2.brain_jwt_issuances y WHERE y.issuance_id = r.issuance_id;
   IF t.ticket_id IS NULL OR (r.jti_digest = spend_brain_admission.jti_digest
+      AND verified = spend_brain_admission.jwt_fingerprint
       AND r.request_digest = spend_brain_admission.request_digest
       AND r.token_peer_digest = spend_brain_admission.token_peer_digest
       AND r.scope_binding_digest = spend_brain_admission.scope_binding_digest
@@ -310,11 +316,11 @@ BEGIN
   RETURN QUERY SELECT sequence, r.token_expires_at, r.deadline;
 END
 $$;
-ALTER FUNCTION v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,text,integer,uuid)
+ALTER FUNCTION v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,text,integer,uuid,v2.digest)
   OWNER TO v2_brain_issuance_definer;
-REVOKE ALL ON FUNCTION v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,text,integer,uuid)
+REVOKE ALL ON FUNCTION v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,text,integer,uuid,v2.digest)
   FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,text,integer,uuid)
+GRANT EXECUTE ON FUNCTION v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,text,integer,uuid,v2.digest)
   TO v2_brain_gate;
 
 -- Commit witness for A, in a later transaction than the spend: admitted only when upper < token expiry <= D.

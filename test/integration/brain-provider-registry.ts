@@ -1874,13 +1874,16 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       assert.equal(await authority.reserve({ ...input, jtiDigest: jtiDigest(newJti()) }, race.signal), undefined);
       assert.equal(await authority.mintWindow(won.reservationId, jtiDigest(newJti()), race.signal), undefined);
       assert.equal((await authority.mintWindow(won.reservationId, input.jtiDigest, race.signal))?.timely, true);
-      const spend = () => gate('SELECT * FROM v2.spend_brain_admission($1,$2,$3,$4,$5,$6,$7,$8)', [won.reservationId,
-        input.jtiDigest, input.requestDigest, input.tokenPeerDigest, won.scopeDigest, search.searchType, search.topK,
-        search.datasetIds[0]]);
-      // A wrong request digest or peer is no spend; the single winner burns the token.
-      assert.equal((await gate('SELECT * FROM v2.spend_brain_admission($1,$2,$3,$4,$5,$6,$7,$8)', [won.reservationId,
-        input.jtiDigest, sha256('other bytes'), input.tokenPeerDigest, won.scopeDigest, search.searchType, search.topK,
-        search.datasetIds[0]])).rowCount, 0);
+      const spendAs = (requestDigest: string, bearerFingerprint: string) =>
+        gate('SELECT * FROM v2.spend_brain_admission($1,$2,$3,$4,$5,$6,$7,$8,$9)', [won.reservationId, input.jtiDigest,
+          requestDigest, input.tokenPeerDigest, won.scopeDigest, search.searchType, search.topK, search.datasetIds[0],
+          bearerFingerprint]);
+      const spend = () => spendAs(input.requestDigest, input.jwtFingerprint);
+      // A wrong request digest is no spend; neither is a bearer other than the JWT the issuance verified (F-01): a
+      // missing or different native credential never burns A. The single winner burns the token.
+      assert.equal((await spendAs(sha256('other bytes'), input.jwtFingerprint)).rowCount, 0);
+      assert.equal((await spendAs(input.requestDigest, sha256('other.native.jwt'))).rowCount, 0);
+      assert.equal((await authority.ledger(frame.dispatchId, race.signal))?.spendOutcome, null, 'no spend row after a bearer mismatch');
       assert.equal((await spend()).rowCount, 1);
       assert.equal((await spend()).rowCount, 0);
       assert.equal((await authority.ledger(frame.dispatchId, race.signal))?.spendOutcome, 'unknown');

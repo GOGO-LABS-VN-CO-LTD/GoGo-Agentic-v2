@@ -185,7 +185,9 @@ and `finish_brain_execution` (E receipt). Both read `read_brain_dispatch_ledger`
 re-runs. Every writer takes the 0037 order: recovery gate share lock, issuance keys, re-read of the current
 binding. The ingress gains `lock_brain_forward_v2`, which also returns the registry incarnation carried in
 the receiver frame. R stores the journal head and inventory digest it proved; A takes no proof argument and
-re-proves that stored head under the gate/keys lock, so a denial applied after R refuses A. The ledger read
+re-proves that stored head under the gate/keys lock, so a denial applied after R refuses A. A also takes the
+fingerprint of the bearer the gate received and refuses unless it is the JWT fingerprint of the issuance
+behind R, so a missing or different native credential burns nothing. The ledger read
 returns the deadline, token expiry, spend sequence, mode, backend operation and `executed_upper`. The
 receiver releases a 2xx body only with a timely E whose request and result digests, mode and deadline match,
 sealed as `GBR1` + u16 length + receipt JSON + body; the Cognee adapter opens the seal and re-checks every

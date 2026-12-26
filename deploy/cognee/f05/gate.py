@@ -11,7 +11,8 @@ Two listeners share one process, one event loop and one Cognee app (wrapped by r
   seeding operator. Search never runs there: the patched retrieval refuses any search without a gate admission.
 
 Search flow: verify token (signature, issuer, kid, audience, expiry, cnf = presenting peer, rqd = received bytes,
-scd = scope) -> compare the body with the token scope -> A: `spend_brain_admission` commits under the shared
+scd = scope) -> compare the body with the token scope -> fingerprint of the presented bearer (must be the JWT the
+issuance behind R verified) -> A: `spend_brain_admission` commits under the shared
 gate/keys lock order -> `witness_brain_admission` in a later transaction must say `admitted` -> run Cognee with an
 immutable admission context -> C: `check_brain_execution` (patched search.py) commits before the first protected
 read -> E receipt: `finish_brain_execution` with the digest of the exact response bytes -> release the body only
@@ -337,12 +338,18 @@ async def _search(app, request: Request, peer_der: bytes | None, peer: tuple | N
             or body["topK"] != scope["topK"]):
         raise GateDenied(403)
     jti_digest = vt.jti_digest(claims["jti"])
+    # F-01: the bearer Cognee will authenticate must be the JWT the issuance behind R verified. Its fingerprint goes
+    # into A, so a missing or different native credential burns nothing under the original principal.
+    bearer = _header(request.headers, b"authorization")
+    if bearer is None or not bearer.startswith(b"Bearer ") or len(bearer) == len(b"Bearer "):
+        raise GateDenied(403)
+    bearer_fingerprint = hashlib.sha256(bearer[len(b"Bearer "):]).hexdigest()
     # A. The spend commit orders this admission against revoke; only the winner gets a row.
     try:
         spent = await _committed(
-            "SELECT * FROM v2.spend_brain_admission($1::uuid, $2, $3, $4, $5, $6, $7, $8::uuid)",
+            "SELECT * FROM v2.spend_brain_admission($1::uuid, $2, $3, $4, $5, $6, $7, $8::uuid, $9)",
             claims["rsv"], jti_digest, claims["rqd"], claims["cnf"], claims["scd"], scope["searchMode"],
-            scope["topK"], scope["datasetId"])
+            scope["topK"], scope["datasetId"], bearer_fingerprint)
     except Exception as error:
         raise GateDenied(503) from error
     if len(spent) != 1:

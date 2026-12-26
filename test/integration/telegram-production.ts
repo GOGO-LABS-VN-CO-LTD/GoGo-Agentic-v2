@@ -23,7 +23,9 @@ import { commissionTelegramIntakeEvidence, intakeEvidenceCases, intakeEvidenceSt
 import { seedTelegramPollOperator } from './telegram-long-poll.ts';
 import { telegramPlanningClaimCases } from './telegram-planning-claim.ts';
 import { telegramPlanningCommissionCases } from './telegram-planning-commission.ts';
-import { telegramPlanningTurnCases } from './telegram-planning-turns.ts';
+import { telegramPlanningTurnCases, telegramSnapshotTestKey } from './telegram-planning-turns.ts';
+import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import type { ArtifactDecryptor } from '../../src/persistence/brain.ts';
 import { prepareClaimedSynthesis, telegramPlanningStartCases } from './telegram-planning-start.ts';
 
 const text = (updateId: number, body: string, topicId: number, overrides: Record<string, unknown> = {}) => ({ update_id: updateId,
@@ -82,6 +84,7 @@ export async function telegramProductionLaneCase(t: TestContext, { admin, app, j
     pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' }, close: () => Promise.resolve() };
   // TGP-P1b: the Product's intake Brain, key and readers are commissioned; the lane writes the evidence itself.
   const commissioned = await commissionTelegramIntakeEvidence(admin, gogo, owner.principal.subject, 'pg-lane');
+  const intakeCommission = commissioned;
   const { once, lane } = telegramProductionLanes(host, { control: commissioned.control });
   const run = (updates: unknown[]) => {
     pending = updates;
@@ -144,7 +147,11 @@ export async function telegramProductionLaneCase(t: TestContext, { admin, app, j
   // budget cases on both live attempts (goal(501) and goal(503)), whose revocation case runs after goal(503) is revoked.
   await telegramPlanningClaimCases({ admin, goal: goal(501), other: goal(503), owner, commission,
     liveCases: async (receipt, claimRef, claims, other) => {
-      const commissioned = { admin, claims, worker: commission.worker, workerBroker: commission.workerBroker, binding: commission.binding };
+      const snapshots = new ArtifactEncryption(() => Promise.resolve(telegramSnapshotTestKey));
+      const decrypt: ArtifactDecryptor = (keyId, ciphertext, sealed) => keyId === intakeCommission.keyId
+        ? intakeCommission.encryption.open(keyId, ciphertext, sealed) : snapshots.open(keyId, ciphertext, sealed);
+      const commissioned = { admin, claims, worker: commission.worker, workerBroker: commission.workerBroker, binding: commission.binding,
+        decrypt };
       const { turn } = await telegramPlanningTurnCases({ ...commissioned, goal: goal(501), receipt, claimRef });
       const second = await prepareClaimedSynthesis(commissioned, { goal: goal(503), ...other });
       return telegramPlanningStartCases(commissioned, { goal: goal(501), receipt, claimRef, turn, turnDigest: canonicalDigest(turn) },

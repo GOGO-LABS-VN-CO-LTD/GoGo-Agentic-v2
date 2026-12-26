@@ -13,8 +13,14 @@ import type { GoalPath } from '../../src/contracts/scope.ts';
 import { productionCriticRoute } from '../../src/entry/production-planning.ts';
 import { deny } from '../../src/contracts/scope.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import type { ArtifactDecryptor } from '../../src/persistence/brain.ts';
+import { goalArtifactCollector } from '../../src/context/artifacts.ts';
+import { provenanceManifest } from '../../src/context/collection.ts';
+import type { DenialReceipt } from '../../src/context/collection.ts';
+import { PolicyGate } from '../../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { provision } from './pg-fixture.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import type { PlanningClaimReceipt, PlanningClaimRef } from '../../src/persistence/telegram-planning-claim.ts';
 import { ClaimedPlanningStore, CLAIMED_SYNTHESIS_LEASE_MS, startClaimedPlanningTurn } from '../../src/persistence/telegram-planning-start.ts';
@@ -50,6 +56,7 @@ export async function telegramPlanningCliDispatchCases(input: {
   admin: ConnectionPool; claims: TelegramPlanningClaims; worker: TenantContext; workerBroker: PrincipalBroker<unknown>;
   binding: PlanningClaimsBinding; policy: ClaimedStart['policy']; planning: ClaimedStart['planning'];
   live: { goal: GoalPath; receipt: PlanningClaimReceipt; claimRef: PlanningClaimRef; turn: ClaimedTurn };
+  decrypt?: ArtifactDecryptor | undefined;
 }) {
   const { admin, claims, worker, workerBroker, binding, live } = input;
   const scope = scopeKey(live.goal.scope);
@@ -71,6 +78,70 @@ export async function telegramPlanningCliDispatchCases(input: {
     await sql.query('SET LOCAL session_replication_role = replica');
     return (await sql.query(statement, values)).rowCount ?? 0;
   }));
+
+  // Slice B evidence probe (tgp1b-sliceb-design.md §1 Evidence, §3 identity and purpose): can the worker's own
+  // goal-artifact collector, built as the reasoning root builds it, export `[turn.input, ...turn.evidence]` under the
+  // attempt's commissioned bindings? The grant port answers only for the signed Brain (`caller_evidence_read` with
+  // purpose reason, `caller_evidence_export` with purpose verify); the export consent admits only this worker, Goal and
+  // turn evidence. RED: as commissioned (the intake ACL names only the route Owner). GREEN: the same, plus a worker
+  // ACL pair on the intake source and document at their current revisions; the pair is removed afterwards.
+  assert.ok(input.decrypt, 'claimed evidence probe needs the commissioned decryptor');
+  const receipts: DenialReceipt[] = [];
+  const claimedEvidence = [live.turn.input, ...live.turn.evidence];
+  const signedBrain = claims.providerGrantPolicy.brainId;
+  const collector = goalArtifactCollector(workerBroker.transactions, input.decrypt, { purposes: { read: 'reason', export: 'verify' },
+    receipt: denial => receipts.push(denial), policy: { gate: new PolicyGate(workerBroker),
+      grant: async (caller, request) => {
+        if (caller !== worker || request.resource.kind !== 'brain' || request.resource.resourceId !== signedBrain
+          || scopeKey(request.resource.scope) !== scopeKey(live.goal.scope)) return undefined;
+        const grant = await input.planning.grantOf({ attemptId: live.receipt.attemptId },
+          request.purpose === 'verify' ? 'caller_evidence_export' : 'caller_evidence_read');
+        return grant && { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch };
+      } },
+    consent: (caller, goal, item) => Promise.resolve(caller === worker && goal.goalId === live.goal.goalId
+      && claimedEvidence.some(entry => canonicalDigest(entry) === canonicalDigest(item))),
+    recovery: { pool: admin, origin: () => Promise.resolve(undefined) } });
+  const collect = (items: typeof claimedEvidence, stage: 'export' | 'citation' = 'export') =>
+    collector.use(worker, live.goal, items, stage, new AbortController().signal, provenanceManifest);
+  const outcome = async (items: typeof claimedEvidence) => {
+    receipts.length = 0;
+    try {
+      const manifest = await collect(items);
+      return { ok: manifest.map(item => item.kind) };
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error), receipts: receipts.map(({ stage, code }) => ({ stage, code })) };
+    }
+  };
+  const intakeKey = [scopeKey(live.goal.scope), live.turn.input.brain, live.goal.goalId];
+  const asCommissioned = { input: await outcome([live.turn.input]), snapshot: await outcome(live.turn.evidence),
+    all: await outcome(claimedEvidence) };
+  console.log(`tgp1b-evidence-probe RED ${JSON.stringify(asCommissioned)}`);
+  await provision(admin, async sql => {
+    await sql.query(`INSERT INTO v2.source_acl (scope_id,brain_id,source_id,grantee_scope,principal_id,actor_id,acl_revision,export_allowed)
+      SELECT scope_id,brain_id,source_id,$4,$5,$6,acl_revision,true FROM v2.sources WHERE (scope_id,brain_id,source_id)=($1,$2,$3)`,
+    [...intakeKey, scopeKey(worker.principal.scope), worker.principal.subject.principalId, worker.principal.subject.actorId]);
+    await sql.query(`INSERT INTO v2.document_acl (scope_id,brain_id,document_id,grantee_scope,principal_id,actor_id,acl_revision,export_allowed)
+      SELECT scope_id,brain_id,document_id,$4,$5,$6,acl_revision,true FROM v2.documents WHERE (scope_id,brain_id,document_id)=($1,$2,$3)`,
+    [...intakeKey, scopeKey(worker.principal.scope), worker.principal.subject.principalId, worker.principal.subject.actorId]);
+  });
+  const withWorkerAcl = await outcome(claimedEvidence);
+  console.log(`tgp1b-evidence-probe GREEN ${JSON.stringify(withWorkerAcl)}`);
+  let reproducible = false;
+  if ('ok' in withWorkerAcl) {
+    const exported = await collect(claimedEvidence);
+    reproducible = canonicalDigest(await collect(claimedEvidence)) === canonicalDigest(exported)
+      && canonicalDigest(await collect(claimedEvidence, 'citation')) === canonicalDigest(exported);
+  }
+  await provision(admin, async sql => {
+    for (const table of ['source_acl', 'document_acl']) {
+      const column = table === 'source_acl' ? 'source_id' : 'document_id';
+      await sql.query(`DELETE FROM v2.${table} WHERE (scope_id,brain_id,${column},principal_id)=($1,$2,$3,$4)`,
+        [...intakeKey, worker.principal.subject.principalId]);
+    }
+  });
+  assert.equal(worker.principal.subject.principalId === input.claims.worker.principalId, true);
+  assert.deepEqual({ red: 'error' in asCommissioned.all, green: withWorkerAcl, reproducible },
+    { red: true, green: { ok: ['input', ...live.turn.evidence.map(() => 'file')] }, reproducible: true });
 
   // The sealed handoff carrying exactly these critique requests, recorded by the worker through the 0125 writer (the
   // planner turn was authored by the start cases). Its candidate revision is the fenced create head's + 1.

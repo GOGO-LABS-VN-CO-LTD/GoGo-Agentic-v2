@@ -21,6 +21,7 @@ import { PolicyDenied, PolicyGate } from '../../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import { provision } from './pg-fixture.ts';
+import { directInputExpiryRead, directInputExpiryRestore, directInputSwaps } from './fixtures/direct-input-swaps.ts';
 import { ClaimedDirectInput, readClaimedDirectInput } from '../../src/persistence/telegram-planning-input.ts';
 import { revokeTelegramPlanningDirectInput } from '../../src/persistence/telegram-planning-manifest.ts';
 import { ingressRequest } from '../../src/persistence/ingress-policy.ts';
@@ -166,46 +167,19 @@ export async function telegramPlanningCliDispatchCases(input: {
   // attempt's request revision, the live authorization record (absent, as for an unsigned manifest), the lineage's
   // document revision, the source ACL head, the document's expiry and a tombstone. Every one denies; the restore reads again.
   const intakeDoc = [scope, live.turn.input.brain, live.goal.goalId];
-  const intakeGoal = [scope, live.goal.goalId];
   const authorization = [environmentId, binding.route.routeId, 'direct-input-1'];
   const authorizationRow = await one(`SELECT to_jsonb(z) AS row FROM v2.telegram_planning_input_authorizations z
     WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)`, authorization);
   assert.ok(authorizationRow?.row);
-  for (const [swap, restore, code] of [
-    [[`UPDATE v2.goals SET body = jsonb_set(body, '{objective}', to_jsonb((body->>'objective') || ' x')) WHERE (scope_id, goal_id) = ($1,$2)`, intakeGoal],
-      [`UPDATE v2.goals SET body = jsonb_set(body, '{objective}', to_jsonb(left(body->>'objective', -2))) WHERE (scope_id, goal_id) = ($1,$2)`, intakeGoal],
-      'claimed_direct_input_digest'],
-    [['UPDATE v2.telegram_planning_attempts SET request_revision = 2 WHERE attempt_id = $1', [live.claimRef.attemptId]],
-      ['UPDATE v2.telegram_planning_attempts SET request_revision = 1 WHERE attempt_id = $1', [live.claimRef.attemptId]],
-      'claimed_direct_input_denied'],
-    [['DELETE FROM v2.telegram_planning_input_authorizations WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)', authorization],
-      [`INSERT INTO v2.telegram_planning_input_authorizations SELECT * FROM jsonb_populate_record(NULL::v2.telegram_planning_input_authorizations, $1::jsonb)`,
-        [authorizationRow.row]], 'claimed_direct_input_denied'],
-    [['UPDATE v2.documents SET document_revision = document_revision + 1 WHERE (scope_id, brain_id, document_id) = ($1,$2,$3)', intakeDoc],
-      ['UPDATE v2.documents SET document_revision = document_revision - 1 WHERE (scope_id, brain_id, document_id) = ($1,$2,$3)', intakeDoc],
-      'claimed_direct_input_denied'],
-    [['UPDATE v2.sources SET acl_revision = acl_revision + 1 WHERE (scope_id, brain_id, source_id) = ($1,$2,$3)', intakeDoc],
-      ['UPDATE v2.sources SET acl_revision = acl_revision - 1 WHERE (scope_id, brain_id, source_id) = ($1,$2,$3)', intakeDoc],
-      'claimed_direct_input_denied'],
-    [[`UPDATE v2.documents SET expires_at = clock_timestamp() - interval '1 second' WHERE (scope_id, brain_id, document_id) = ($1,$2,$3)`, intakeDoc],
-      null, 'claimed_direct_input_denied'],
-    [[`INSERT INTO v2.denials (sequence, command_id, scope_id, kind, brain_id, target_id, entry_hash)
-        SELECT coalesce(max(sequence), 0) + 1, 'tgp1b-direct-input-tombstone', $1::text, 'tombstone_document', $2::text, $3::text, $4::text
-        FROM v2.denials`,
-      [...intakeDoc, 'd'.repeat(64)]],
-      [`DELETE FROM v2.denials WHERE command_id = 'tgp1b-direct-input-tombstone'`, []], 'claimed_direct_input_denied'],
-  ] as const) {
-    const expiry = restore === null
-      ? await one('SELECT expires_at FROM v2.documents WHERE (scope_id, brain_id, document_id) = ($1,$2,$3)', intakeDoc) : undefined;
-    assert.equal(await superuser(swap[0], [...swap[1]]), 1, swap[0]);
-    await assert.rejects(direct.read(live.claimRef, 'synthesis'), directDenied(code), swap[0]);
-    if (restore === null) {
-      assert.equal(await superuser('UPDATE v2.documents SET expires_at = $4 WHERE (scope_id, brain_id, document_id) = ($1,$2,$3)',
-        [...intakeDoc, expiry?.expires_at]), 1);
-    } else {
-      assert.equal(await superuser(restore[0], [...restore[1]]), 1, restore[0]);
-    }
-    assert.equal(canonicalDigest(await inputManifest('synthesis')), canonicalDigest([disclosed]), `restored after ${swap[0]}`);
+  for (const { name, swap, restore, code } of directInputSwaps({ scope, brain: live.turn.input.brain, goalId: live.goal.goalId,
+    attemptId: live.claimRef.attemptId, authorization: [environmentId, binding.route.routeId, 'direct-input-1'],
+    authorizationRow: authorizationRow.row })) {
+    const expiry = restore === null ? await one(directInputExpiryRead, intakeDoc) : undefined;
+    assert.equal(await superuser(swap[0], [...swap[1]]), 1, name);
+    await assert.rejects(direct.read(live.claimRef, 'synthesis'), directDenied(code), name);
+    assert.equal(restore === null ? await superuser(directInputExpiryRestore, [...intakeDoc, expiry?.expires_at])
+      : await superuser(restore[0], [...restore[1]]), 1, `restore ${name}`);
+    assert.equal(canonicalDigest(await inputManifest('synthesis')), canonicalDigest([disclosed]), `restored after ${name}`);
   }
   // The Owner's revocation denies every use and is not undone by the installer; the test restores the row (superuser).
   assert.equal(await revokeTelegramPlanningDirectInput(admin, binding, 'direct-input-1'), true);

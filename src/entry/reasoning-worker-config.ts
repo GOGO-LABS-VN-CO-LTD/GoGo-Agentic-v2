@@ -2,6 +2,7 @@ import type { BrainAssignments } from '../brain/executions.ts';
 import type { Product } from '../contracts/scope.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
+import type { ClaimedPlanPorts } from '../persistence/telegram-planning-authority.ts';
 import type { CredentialVerifier } from '../persistence/policy.ts';
 import type { DenialAuthority, DeploymentPolicy } from '../persistence/postgres.ts';
 import type { createProductionReasoning } from '../reasoning/root.ts';
@@ -19,6 +20,8 @@ export type ReasoningWorkerDeployment = {
   grant: IngressPolicy['grant'];
   goalArtifacts: GoalArtifactIntake;
   commands?: CommandAuthority;
+  // TGP-P1b slice B §2: the claimed planning ports; present, the worker's Commands resolve claimed plan bindings live.
+  claimedPlanning?: ClaimedPlanPorts;
   reasoning: Omit<ReasoningConfig, 'broker' | 'context' | 'commands' | 'brainPorts' | 'artifactAccess' | 'effectPolicy'> & {
     artifactAccess: Omit<ReasoningConfig['artifactAccess'], 'policy'>;
     effectGrant: IngressPolicy['grant'];

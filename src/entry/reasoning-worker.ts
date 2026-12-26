@@ -7,6 +7,7 @@ import { PostgresBrainSnapshots } from '../persistence/brain-snapshots.ts';
 import { Commands } from '../persistence/commands.ts';
 import { PolicyGate, PrincipalBroker } from '../persistence/policy.ts';
 import { postgresPool } from '../persistence/postgres.ts';
+import { claimedCommandAuthority } from '../persistence/telegram-planning-authority.ts';
 import type { ConnectionPool } from '../persistence/postgres.ts';
 import { createProductionReasoning } from '../reasoning/root.ts';
 import { GoalOrder } from '../temporal/store.ts';
@@ -76,7 +77,7 @@ async function reasoningRuntime(deployment: ReasoningWorkerDeployment, ports: Re
   const principals = new PrincipalBroker(pool, deployment.journal, deployment.policy, credentials.verify);
   const gate = new PolicyGate(principals);
   const policy = { gate, grant };
-  const commands = new Commands(broker, policy, intake, deployment.commands);
+  const commands = new Commands(broker, policy, intake, claimedCommandAuthority(deployment.commands, deployment.claimedPlanning));
   const order = new GoalOrder(broker, context, scope, commands);
   const runtime = await createProductionReasoning({ ...reasoning, broker, context, commands,
     artifactAccess: { ...artifactAccess, policy }, effectPolicy: { gate, grant: effectGrant },

@@ -157,6 +157,10 @@ type ResolvedGoalIntake = { artifacts: Awaited<ReturnType<GoalArtifactIntake['re
 type StageIntake = (sql: Sql, replay: Event | undefined) => Promise<void>;
 export type CommandAuthority = {
   resolvePlanDigests: ResolvePlanDigests;
+  // TGP-P1b slice B §2: a claimed attempt's live plan bindings, resolved on the publish transaction itself before the
+  // plan row exists. undefined: the plan is not a claimed attempt's, and resolvePlanDigests applies.
+  resolveClaimedPlanBindings?(sql: Sql, context: TenantContext, path: PlanPath):
+    Promise<(PlanDigests & { review?: PlanReviewAuthority }) | undefined>;
   resolveRenewalDigests?: ResolvePlanDigests;
   resolveDecision(context: TenantContext, callbackId: string, live: PlanAuthority): Promise<DecisionAuthority>;
   authorizeReviewDecision?(context: TenantContext, callback: Callback, live: PlanAuthority):
@@ -1454,7 +1458,9 @@ export class Commands {
             || command.plan.revision < 2 || command.plan.revision > head.revision + 1 || head.plan_id !== null
             || command.plan.planning.replan
             || !sameSubject(command.plan.requestedBy, context.principal.subject)) return deny('invalid_plan_binding');
-        await checkPlanReview(sql, context, command.plan, this.authority?.resolvePlanDigests ?? deny('candidate_authority_unavailable'), true);
+        const claimed = await this.authority?.resolveClaimedPlanBindings?.(sql, context, command.plan.path);
+        await checkPlanReview(sql, context, command.plan, claimed ? () => Promise.resolve(claimed)
+          : this.authority?.resolvePlanDigests ?? deny('candidate_authority_unavailable'), true);
         await claimedPublishGate(sql, command);
         await insertPlan(sql, command.plan);
         return { ...state, ...this.#reviewNotice(command.path), planId: command.plan.path.planId, admissionOpen: false, kind: 'goal_phase',

@@ -5,6 +5,7 @@ import { digest, gateCommand, policySchema, sha } from '../contract.ts';
 import type { Policy } from '../contract.ts';
 import { guestResult, parseGuestFailure, runGuest, systemHost } from '../gate.ts';
 import type { GuestHost, GuestImage, GuestInput } from '../gate.ts';
+import { f05SmokeGate } from './f05-smoke-gate.ts';
 
 // GOGO-82 PR 3 self-acceptance: the freshly built image runs every roster slot on develop HEAD through the
 // same runGuest + guestResult path as admission. Only the download is replaced by a link to the local file.
@@ -85,6 +86,17 @@ export function acceptImage(
   });
 }
 
+/**
+ * #580: the protected disconnected F-05 smoke boots first, then every roster slot, all within the same shared host
+ * and QEMU budgets. The smoke is never a roster slot, so it can neither replace nor shadow one.
+ */
+export function acceptanceGates(roster: Gate[]): Gate[] {
+  if (roster.some(gate => gate.slot === f05SmokeGate.slot || (gate.kind === 'tap' && gate.script === f05SmokeGate.script))) {
+    throw new Error('The F-05 guest smoke must not be a roster slot');
+  }
+  return [f05SmokeGate, ...roster];
+}
+
 export function packHead(repo: string, expected: string) {
   const head = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD']).toString().trim();
   if (head !== expected) throw new Error('Checked-out HEAD is not the expected develop commit');
@@ -103,13 +115,16 @@ if (import.meta.main) {
     const input = packHead(resolve(repo), sha.parse(expected));
     // The URL is never fetched: localImageHost answers the download with the built file.
     const image = { url: 'https://guest-image.invalid/admission-guest.qcow2', sha256: digest.parse(imageSha256) };
-    const results = acceptImage({ image, input, roster, host: localImageHost(resolve(qcow2)) });
+    const results = acceptImage({ image, input, roster: acceptanceGates(roster), host: localImageHost(resolve(qcow2)) });
     mkdirSync(join(resolve(out), 'tap'), { recursive: true });
     for (const result of results) if (result.tap !== undefined) writeFileSync(join(resolve(out), 'tap', `${result.slot}.tap`), result.tap);
-    const summary = { head: input.head, imageSha256, passed: results.every(result => result.passed),
-      slots: results.map(result => ({ ...result, tap: undefined })) };
+    const [smoke, ...slots] = results.map(result => ({ ...result, tap: undefined }));
+    if (!smoke || smoke.slot !== f05SmokeGate.slot) throw new Error('The F-05 guest smoke result is missing');
+    // The F-05 prerequisite smoke is reported apart from the roster: it is not full B1 acceptance (design PR step 2).
+    const summary = { head: input.head, imageSha256, passed: results.every(result => result.passed), f05Smoke: smoke, slots };
     writeFileSync(join(resolve(out), 'acceptance.json'), `${JSON.stringify(summary, null, 2)}\n`);
-    for (const result of summary.slots) console.log(`${result.passed ? 'PASS' : 'FAIL'} ${result.slot} ${result.seconds}s${result.error ? ` ${result.error}` : ''}${result.status === undefined ? '' : ` [status: ${result.status}]`}`);
+    for (const result of [smoke, ...slots]) console.log(`${result.passed ? 'PASS' : 'FAIL'} ${result.slot} ${result.seconds}s${result.error ? ` ${result.error}` : ''}${result.status === undefined ? '' : ` [status: ${result.status}]`}`);
+    if (!smoke.passed) throw new Error('The F-05 offline guest smoke failed on the built image');
     if (!summary.passed) throw new Error('At least one roster slot failed on the built image');
   } catch (error) {
     console.error('Guest image self-acceptance failed:', safeMessage(error));

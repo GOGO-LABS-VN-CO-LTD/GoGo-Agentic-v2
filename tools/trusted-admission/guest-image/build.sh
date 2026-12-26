@@ -19,12 +19,25 @@ evidence="$out/evidence"
 dl="$work/download"
 payload="$work/payload"
 bin="$work/bin"
-rm -rf "$dl" "$payload" "$bin" "$work/cidata" "$work/vmout" "$work/cache" "$work/report-locks"
-mkdir -p "$out" "$evidence/sbom" "$dl" "$payload/debs" "$payload/npm/0" "$bin" "$work/cidata" "$work/vmout" "$work/cache"
+rm -rf "$dl" "$payload" "$bin" "$work/cidata" "$work/vmout" "$work/cache" "$work/report-locks" "$work/f05-models"
+mkdir -p "$out" "$evidence/sbom" "$evidence/f05-notices" "$dl" "$payload/debs" "$payload/npm/0" "$payload/f05-notices" "$bin" \
+  "$work/cidata" "$work/vmout" "$work/cache"
 export XDG_CACHE_HOME="$work/cache" GRYPE_DB_CACHE_DIR="$work/cache/grype-db" SYFT_CHECK_FOR_APP_UPDATE=false GRYPE_CHECK_FOR_APP_UPDATE=false
 
 fail() { echo "::error::$*"; exit 1; }
 lock() { jq -er "$1" "$lockfile"; }
+# #580 A6: the runner is discarded after the build, so its peak disk use and the provisioning wall time are measured
+# here and kept in build.json. disk_used reads the filesystem holding the work directory; sample_disk keeps the peak,
+# taken before every step that drops a large copy and every 5 s while the build VM runs.
+disk_used() { df -B1 --output=used "$work" | tail -n 1 | tr -d ' '; }
+disk_peak=0
+sample_disk() {
+  local used=${1-$(disk_used)}
+  [[ $used =~ ^[0-9]+$ ]] || fail "disk use of $work is not a byte count: $used"
+  if (( used > disk_peak )); then disk_peak=$used; fi
+}
+disk_start=$(disk_used)
+sample_disk "$disk_start"
 fetch() {
   # GitHub release downloads redirect to their object store; every hop must stay on https.
   curl --fail --silent --show-error --proto '=https' --proto-redir '=https' --location --tlsv1.2 \
@@ -126,6 +139,28 @@ for tool in syft grype; do
 done
 echo '::endgroup::'
 
+echo '::group::F-05 model cache and notices (fetched here, never by the build VM or the offline guest)'
+# lock.ts prepare already bound the manifest bytes, file count and size to the lock; the fetcher checks every file.
+models_manifest="$repo/$(lock .f05.models.manifest)"
+models_sha=$(lock .f05.models.sha256)
+check_sha "$models_manifest" "$models_sha"
+fetcher="$(dirname "$models_manifest")/fetch_models.py"
+fetched_models=$(python3 -I -B "$fetcher" fetch "$models_manifest" "$work/f05-models")
+[[ $fetched_models == "F05 models: fetch ok ($(lock .f05.models.files) files, manifest $models_sha)" ]] ||
+  fail "unexpected model fetch result: $fetched_models"
+# One archive on the payload disk: the build VM extracts it, sets root ownership and verifies again.
+tar -C "$work/f05-models" --sort=name --owner=0 --group=0 --numeric-owner -cf "$payload/f05-models.tar" .
+sample_disk
+rm -rf "$work/f05-models"
+install -m 0644 "$models_manifest" "$payload/models.json"
+install -m 0644 "$fetcher" "$payload/fetch_models.py"
+while IFS=$'\t' read -r name url sha; do
+  fetch "$url" "$payload/f05-notices/$name"
+  check_sha "$payload/f05-notices/$name" "$sha"
+  cp "$payload/f05-notices/$name" "$evidence/f05-notices/"
+done < <(jq -er '.f05.notices[] | [.name, .url, .sha256] | @tsv' "$lockfile")
+echo '::endgroup::'
+
 echo '::group::Payload and NoCloud seed'
 install -m 0755 "$bin/syft" "$payload/syft"
 install -m 0644 "$here/provision.sh" "$here/admission-supervisor.service" "$here/99-admission-ttyS1.rules" \
@@ -142,6 +177,9 @@ jq -er '.images[] | "\(.ref) \(.amd64)"' "$lockfile" > "$payload/images.txt"
   printf 'KERNEL_ABI=%q\nKERNEL_VERSION=%q\n' "$(lock .kernel.abi)" "$(lock .kernel.version)"
   printf 'KERNEL_IMAGE_SHA256=%q\nKERNEL_MODULES_SHA256=%q\n' "$(lock .kernel.imageSha256)" "$(lock .kernel.modulesSha256)"
   printf 'KERNEL_PURGE=(%s)\n' "$(jq -er '.kernel.purge | map(@sh) | join(" ")' "$lockfile")"
+  printf 'COMPOSE_VERSION=%q\n' "$(jq -er '.docker.debs[] | select(.package == "docker-compose-plugin") | .version |
+    capture("^(?<v>[0-9]+[.][0-9]+[.][0-9]+)-").v' "$lockfile")"
+  printf 'F05_MODELS_SHA256=%q\nF05_MODELS_FILES=%q\n' "$models_sha" "$(lock .f05.models.files)"
 } > "$payload/lock.env"
 # No default cloud user: uid 1000 is reserved for admission, created by provision.sh.
 cat > "$work/cidata/user-data" <<'EOF'
@@ -157,6 +195,9 @@ EOF
 printf 'instance-id: gogo-admission-guest-build\nlocal-hostname: admission\n' > "$work/cidata/meta-data"
 xorriso -as mkisofs -quiet -r -J -V cidata -o "$work/cidata.iso" "$work/cidata"
 xorriso -as mkisofs -quiet -r -J -V PAYLOAD -o "$work/payload.iso" "$payload"
+# The ISO holds the only copy the VM needs; keep the runner's disk to one copy of the model archive.
+sample_disk
+rm -f "$payload/f05-models.tar"
 echo '::endgroup::'
 
 echo '::group::Provision in QEMU (slirp NIC for apt snapshot, image registry, registry.npmjs.org)'
@@ -164,6 +205,10 @@ mv "$work/base.img" "$work/work.qcow2"
 qemu-img resize "$work/work.qcow2" 24G
 rm -f "$work/out.raw"
 truncate -s 512M "$work/out.raw"
+# The sampler stops with the VM, or with this script if it exits first.
+( while kill -0 $$ 2>/dev/null; do disk_used; sleep 5; done ) > "$work/disk-samples" 2>/dev/null &
+disk_sampler=$!
+provision_start=$SECONDS
 set +e
 timeout --kill-after=30 "$vm_timeout" qemu-system-x86_64 -nodefaults -no-user-config -machine q35,accel=kvm -cpu host \
   -m 6G -smp 2 -display none -monitor none -no-reboot -nic user,model=virtio-net-pci \
@@ -178,6 +223,12 @@ timeout --kill-after=30 "$vm_timeout" qemu-system-x86_64 -nodefaults -no-user-co
   -serial "file:$work/serial.log" < /dev/null
 qemu_exit=$?
 set -e
+provision_seconds=$(( SECONDS - provision_start ))
+kill "$disk_sampler" 2>/dev/null || true
+wait "$disk_sampler" 2>/dev/null || true
+while read -r used; do sample_disk "$used"; done < "$work/disk-samples"
+rm -f "$work/disk-samples"
+echo "Provisioning took ${provision_seconds}s; peak disk use so far $disk_peak bytes (start $disk_start)"
 truncate -s '<16M' "$work/serial.log"
 cp "$work/serial.log" "$evidence/build-serial.log"
 if (( qemu_exit == 124 )); then
@@ -186,7 +237,7 @@ elif (( qemu_exit != 0 )); then
   fail "build VM invocation failed (exit $qemu_exit)"
 fi
 tar -xf "$work/out.raw" -C "$work/vmout" --no-same-owner --no-same-permissions
-for file in status provision.log versions.txt images-verified.txt; do
+for file in status provision.log versions.txt images-verified.txt f05-models-verified.txt; do
   if [[ -f $work/vmout/$file && ! -L $work/vmout/$file ]]; then cp "$work/vmout/$file" "$evidence/"; fi
 done
 if [[ -f $work/vmout/rootfs.spdx.json && ! -L $work/vmout/rootfs.spdx.json ]]; then
@@ -198,6 +249,7 @@ echo '::endgroup::'
 echo '::group::Standalone compressed qcow2'
 rm -f "$out/guest.qcow2"
 qemu-img convert -c -O qcow2 "$work/work.qcow2" "$out/guest.qcow2"
+sample_disk
 rm -f "$work/work.qcow2" "$work/out.raw" "$work/cidata.iso" "$work/payload.iso"
 mv "$payload/npm" "$work/report-locks"
 rm -rf "$payload"
@@ -214,13 +266,17 @@ if [[ ${DEFER_GUEST_IMAGE_REPORTS:-0} != 1 ]]; then
   bash "$here/reports.sh" "$repo" "$work" "$out"
 fi
 
+sample_disk
 built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 jq -n --arg builtAt "$built_at" --arg sha256 "$image_sha" --argjson bytes "$bytes" \
+  --argjson provisionSeconds "$provision_seconds" --argjson diskStart "$disk_start" --argjson diskPeak "$disk_peak" \
   --arg key "admission-guest-$(date -u +%Y%m%d)-${image_sha:0:12}.qcow2" \
   --arg inputsLockSha256 "$(sha256sum "$lockfile" | cut -d' ' -f1)" \
   --arg qemu "$(qemu-system-x86_64 --version | head -1)" --argjson info "$info" \
   --slurpfile resolved "$evidence/inputs.lock.resolved.json" --arg extraLockSha "$extra_lock_sha" \
   '{ builtAt: $builtAt, extraLockSha: (if $extraLockSha == "" then null else $extraLockSha end), sha256: $sha256, bytes: $bytes, key: $key, inputsLockSha256: $inputsLockSha256,
      dockerBranch: $resolved[0].docker.branch, aptSnapshot: $resolved[0].apt.snapshot, npmLocks: $resolved[0].npmLocks,
-     hostQemu: $qemu, virtualSize: $info."virtual-size" }' > "$evidence/build.json"
+     hostQemu: $qemu, virtualSize: $info."virtual-size",
+     measurements: { provisionSeconds: $provisionSeconds, diskUsedStartBytes: $diskStart, diskUsedPeakBytes: $diskPeak } }' \
+  > "$evidence/build.json"
 cat "$evidence/build.json"

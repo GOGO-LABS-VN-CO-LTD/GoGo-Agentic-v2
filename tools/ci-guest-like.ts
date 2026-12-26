@@ -325,6 +325,15 @@ function validDaemonRuntime(runtime: string) {
   }
 }
 
+/**
+ * #580: the images the containers leg preloads into its isolated daemon. Its daemon slots use the runtime pins only; the
+ * F-05 stack images (lock source under deploy/cognee/f05/: Cognee, its Python base and the nginx front) serve the VM
+ * leg's integration-cognee slot and are never pulled here.
+ */
+export function containerPreloadRefs(images: readonly { source: string; ref: string }[]): string[] {
+  return images.filter(image => !image.source.startsWith('deploy/cognee/f05/')).map(image => image.ref);
+}
+
 const inputsSchema = z.object({
   node: z.object({ version: z.string().regex(/^v\d+\.\d+\.\d+$/), npm: z.string().regex(/^\d+\.\d+\.\d+$/) }),
   images: z.array(z.object({ source: z.string(), ref: imageRef, amd64: z.string().regex(/^sha256:[a-f0-9]{64}$/) })),
@@ -468,7 +477,7 @@ function main(protectedPath: string, candidatePath: string, head: string) {
       if (needsDaemon && !daemonAttempted) {
         daemonAttempted = true;
         try {
-          daemon = startIsolatedDaemon(work, daemonName, lock.images.map(({ ref }) => ref), nodeImage.ref);
+          daemon = startIsolatedDaemon(work, daemonName, containerPreloadRefs(lock.images), nodeImage.ref);
         } catch (error) {
           daemonError = error;
         }

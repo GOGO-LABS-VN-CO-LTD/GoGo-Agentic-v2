@@ -167,6 +167,12 @@ controllers=$(cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/c
 for controller in cpu cpuset io memory pids; do [[ " $controllers " == *" $controller "* ]]; done
 as_user docker buildx version
 
+echo '== F-05 host tools as admission (python3, openssl, docker compose from the locked plugin)'
+as_user python3 -I -c 'import sys; assert sys.version_info[0] == 3, sys.version'
+as_user openssl version
+compose_short=$(as_user docker compose version --short)
+[[ ${compose_short#v} == "$COMPOSE_VERSION" ]] || { echo "docker compose $compose_short is not the locked $COMPOSE_VERSION"; exit 1; }
+
 echo '== test images by repo:tag@index-digest (pull keeps RepoDigests)'
 while read -r ref amd64; do
   as_user docker pull --quiet --platform linux/amd64 "$ref"
@@ -227,6 +233,74 @@ if ! diff /run/home-before.txt /run/home-after.txt; then echo 'npm wrote outside
 rm -f /run/home-before.txt /run/home-after.txt
 rm -rf "/home/$user/.npm/_logs" "/home/$user/.npm/_update-notifier-last-checked"
 
+echo '== F-05 model cache: root-owned, read-only to admission, path named by the manifest sha256'
+f05_root=/opt/gogo/f05
+models_dir="$f05_root/models/$F05_MODELS_SHA256"
+[[ $(sha256sum "$payload/models.json" | cut -d' ' -f1) == "$F05_MODELS_SHA256" ]] || { echo 'payload models.json is not the locked manifest'; exit 1; }
+[[ ! -e $f05_root ]] || { echo "$f05_root already exists"; exit 1; }
+# Every member is checked before root extracts anything: exactly the directories and regular files the manifest names
+# (hub layout of fetch_models.py plus the cache stamp), each once and at its manifest size. A hard link, symlink, device,
+# FIFO, sparse or other special member, an unexpected or duplicate path, or a missing one refuses the archive.
+python3 -I -B - "$payload/models.json" "$payload/f05-models.tar" <<'PY'
+import json, sys, tarfile
+
+manifest, archive = sys.argv[1], sys.argv[2]
+doc = json.load(open(manifest, "rb"))
+dirs, files = {".", "hub"}, {"f05-models.sha256": 64}
+for repo in doc["repos"]:
+    base = "hub/models--" + repo["repo"].replace("/", "--")
+    snapshot = base + "/snapshots/" + repo["revision"]
+    dirs.update({base, base + "/refs", base + "/snapshots", snapshot})
+    files[base + "/refs/main"] = len(repo["revision"])
+    for entry in repo["files"]:
+        path = snapshot + "/" + entry["path"]
+        parts = path.split("/")
+        dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
+        files[path] = entry["size"]
+if dirs & set(files):
+    sys.exit("model archive: the manifest names one path as a file and a directory")
+seen = set()
+with tarfile.open(archive, "r:") as tar:
+    for member in tar:
+        name = member.name[2:] if member.name.startswith("./") else member.name
+        name = name.rstrip("/") or "."
+        if member.sparse is not None:
+            sys.exit(f"model archive: sparse member {name!r}")
+        if name in seen:
+            sys.exit(f"model archive: duplicate member {name!r}")
+        seen.add(name)
+        if name in files:
+            if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or member.size != files[name]:
+                sys.exit(f"model archive: {name!r} is not a regular file of its manifest size")
+        elif name in dirs:
+            if member.type != tarfile.DIRTYPE:
+                sys.exit(f"model archive: {name!r} is not a directory")
+        else:
+            sys.exit(f"model archive: {name!r} is not named by the manifest")
+missing = sorted(((dirs - {"."}) | set(files)) - seen)
+if missing:
+    sys.exit(f"model archive: missing {missing[0]!r}")
+print(f"model archive: {len(seen)} members match the manifest")
+PY
+install -d -m 0755 "$f05_root/models" "$f05_root/licenses"
+mkdir -m 0700 "$models_dir.partial"
+tar -xf "$payload/f05-models.tar" -C "$models_dir.partial" --no-same-owner --no-same-permissions
+if [[ -n $(find "$models_dir.partial" ! -type d ! -type f) ]]; then echo 'model cache holds a link or special file'; exit 1; fi
+find "$models_dir.partial" -type d -exec chmod 0755 {} +
+find "$models_dir.partial" -type f -exec chmod 0444 {} +
+mv "$models_dir.partial" "$models_dir"
+install -m 0444 "$payload"/f05-notices/* "$f05_root/licenses/"
+chown -R root:root "$f05_root"
+want_models="F05 models: verify ok ($F05_MODELS_FILES files, manifest $F05_MODELS_SHA256)"
+got_models=$(python3 -I -B "$payload/fetch_models.py" verify "$payload/models.json" "$models_dir")
+[[ $got_models == "$want_models" ]] || { echo "model cache: $got_models"; exit 1; }
+# The admission user reads every byte and cannot change the cache.
+got_models=$(as_user python3 -I -B "$payload/fetch_models.py" verify "$payload/models.json" "$models_dir")
+[[ $got_models == "$want_models" ]] || { echo "model cache as admission: $got_models"; exit 1; }
+as_user test ! -w "$models_dir"
+as_user test ! -w "$f05_root/models"
+echo "$models_dir $want_models" > "$stage/f05-models-verified.txt"
+
 echo '== supervisor + serial port'
 install -m 0644 "$payload/admission-supervisor.service" /etc/systemd/system/admission-supervisor.service
 install -m 0644 "$payload/99-admission-ttyS1.rules" /etc/udev/rules.d/99-admission-ttyS1.rules
@@ -250,6 +324,9 @@ echo '== versions'
   echo "build-vm-kernel $(uname -r)"
   echo "node $(/usr/local/bin/node -v) npm $(/usr/local/bin/npm -v)"
   as_user docker version --format 'docker {{.Server.Version}} {{.Client.Version}}'
+  echo "docker-compose $(as_user docker compose version --short)"
+  echo "python3 $(as_user python3 -I -c 'import platform; print(platform.python_version())')"
+  as_user openssl version
   dpkg-query -W -f '${Package}=${Version}\n'
 } > "$stage/versions.txt"
 

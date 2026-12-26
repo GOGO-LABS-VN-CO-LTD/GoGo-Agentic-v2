@@ -8,7 +8,8 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
-import { guestInstallArgs, guestSlotArgs } from '../../tools/ci-guest-like.ts';
+import { z } from 'zod';
+import { containerPreloadRefs, guestInstallArgs, guestSlotArgs } from '../../tools/ci-guest-like.ts';
 import { transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { v2UnitShard } from '../../tools/ci-shards.ts';
 import { gateCommand, policySchema } from '../../tools/trusted-admission/contract.ts';
@@ -418,4 +419,18 @@ void test('container commands enforce offline install and read-only guest slots'
       assert.ok(!tapArgs.some(arg => /--privileged|--device|\/dev\/kvm/.test(arg)), gate.slot);
     }
   }
+});
+
+void test('#580 the containers leg preloads the runtime pins only, never the F-05 stack images', () => {
+  const lock = z.object({ images: z.array(z.object({ source: z.string(), ref: z.string() })) })
+    .parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/guest-image/inputs.lock.json', root), 'utf8')));
+  const refs = containerPreloadRefs(lock.images);
+  assert.deepEqual(refs.map(ref => ref.split(':')[0]), ['node', 'pgvector/pgvector', 'temporalio/server', 'temporalio/admin-tools']);
+  // pgvector is shared with the F-05 stack and stays, under its runtime source.
+  assert.deepEqual(lock.images.filter(image => !refs.includes(image.ref)).map(image => image.source.split(' ')[0]),
+    ['deploy/cognee/f05/Dockerfile', 'deploy/cognee/f05/Dockerfile', 'deploy/cognee/f05/compose.yml']);
+  assert.deepEqual(containerPreloadRefs([{ source: 'deploy/cognee/f05/compose.yml extra', ref: 'x' }, { source: 'src/a.ts A', ref: 'y' }]), ['y']);
+  const script = readFileSync(new URL('tools/ci-guest-like.ts', root), 'utf8');
+  assert.ok(script.includes('daemon = startIsolatedDaemon(work, daemonName, containerPreloadRefs(lock.images), nodeImage.ref);'));
+  assert.doesNotMatch(script, /startIsolatedDaemon\([^)]*lock\.images\.map/);
 });

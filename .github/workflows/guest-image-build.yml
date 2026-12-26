@@ -1,6 +1,7 @@
 name: Guest image build
 # GOGO-82 PR 3: builds the trusted-admission guest qcow2 from tools/trusted-admission/guest-image/inputs.lock.json,
-# proves it with every protected policy.json roster slot on develop HEAD (offline guest), then uploads it to the public bucket.
+# proves it with the protected F-05 offline smoke and every protected policy.json roster slot on develop HEAD (offline guest),
+# then uploads it to the public bucket.
 # Dispatch only, develop only, protected checkout only: no candidate code is checked out or run.
 on:
   workflow_dispatch:
@@ -106,7 +107,7 @@ jobs:
             echo '## Guest image build'
             echo
             if [[ -s "$E/build.json" ]]; then echo '```json'; jq . "$E/build.json"; echo '```'; else echo 'No image was built.'; fi
-            if [[ -s "$E/acceptance.json" ]]; then echo '```json'; jq '{ head, passed, slots }' "$E/acceptance.json"; echo '```'; fi
+            if [[ -s "$E/acceptance.json" ]]; then echo '```json'; jq '{ head, passed, f05Smoke, slots }' "$E/acceptance.json"; echo '```'; fi
             if [[ -s "$E/grype-summary.json" ]]; then echo '```json'; jq . "$E/grype-summary.json"; echo '```'; fi
             if [[ -s "$E/publish.json" ]]; then echo '```json'; jq . "$E/publish.json"; echo '```'; else echo 'qcow2 NOT uploaded.'; fi
           } >> "$GITHUB_STEP_SUMMARY"

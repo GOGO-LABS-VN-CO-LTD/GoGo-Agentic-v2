@@ -9,7 +9,7 @@ import type { ToolManifest } from '../../src/contracts/expansion.ts';
 import { tool } from '../contracts/fixtures.ts';
 import { g5OwnerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
 import { telegramPlanningManifestBytes, telegramPlanningRouteDigest } from '../../src/planning/telegram-planning-manifest.ts';
-import type { SignedTelegramPlanningManifest, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
+import type { DirectInputUse, SignedTelegramPlanningManifest, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 
 // Test qualification only: a manifest signed with a per-process test key. Production manifests are Owner inputs.
 export function planningTestKey() {
@@ -38,9 +38,12 @@ export function planningLauncherPin(scope: Product, destination: 'openrouter' | 
   return { manifestId: manifest.manifestId, manifestVersion: manifest.manifestVersion, manifestHash: canonicalDigest(manifest), destination };
 }
 
+export const planningTestDirectInput = { version: 1, authorizationId: 'direct-input-1', requestRevision: 1,
+  uses: ['synthesis', 'challenger', 'citation'], destinations: { synthesis: 'openrouter', challenger: 'claude' } } as const satisfies DirectInputUse;
+
 export function planningTestClaims(input: { environmentId: string; scope: Product; route: TelegramIntakeRoute; signerKeyId: string;
   worker?: { actorId: string; principalId: string }; grantor?: { actorId: string; principalId: string }; policyVersion?: string;
-  capMicros?: number; privacyReviewId?: string; brainId?: string }): TelegramPlanningClaims {
+  capMicros?: number; privacyReviewId?: string; brainId?: string; directInput?: boolean }): TelegramPlanningClaims {
   const owner = { actorId: 'owner', principalId: 'owner' };
   return {
     version: 1, kind: 'telegram-planning-manifest', environmentId: input.environmentId, scope: input.scope,
@@ -69,6 +72,8 @@ export function planningTestClaims(input: { environmentId: string; scope: Produc
     critique: { profile: 'standard' },
     skillDigests: ['a'.repeat(64)],
     privacyReviewId: input.privacyReviewId ?? 'privacy-review-1',
+    // Test qualification only: the Owner key of the harness signs the direct-input authorization.
+    ...input.directInput ? { directInputUse: planningTestDirectInput } : {},
   };
 }
 

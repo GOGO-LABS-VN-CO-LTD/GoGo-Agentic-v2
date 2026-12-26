@@ -6,7 +6,7 @@ import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
 import { ApprovedActionSchema, DoDSchema, PlanTaskSchema, RiskSchema } from '../contracts/domain.ts';
 import { digest, id, ProductSchema, sameScope, SubjectSchema, text } from '../contracts/scope.ts';
 import type { Product } from '../contracts/scope.ts';
-import { TelegramIntakeRouteSchema } from '../persistence/telegram-intake.ts';
+import { telegramIntakeRequestRevision, TelegramIntakeRouteSchema } from '../persistence/telegram-intake.ts';
 import type { TelegramIntakeRoute } from '../persistence/telegram-intake.ts';
 import { launcherTool } from '../reasoning/routes.ts';
 import type { ReasoningProvider } from '../reasoning/routes.ts';
@@ -39,6 +39,20 @@ const Repository = z.strictObject({
 // A registered read-only launcher manifest, pinned by exact id, version, registered digest and destination.
 const LauncherPin = z.strictObject({ manifestId: id, manifestVersion: id, manifestHash: digest,
   destination: z.enum(['openrouter', 'claude']) });
+
+// tgp1b-intake-design.md §1 (#574): the Owner's versioned authorization for the commissioned worker to disclose the
+// canonical Telegram request of its claimed Goal revision to the signed synthesis and challenger destinations, and to
+// revalidate that input for publication. Bound to this manifest's route and worker, to the one supported direct
+// request revision (which carries zero structured Owner questions) and to the pinned launcher destinations. The
+// installer records it as a live row the Owner revokes independently; a manifest without it parks every claimed turn.
+export const directInputUses = ['synthesis', 'challenger', 'citation'] as const;
+export const DirectInputUseSchema = z.strictObject({
+  version: z.literal(1), authorizationId: id,
+  requestRevision: z.literal(telegramIntakeRequestRevision),
+  uses: z.array(z.enum(directInputUses)).min(1).max(directInputUses.length),
+  destinations: z.strictObject({ synthesis: LauncherPin.shape.destination, challenger: LauncherPin.shape.destination }),
+});
+export type DirectInputUse = z.infer<typeof DirectInputUseSchema>;
 
 export const TelegramPlanningClaimsSchema = z.strictObject({
   version: z.literal(1), kind: z.literal('telegram-planning-manifest'),
@@ -84,6 +98,7 @@ export const TelegramPlanningClaimsSchema = z.strictObject({
   critique: z.strictObject({ profile: Profile }),
   skillDigests: z.array(digest).min(1).max(16),
   privacyReviewId: id,
+  directInputUse: DirectInputUseSchema.optional(),
 });
 export type TelegramPlanningClaims = z.infer<typeof TelegramPlanningClaimsSchema>;
 
@@ -108,7 +123,7 @@ export const planningLauncherSlots = { synthesis: 'openrouter', challenger: 'cla
 
 export const telegramPlanningManifestCodes = ['planning_manifest_subjects', 'planning_manifest_invalid', 'planning_manifest_signature', 'planning_manifest_binding',
   'planning_manifest_expired', 'planning_manifest_models', 'planning_manifest_catalog', 'planning_manifest_route_scope',
-  'planning_manifest_launchers', 'planning_manifest_snapshot_paths'] as const;
+  'planning_manifest_launchers', 'planning_manifest_snapshot_paths', 'planning_manifest_direct_input'] as const;
 export type TelegramPlanningManifestCode = (typeof telegramPlanningManifestCodes)[number];
 const refuse = (code: TelegramPlanningManifestCode): never => { throw new Error(code); };
 
@@ -188,6 +203,12 @@ export function requireTelegramPlanningClaims(claims: TelegramPlanningClaims, bi
     if (pin.destination !== destination || pin.manifestId !== tool.manifestId || pin.manifestVersion !== tool.manifestVersion) {
       refuse('planning_manifest_launchers');
     }
+  }
+  // The direct-input authorization names each use once and exactly the pinned launcher destinations.
+  const direct = claims.directInputUse;
+  if (direct && (!unique(direct.uses) || direct.destinations.synthesis !== claims.providerGrantPolicy.launchers.synthesis.destination
+      || direct.destinations.challenger !== claims.providerGrantPolicy.launchers.challenger.destination)) {
+    refuse('planning_manifest_direct_input');
   }
   return claims;
 }

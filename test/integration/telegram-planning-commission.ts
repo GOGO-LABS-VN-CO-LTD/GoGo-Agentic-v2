@@ -55,7 +55,9 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
   // show both Goals reserving on one window and a race for the last reservation.
   const claims = planningTestClaims({ environmentId: fixtureDeployment.environmentId, scope: gogo, route, signerKeyId: key.signerKeyId,
     capMicros: 851_968, worker: { actorId: 'planning-worker', principalId: 'planning-worker' }, grantor: owner.principal.subject,
-    policyVersion: fixtureDeployment.rolePolicy.policyId });
+    policyVersion: fixtureDeployment.rolePolicy.policyId,
+    // tgp1b-intake-design.md §1, test qualification only: the harness Owner key signs the direct-input authorization.
+    directInput: true });
   const claimsFor = (draft: TelegramPlanningClaims) => signPlanningManifest(draft, key.privateKey);
   const edit = (change: (draft: TelegramPlanningClaims) => void, signer = key.privateKey) => {
     const draft = structuredClone(claims);
@@ -121,6 +123,24 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
   await provisionedCap(5_000_000);
   await assert.rejects(installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 1; draft.rollback = 'Older.'; }), binding),
     { message: 'planning_manifest_conflict' });
+  // tgp1b-intake-design.md §1: the installer appended exactly one live record of the signed direct-input authorization
+  // (revision 1 signed it first; revision 2 converges on it). A record around the installer for an authorization no
+  // installed manifest signs, or for another worker, fails RLS; a revoked record is never re-enabled.
+  const authorizations = () => withConnection(admin, async sql => (await sql.query(`SELECT authorization_id, worker_principal,
+    request_revision::int AS request_revision, revoked_at IS NULL AS live FROM v2.telegram_planning_input_authorizations
+    WHERE (environment_id, route_id) = ($1,$2)`, [fixtureDeployment.environmentId, route.routeId])).rows);
+  assert.deepEqual(await authorizations(), [{ authorization_id: 'direct-input-1', worker_principal: 'planning-worker', request_revision: 1, live: true }]);
+  for (const [authorizationId, worker] of [['forged-input', 'planning-worker'], ['direct-input-1', 'origin-reader']] as const) {
+    await assert.rejects(provision(admin, sql => sql.query(`INSERT INTO v2.telegram_planning_input_authorizations
+      (environment_id, route_id, authorization_id, scope_id, manifest_digest, worker_actor, worker_principal, request_revision)
+      VALUES ($1,$2,$3,$4,$5,$6,$6,1)`, [fixtureDeployment.environmentId, route.routeId, authorizationId, scope, pinned.digest, worker])
+      .then(() => undefined)), (error: unknown) => sqlState(error) === '42501', authorizationId + worker);
+  }
+  // An update that leaves the record live (or re-enables a revoked one) fails the revoke policy's check.
+  await assert.rejects(provision(admin, sql => sql.query(`UPDATE v2.telegram_planning_input_authorizations SET revoked_at = NULL
+    WHERE (environment_id, route_id) = ($1,$2)`, [fixtureDeployment.environmentId, route.routeId]).then(() => undefined)),
+  (error: unknown) => sqlState(error) === '42501');
+  assert.deepEqual(await authorizations(), [{ authorization_id: 'direct-input-1', worker_principal: 'planning-worker', request_revision: 1, live: true }]);
   // A row written around the installer: a signer that is not the pinned Owner key fails RLS, a lower revision the trigger.
   for (const [revision, signer, code] of [[3, other.signerKeyId, '42501'], [1, key.signerKeyId, '23514']] as const) {
     await assert.rejects(provision(admin, sql => sql.query(`INSERT INTO v2.telegram_planning_manifests

@@ -17,10 +17,14 @@ import type { ArtifactDecryptor } from '../../src/persistence/brain.ts';
 import { goalArtifactCollector } from '../../src/context/artifacts.ts';
 import { provenanceManifest } from '../../src/context/collection.ts';
 import type { DenialReceipt } from '../../src/context/collection.ts';
-import { PolicyGate } from '../../src/persistence/policy.ts';
+import { PolicyDenied, PolicyGate } from '../../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import { provision } from './pg-fixture.ts';
+import { ClaimedDirectInput, readClaimedDirectInput } from '../../src/persistence/telegram-planning-input.ts';
+import { revokeTelegramPlanningDirectInput } from '../../src/persistence/telegram-planning-manifest.ts';
+import { ingressRequest } from '../../src/persistence/ingress-policy.ts';
+import type { IngressPolicy } from '../../src/persistence/ingress-policy.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import type { PlanningClaimReceipt, PlanningClaimRef } from '../../src/persistence/telegram-planning-claim.ts';
 import { ClaimedPlanningStore, CLAIMED_SYNTHESIS_LEASE_MS, startClaimedPlanningTurn } from '../../src/persistence/telegram-planning-start.ts';
@@ -79,69 +83,143 @@ export async function telegramPlanningCliDispatchCases(input: {
     return (await sql.query(statement, values)).rowCount ?? 0;
   }));
 
-  // Slice B evidence probe (tgp1b-sliceb-design.md §1 Evidence, §3 identity and purpose): can the worker's own
-  // goal-artifact collector, built as the reasoning root builds it, export `[turn.input, ...turn.evidence]` under the
-  // attempt's commissioned bindings? The grant port answers only for the signed Brain (`caller_evidence_read` with
-  // purpose reason, `caller_evidence_export` with purpose verify); the export consent admits only this worker, Goal and
-  // turn evidence. RED: as commissioned (the intake ACL names only the route Owner). GREEN: the same, plus a worker
-  // ACL pair on the intake source and document at their current revisions; the pair is removed afterwards.
-  assert.ok(input.decrypt, 'claimed evidence probe needs the commissioned decryptor');
+  // tgp1b-intake-design.md §1 (#574). The worker's own goal-artifact collector, as the reasoning root builds it, with a
+  // file grant port that answers only `evidence.export/verify` and `evidence.read/reason` on the signed Brain with the
+  // attempt's pin, and export consent for this worker, Goal and turn evidence only.
+  assert.ok(input.decrypt, 'claimed evidence needs the commissioned snapshot decryptor');
   const receipts: DenialReceipt[] = [];
   const claimedEvidence = [live.turn.input, ...live.turn.evidence];
   const signedBrain = claims.providerGrantPolicy.brainId;
+  const filePolicy: IngressPolicy = { gate: new PolicyGate(workerBroker),
+    grant: async (caller, request) => {
+      const pair = `${request.operation}/${request.purpose}`;
+      if (caller !== worker || request.resource.kind !== 'brain' || request.resource.resourceId !== signedBrain
+        || scopeKey(request.resource.scope) !== scope || (pair !== 'evidence.export/verify' && pair !== 'evidence.read/reason')) return undefined;
+      const grant = await input.planning.grantOf({ attemptId: live.receipt.attemptId },
+        pair === 'evidence.export/verify' ? 'caller_evidence_export' : 'caller_evidence_read');
+      return grant && { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch };
+    } };
   const collector = goalArtifactCollector(workerBroker.transactions, input.decrypt, { purposes: { read: 'reason', export: 'verify' },
-    receipt: denial => receipts.push(denial), policy: { gate: new PolicyGate(workerBroker),
-      grant: async (caller, request) => {
-        if (caller !== worker || request.resource.kind !== 'brain' || request.resource.resourceId !== signedBrain
-          || scopeKey(request.resource.scope) !== scopeKey(live.goal.scope)) return undefined;
-        const grant = await input.planning.grantOf({ attemptId: live.receipt.attemptId },
-          request.purpose === 'verify' ? 'caller_evidence_export' : 'caller_evidence_read');
-        return grant && { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch };
-      } },
+    receipt: denial => receipts.push(denial), policy: filePolicy,
     consent: (caller, goal, item) => Promise.resolve(caller === worker && goal.goalId === live.goal.goalId
       && claimedEvidence.some(entry => canonicalDigest(entry) === canonicalDigest(item))),
     recovery: { pool: admin, origin: () => Promise.resolve(undefined) } });
   const collect = (items: typeof claimedEvidence, stage: 'export' | 'citation' = 'export') =>
     collector.use(worker, live.goal, items, stage, new AbortController().signal, provenanceManifest);
-  const outcome = async (items: typeof claimedEvidence) => {
-    receipts.length = 0;
-    try {
-      const manifest = await collect(items);
-      return { ok: manifest.map(item => item.kind) };
-    } catch (error) {
-      return { error: error instanceof Error ? error.message : String(error), receipts: receipts.map(({ stage, code }) => ({ stage, code })) };
-    }
-  };
-  const intakeKey = [scopeKey(live.goal.scope), live.turn.input.brain, live.goal.goalId];
-  const asCommissioned = { input: await outcome([live.turn.input]), snapshot: await outcome(live.turn.evidence),
-    all: await outcome(claimedEvidence) };
-  console.log(`tgp1b-evidence-probe RED ${JSON.stringify(asCommissioned)}`);
+
+  // RED (PG-A 51957631450): even with a worker ACL pair on the intake source and document and export consent, the generic
+  // path denies the direct input at the policy gate: `grant_invalid_or_expired`, since the attempt holds no grant on the
+  // `telegram-intake` Brain. ACL rows cannot fix that. The snapshot files alone export.
+  const intakeKey = [scope, live.turn.input.brain, live.goal.goalId];
+  const workerAcl = [scopeKey(worker.principal.scope), worker.principal.subject.principalId, worker.principal.subject.actorId];
   await provision(admin, async sql => {
-    await sql.query(`INSERT INTO v2.source_acl (scope_id,brain_id,source_id,grantee_scope,principal_id,actor_id,acl_revision,export_allowed)
-      SELECT scope_id,brain_id,source_id,$4,$5,$6,acl_revision,true FROM v2.sources WHERE (scope_id,brain_id,source_id)=($1,$2,$3)`,
-    [...intakeKey, scopeKey(worker.principal.scope), worker.principal.subject.principalId, worker.principal.subject.actorId]);
-    await sql.query(`INSERT INTO v2.document_acl (scope_id,brain_id,document_id,grantee_scope,principal_id,actor_id,acl_revision,export_allowed)
-      SELECT scope_id,brain_id,document_id,$4,$5,$6,acl_revision,true FROM v2.documents WHERE (scope_id,brain_id,document_id)=($1,$2,$3)`,
-    [...intakeKey, scopeKey(worker.principal.scope), worker.principal.subject.principalId, worker.principal.subject.actorId]);
+    for (const [table, column, head] of [['source_acl', 'source_id', 'sources'], ['document_acl', 'document_id', 'documents']] as const) {
+      await sql.query(`INSERT INTO v2.${table} (scope_id,brain_id,${column},grantee_scope,principal_id,actor_id,acl_revision,export_allowed)
+        SELECT scope_id,brain_id,${column},$4,$5,$6,acl_revision,true FROM v2.${head} WHERE (scope_id,brain_id,${column})=($1,$2,$3)`,
+      [...intakeKey, ...workerAcl]);
+    }
   });
-  const withWorkerAcl = await outcome(claimedEvidence);
-  console.log(`tgp1b-evidence-probe GREEN ${JSON.stringify(withWorkerAcl)}`);
-  let reproducible = false;
-  if ('ok' in withWorkerAcl) {
-    const exported = await collect(claimedEvidence);
-    reproducible = canonicalDigest(await collect(claimedEvidence)) === canonicalDigest(exported)
-      && canonicalDigest(await collect(claimedEvidence, 'citation')) === canonicalDigest(exported);
+  await assert.rejects(collect([live.turn.input]), (error: unknown) => error instanceof Error && error.message === 'evidence_denied');
+  assert.deepEqual(receipts.map(({ stage, code }) => [stage, code]), [['export', 'evidence_denied']]);
+  const intakeRequest = await ingressRequest(filePolicy, worker, 'evidence.export',
+    { scope: live.goal.scope, kind: 'brain', resourceId: live.turn.input.brain }, 'verify');
+  assert.equal(intakeRequest.grant, undefined);
+  await assert.rejects(workerBroker.transactions.run(worker, { action: 'export', purpose: 'verify' }, sql =>
+    filePolicy.gate.authorizeIn(sql, worker, intakeRequest, { kind: 'read' }, { recheck: () => Promise.resolve(true) })),
+  (error: unknown) => error instanceof PolicyDenied && error.code === 'grant_invalid_or_expired');
+  await provision(admin, async sql => {
+    for (const [table, column] of [['source_acl', 'source_id'], ['document_acl', 'document_id']] as const) {
+      await sql.query(`DELETE FROM v2.${table} WHERE (scope_id,brain_id,${column},principal_id)=($1,$2,$3,$4)`, [...intakeKey, workerAcl[1]]);
+    }
+  });
+  const files = await collect(live.turn.evidence);
+  assert.deepEqual(files.map(item => [item.kind, canonicalDigest(item.ref)]), live.turn.evidence.map(item => ['file', canonicalDigest(item.ref)]));
+
+  // GREEN: the 0128 direct-input definer under the Owner-signed, live authorization releases the canonical input for each
+  // signed use; its provenance is the generic projection of the same lineage, reproducible. `exported` is that input
+  // plus the collector's files, in turn order.
+  const direct = new ClaimedDirectInput(workerBroker.transactions, worker, () => binding);
+  const inputManifest = async (use: 'synthesis' | 'challenger' | 'citation') => provenanceManifest([await direct.read(live.claimRef, use)]);
+  const [disclosed] = await inputManifest('synthesis');
+  assert.ok(disclosed);
+  assert.deepEqual([disclosed.kind, canonicalDigest(disclosed.ref)], ['input', canonicalDigest(live.turn.input.ref)]);
+  for (const use of ['synthesis', 'challenger', 'citation'] as const) {
+    assert.equal(canonicalDigest(await inputManifest(use)), canonicalDigest([disclosed]), use);
   }
-  await provision(admin, async sql => {
-    for (const table of ['source_acl', 'document_acl']) {
-      const column = table === 'source_acl' ? 'source_id' : 'document_id';
-      await sql.query(`DELETE FROM v2.${table} WHERE (scope_id,brain_id,${column},principal_id)=($1,$2,$3,$4)`,
-        [...intakeKey, worker.principal.subject.principalId]);
+  const exportedManifest = [disclosed, ...files];
+  assert.equal(canonicalDigest([...await inputManifest('synthesis'), ...await collect(live.turn.evidence)]), canonicalDigest(exportedManifest));
+  assert.equal(canonicalDigest(await collect(live.turn.evidence, 'citation')), canonicalDigest(files));
+  const directDenied = (code: string) => (error: unknown) => error instanceof Error && error.message === code;
+  const readAs = (request: { action: 'read' | 'export'; purpose: string }, use: 'synthesis' | 'challenger' | 'citation',
+    claimRef: Pick<PlanningClaimRef, 'attemptId' | 'planId' | 'grantId'> = live.claimRef, bound = binding) =>
+    workerBroker.transactions.run(worker, request, sql => readClaimedDirectInput(sql, worker, bound, claimRef, use));
+  // A use under another session, another attempt's identifiers, or a route whose facts differ from the bound Goal's input.
+  await assert.rejects(readAs({ action: 'read', purpose: 'reason' }, 'synthesis'), directDenied('claimed_direct_input_denied'));
+  await assert.rejects(readAs({ action: 'export', purpose: 'verify' }, 'citation'), directDenied('claimed_direct_input_denied'));
+  await assert.rejects(readAs({ action: 'read', purpose: 'planning' }, 'citation'), directDenied('claimed_direct_input_denied'));
+  await assert.rejects(readAs({ action: 'export', purpose: 'verify' }, 'synthesis', { ...live.claimRef, grantId: `tgp-publish-${'0'.repeat(64)}` }),
+    directDenied('claimed_direct_input_denied'));
+  await assert.rejects(readAs({ action: 'export', purpose: 'verify' }, 'synthesis', live.claimRef,
+    { ...binding, route: { ...binding.route, allowedPaths: [binding.route.allowedPaths[0]!] } }), directDenied('claimed_direct_input_digest'));
+  // Each authoritative fact swapped, then restored by the superuser (triggers off): the Goal's objective (digest), the
+  // attempt's request revision, the live authorization record (absent, as for an unsigned manifest), the lineage's
+  // document revision, the source ACL head, the document's expiry and a tombstone. Every one denies; the restore reads again.
+  const intakeDoc = [scope, live.turn.input.brain, live.goal.goalId];
+  const authorization = [environmentId, binding.route.routeId, 'direct-input-1'];
+  const authorizationRow = await one(`SELECT to_jsonb(z) AS row FROM v2.telegram_planning_input_authorizations z
+    WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)`, authorization);
+  assert.ok(authorizationRow?.row);
+  for (const [swap, restore, code] of [
+    [[`UPDATE v2.goals SET body = jsonb_set(body, '{objective}', to_jsonb((body->>'objective') || ' x')) WHERE (scope_id, goal_id) = ($1,$3)`, intakeDoc],
+      [`UPDATE v2.goals SET body = jsonb_set(body, '{objective}', to_jsonb(left(body->>'objective', -2))) WHERE (scope_id, goal_id) = ($1,$3)`, intakeDoc],
+      'claimed_direct_input_digest'],
+    [['UPDATE v2.telegram_planning_attempts SET request_revision = 2 WHERE attempt_id = $1', [live.claimRef.attemptId]],
+      ['UPDATE v2.telegram_planning_attempts SET request_revision = 1 WHERE attempt_id = $1', [live.claimRef.attemptId]],
+      'claimed_direct_input_denied'],
+    [['DELETE FROM v2.telegram_planning_input_authorizations WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)', authorization],
+      [`INSERT INTO v2.telegram_planning_input_authorizations SELECT * FROM jsonb_populate_record(NULL::v2.telegram_planning_input_authorizations, $1::jsonb)`,
+        [authorizationRow.row]], 'claimed_direct_input_denied'],
+    [['UPDATE v2.documents SET document_revision = document_revision + 1 WHERE (scope_id, brain_id, document_id) = ($1,$2,$3)', intakeDoc],
+      ['UPDATE v2.documents SET document_revision = document_revision - 1 WHERE (scope_id, brain_id, document_id) = ($1,$2,$3)', intakeDoc],
+      'claimed_direct_input_denied'],
+    [['UPDATE v2.sources SET acl_revision = acl_revision + 1 WHERE (scope_id, brain_id, source_id) = ($1,$2,$3)', intakeDoc],
+      ['UPDATE v2.sources SET acl_revision = acl_revision - 1 WHERE (scope_id, brain_id, source_id) = ($1,$2,$3)', intakeDoc],
+      'claimed_direct_input_denied'],
+    [[`UPDATE v2.documents SET expires_at = clock_timestamp() - interval '1 second' WHERE (scope_id, brain_id, document_id) = ($1,$2,$3)`, intakeDoc],
+      null, 'claimed_direct_input_denied'],
+    [[`INSERT INTO v2.denials (sequence, command_id, scope_id, kind, brain_id, target_id, entry_hash)
+        SELECT coalesce(max(sequence), 0) + 1, 'tgp1b-direct-input-tombstone', $1, 'tombstone_document', $2, $3, $4 FROM v2.denials`,
+      [...intakeDoc, 'd'.repeat(64)]],
+      [`DELETE FROM v2.denials WHERE command_id = 'tgp1b-direct-input-tombstone'`, []], 'claimed_direct_input_denied'],
+  ] as const) {
+    const expiry = restore === null
+      ? await one('SELECT expires_at FROM v2.documents WHERE (scope_id, brain_id, document_id) = ($1,$2,$3)', intakeDoc) : undefined;
+    assert.equal(await superuser(swap[0], [...swap[1]]), 1, swap[0]);
+    await assert.rejects(direct.read(live.claimRef, 'synthesis'), directDenied(code), swap[0]);
+    if (restore === null) {
+      assert.equal(await superuser('UPDATE v2.documents SET expires_at = $4 WHERE (scope_id, brain_id, document_id) = ($1,$2,$3)',
+        [...intakeDoc, expiry?.expires_at]), 1);
+    } else {
+      assert.equal(await superuser(restore[0], [...restore[1]]), 1, restore[0]);
     }
-  });
-  assert.equal(worker.principal.subject.principalId === input.claims.worker.principalId, true);
-  assert.deepEqual({ red: 'error' in asCommissioned.all, green: withWorkerAcl, reproducible },
-    { red: true, green: { ok: ['input', ...live.turn.evidence.map(() => 'file')] }, reproducible: true });
+    assert.equal(canonicalDigest(await inputManifest('synthesis')), canonicalDigest([disclosed]), `restored after ${swap[0]}`);
+  }
+  // The Owner's revocation denies every use and is not undone by the installer; the test restores the row (superuser).
+  assert.equal(await revokeTelegramPlanningDirectInput(admin, binding, 'direct-input-1'), true);
+  assert.equal(await revokeTelegramPlanningDirectInput(admin, binding, 'direct-input-1'), false);
+  for (const use of ['synthesis', 'challenger', 'citation'] as const) {
+    await assert.rejects(direct.read(live.claimRef, use), directDenied('claimed_direct_input_denied'), use);
+  }
+  assert.equal(await superuser(`UPDATE v2.telegram_planning_input_authorizations SET revoked_at = NULL
+    WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)`, authorization), 1);
+  assert.equal(canonicalDigest(await inputManifest('citation')), canonicalDigest([disclosed]));
+  // The worker writes no authorization row and reads none directly.
+  for (const statement of [`SELECT count(*) FROM v2.telegram_planning_input_authorizations`,
+    `UPDATE v2.telegram_planning_input_authorizations SET revoked_at = clock_timestamp()`,
+    `SELECT v2.telegram_planning_direct_input_facts(NULL::v2.telegram_planning_attempts, 'synthesis')`]) {
+    await assert.rejects(asWorker(statement), (error: unknown) => sqlState(error) === '42501', statement);
+  }
+  assert.deepEqual(exportedManifest.map(item => item.kind), ['input', ...live.turn.evidence.map(() => 'file')]);
 
   // The sealed handoff carrying exactly these critique requests, recorded by the worker through the 0125 writer (the
   // planner turn was authored by the start cases). Its candidate revision is the fenced create head's + 1.

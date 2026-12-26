@@ -4,7 +4,7 @@ import { canonicalDigest } from '../contracts/digests.ts';
 import type { CliReceipt } from '../contracts/cli.ts';
 import { id } from '../contracts/scope.ts';
 import { openRouterTurn } from '../reasoning/api-turn.ts';
-import type { ApiTurn } from '../reasoning/api-turn.ts';
+import type { ApiTurn, ApiTurnOptions } from '../reasoning/api-turn.ts';
 import { CLI_ROUTES, defaultSelection, modelIdentity, pinnedCritic, RouteSelection } from '../reasoning/routes.ts';
 import { readHostCredential } from './g5-host-files.ts';
 
@@ -30,6 +30,11 @@ export const productionCriticRoute = pinnedCritic([modelIdentity(CLI_ROUTES.chal
 
 export const ProductionPlanningProvidersSchema = z.strictObject({
   planner: z.strictObject({ keyFile: absolute, capMicros: cap }),
+  // The receipt verifier and reconciler's own credentials on the billing account (tgp1b-3c-review Q3), held by the
+  // verifier UID: a management key for the Analytics lookup, a separate inference key used only for generation readback
+  // (a management key is refused there), and the hash of the commissioned planner key the lookup is filtered to.
+  verifier: z.strictObject({ managementKeyFile: absolute, readKeyFile: absolute, plannerKeyHash: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/u) })
+    .optional(),
   // Absent until the review is recorded: the doctor keeps the service down and no port is built.
   privacyReviewId: id.optional(),
 });
@@ -50,16 +55,17 @@ export function requireProductionPlanningProviders(input: unknown): ProductionPl
 export const plannerRefusals = ['planner_failed', 'planner_model_mismatch', 'planner_usage_missing', 'planner_over_cap'] as const;
 export type PlannerResult =
   | { ok: true; receipt: CliReceipt; proposal: unknown; billedMicros: number }
-  | { ok: false; code: (typeof plannerRefusals)[number]; receipt: CliReceipt };
-export type PlannerTurn = (prompt: string, signal: AbortSignal) => Promise<PlannerResult>;
+  | { ok: false; code: (typeof plannerRefusals)[number]; receipt: CliReceipt; rejectedRequestId?: string };
+export type PlannerTurn = (prompt: string, signal: AbortSignal, options?: ApiTurnOptions) => Promise<PlannerResult>;
 
 // The OpenRouter turn already refuses another served model and a cost above the route's reserve. The production
 // planner also needs the exact pinned identity, reported token usage, a reported cost and the purpose's own cap.
 export function verifiedPlannerTurn(api: ApiTurn, route: PlannerRoute, capMicros: number): PlannerTurn {
   const pinned = PlannerRoute.parse(route);
   const identity = canonicalDigest(modelIdentity(pinned));
-  return async (prompt, signal) => {
-    const { receipt, proposal, billedUsd } = await api('synthesis', prompt, signal, pinned);
+  return async (prompt, signal, options) => {
+    const { receipt, proposal, billedUsd, rejectedRequestId } = await api('synthesis', prompt, signal, pinned, options);
+    if (rejectedRequestId !== undefined) return { ok: false, code: 'planner_failed', receipt, rejectedRequestId };
     if (!receipt.served || canonicalDigest(modelIdentity(receipt.served)) !== identity || receipt.servedSource !== 'provider_reported') {
       return { ok: false, code: receipt.failure?.openRouter?.stage === 'model_mismatch' || receipt.served ? 'planner_model_mismatch'
         : 'planner_failed', receipt };
@@ -86,6 +92,14 @@ async function readProviderKey(path: string, forbidden: readonly string[]) {
     if (!/^[A-Za-z0-9_-]+$/u.test(key)) throw new Error('telegram_production_provider_custody');
     return key;
   } finally { bytes.fill(0); }
+}
+
+// Built inside the verifier's process, under its own UID. Absent verifier credentials keep the reconciler down.
+export async function openPlannerVerifierCredentials(input: unknown, forbidden: readonly string[]) {
+  const { verifier } = requireProductionPlanningProviders(input);
+  if (!verifier) throw new Error('telegram_production_verifier_credentials');
+  return { managementKey: await readProviderKey(verifier.managementKeyFile, forbidden),
+    readKey: await readProviderKey(verifier.readKeyFile, forbidden), plannerKeyHash: verifier.plannerKeyHash };
 }
 
 // Built inside the planner purpose's service process, under its own UID: the key file must belong to that UID (0600

@@ -14,7 +14,9 @@ import { buildClaimedTurn } from '../../src/persistence/telegram-planning-turns.
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import { createPlannerDispatchClient } from '../../src/reasoning/planner-ipc-client.ts';
 import { lost } from '../../src/reasoning/receipt.ts';
+import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import { gogo } from '../contracts/fixtures.ts';
+import { fakeOpenRouter } from '../fixtures/fake-openrouter.ts';
 import { brokerFixtureCertificates } from '../integration/broker-ipc-fixture.ts';
 import { planningTestClaims, planningTestKey } from '../fixtures/telegram-planning-manifest.ts';
 
@@ -154,4 +156,143 @@ void test('#574 planner adapter: a reply without a provider request ID parks and
 void test('#574 planner adapter IPC wire carries the parked outcome', async () => {
   const { PlannerDispatchReply } = await import('../../src/reasoning/planner-ipc-wire.ts');
   assert.deepEqual(PlannerDispatchReply.parse({ kind: 'parked' }), { kind: 'parked' });
+});
+
+// tgp1b-3c-review Q3/Q6 over a fake OpenRouter HTTP boundary (not a stubbed port): the completion POST records the
+// `session_id` the production adapter sent; the Analytics lookup and the generation readback answer only from what was
+// recorded, so the correlation the verifier recovers is the one production code derived.
+function recordingPool() {
+  const binds: unknown[][] = [];
+  const pool = { end: () => Promise.resolve(), connect: () => Promise.resolve({ release: () => undefined,
+    query: (statement: string, values: unknown[] = []) => {
+      if (statement.includes('dispatch_claimed_turn')) {
+        return Promise.resolve({ rows: [{ dispatched: { turnId: turn.turnId, invocation: turn.invocation, leaseId, remainingMs: 60_000 } }], rowCount: 1 });
+      }
+      if (statement.includes('record_telegram_planning_provider_request')) { binds.push(values); return Promise.resolve({ rows: [{ ok: true }], rowCount: 1 }); }
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    } }) };
+  return { pool, binds };
+}
+
+void test('#574 the adapter sends the CAS correlation as session_id and the verifier recovers exactly that generation', async () => {
+  const { ClaimedPlannerDispatch, claimedDispatchCorrelation } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const { openRouterCorrelationReadback, openRouterGenerationReadback } = await import('../../deploy/g5/host/g5-planner-verifier.ts');
+  const { openRouterTurn } = await import('../../src/reasoning/api-turn.ts');
+  const { verifiedPlannerTurn } = await import('../../src/entry/production-planning.ts');
+  const provider = fakeOpenRouter({ drop: true });
+  const { pool, binds } = recordingPool();
+  const planner = verifiedPlannerTurn(openRouterTurn('planner-key', provider.fetcher), productionPlannerRoute, 300_000);
+  // The POST reached the provider; its response was lost: nothing to bind, parked.
+  assert.deepEqual(await new ClaimedPlannerDispatch(pool, environmentId, planner).dispatch(turn, leaseId, 'Plan this objective'), { kind: 'parked' });
+  assert.deepEqual(binds, []);
+  const correlation = claimedDispatchCorrelation(turn.invocation.invocationId, leaseId);
+  assert.deepEqual(provider.sessions, [correlation]);
+  const now = () => Date.parse('2026-12-25T00:20:00.000Z');
+  const startedAt = '2026-12-25T00:05:00.000Z';
+  const credentials = { managementKey: 'management-key', readKey: 'read-key', plannerKeyHash: 'planner-key-hash', fetcher: provider.fetcher, now };
+  const recover = openRouterCorrelationReadback(credentials);
+  const found = await recover({ correlation, startedAt }, AbortSignal.timeout(5_000));
+  assert.equal(found.kind, 'unique');
+  assert.equal(found.kind === 'unique' && found.providerRequestId, 'gen-fake-1');
+  assert.ok(found.kind === 'unique' && EvidenceRefSchema.safeParse(found.evidence).success);
+  // The lookup ran on the management key, the candidate readback on the read key, never on the planner key.
+  assert.ok(provider.calls.some(call => call.startsWith('POST /api/v1/analytics/query Bearer management-key')));
+  assert.ok(provider.calls.some(call => call.startsWith('GET /api/v1/generation Bearer read-key')));
+  assert.deepEqual((await recover({ correlation: correlation.replace(/.$/u, 'x'), startedAt }, AbortSignal.timeout(5_000))).kind, 'none');
+  // Everything it cannot vouch for keeps the hold.
+  const variant = async (label: string, mutate: (state: ReturnType<typeof fakeOpenRouter>['state']) => void, at = startedAt) => {
+    const probe = fakeOpenRouter();
+    probe.generations.set('gen-fake-1', { ...provider.generations.get('gen-fake-1')! });
+    mutate(probe.state);
+    return [label, (await openRouterCorrelationReadback({ ...credentials, fetcher: probe.fetcher })({ correlation, startedAt: at },
+      AbortSignal.timeout(5_000))).kind];
+  };
+  assert.deepEqual(await Promise.all([
+    variant('baseline', () => undefined),
+    variant('meta without session_id', state => { state.dimensions = ['generation_id', 'api_key_id']; }),
+    variant('truncated', state => { state.truncated = true; }),
+    variant('query refused', state => { state.queryStatus = 500; }),
+    variant('row of another key', state => { state.rowKey = 'other-key-hash'; }),
+    variant('readback of another session', state => { state.sessionOverride = 'tgp-correlation-other'; }),
+    variant('window past 30 days', () => undefined, '2026-11-01T00:00:00.000Z'),
+  ]), [['baseline', 'unique'], ['meta without session_id', 'incomplete'], ['truncated', 'incomplete'], ['query refused', 'incomplete'],
+    ['row of another key', 'incomplete'], ['readback of another session', 'incomplete'], ['window past 30 days', 'incomplete']]);
+  // A second generation in the same session: ambiguous, nothing binds.
+  await planner('Plan this objective', AbortSignal.timeout(5_000), { sessionId: correlation });
+  assert.equal((await recover({ correlation, startedAt }, AbortSignal.timeout(5_000))).kind, 'ambiguous');
+  // The generation readback: terminal with its billing evidence; an unknown ID is missing.
+  const generation = openRouterGenerationReadback('read-key', provider.fetcher);
+  const read = await generation('gen-fake-1', AbortSignal.timeout(5_000));
+  assert.equal(read.kind, 'terminal');
+  assert.ok(read.kind === 'terminal' && read.receipt.providerRequestId === 'gen-fake-1' && read.billedUsd === 0.0123);
+  assert.deepEqual(read.kind === 'terminal' && [read.billing?.billingPeriod, read.billing?.sessionId, read.billing?.evidence.evidenceId],
+    ['2026-12', correlation, 'gen-fake-1']);
+  assert.deepEqual(await generation('gen-fake-404', AbortSignal.timeout(5_000)), { kind: 'missing' });
+  assert.deepEqual(await openRouterGenerationReadback('management-key', provider.fetcher)('gen-fake-1', AbortSignal.timeout(5_000)), { kind: 'pending' });
+});
+
+void test('#574 session_id is sent only when set; a non-2xx reply keeps a validated generation ID and parks after binding it', async () => {
+  const { ClaimedPlannerDispatch } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const { openRouterTurn } = await import('../../src/reasoning/api-turn.ts');
+  const { verifiedPlannerTurn } = await import('../../src/entry/production-planning.ts');
+  const plain = fakeOpenRouter();
+  const result = await verifiedPlannerTurn(openRouterTurn('planner-key', plain.fetcher), productionPlannerRoute, 300_000)('Plan', AbortSignal.timeout(5_000));
+  assert.ok(result.ok);
+  assert.deepEqual(plain.sessions, [undefined]);
+  const rejected = fakeOpenRouter({ status: 502, rejectedBody: { id: 'gen-rejected-1', error: { message: 'upstream' } } });
+  const withId = recordingPool();
+  assert.deepEqual(await new ClaimedPlannerDispatch(withId.pool, environmentId,
+    verifiedPlannerTurn(openRouterTurn('planner-key', rejected.fetcher), productionPlannerRoute, 300_000)).dispatch(turn, leaseId, 'Plan'), { kind: 'parked' });
+  assert.deepEqual(withId.binds.map(values => values[2]), ['gen-rejected-1']);
+  for (const body of [{ error: { message: 'no id' } }, { id: 'not-a-generation; drop' }, { id: null }]) {
+    const none = recordingPool();
+    assert.deepEqual(await new ClaimedPlannerDispatch(none.pool, environmentId, verifiedPlannerTurn(openRouterTurn('planner-key',
+      fakeOpenRouter({ status: 500, rejectedBody: body }).fetcher), productionPlannerRoute, 300_000)).dispatch(turn, leaseId, 'Plan'), { kind: 'parked' });
+    assert.deepEqual(none.binds, [], JSON.stringify(body));
+  }
+});
+
+void test('#574 reconciler poll: each hold alert reaches the sink once, a failed delivery is retried, recovery and the queue run', async () => {
+  const { ClaimedReconcilePoll, usdDecimal } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const { startPlannerVerifier } = await import('../../deploy/g5/host/g5-planner-verifier.ts');
+  const alert = (n: number) => ({ alertId: String(n).repeat(64), turnId: `tgp-turn-${n}`, invocationId: `inv-${n}`, leaseId: `lease-${n}`,
+    billingAccountId: 'account-1', microsHeld: 425_984, startedAt: '2026-12-25T00:00:00.000Z', raisedAt: '2026-12-25T00:01:00.000Z', ageMs: 60_000 });
+  let held = [alert(1), alert(2)];
+  const work: string[] = [];
+  const reconciler = {
+    holdAlerts: () => Promise.resolve(held),
+    recoverHeld: (_s: unknown, a: { turnId: string }) => { work.push('recover ' + a.turnId); return Promise.reject(new Error('claimed_planning_correlation_unrecovered')); },
+    queue: () => Promise.resolve([{ step: 'adjust' as const, turnId: 'tgp-turn-9', invocationId: 'inv-9', leaseId: 'lease-9', providerRequestId: 'gen-9',
+      launcherManifestId: 'reasoning-launcher-openrouter', startedAt: '2026-12-25T00:00:00.000Z' }]),
+    closeFromReadback: () => Promise.resolve('held' as const),
+    adjustFromReadback: () => { work.push('adjust'); return Promise.resolve(null); },
+  };
+  const sent: string[] = [];
+  let failFirst = true;
+  const sink = (a: { turnId: string }) => {
+    if (a.turnId === 'tgp-turn-1' && failFirst) { failFirst = false; return Promise.reject(new Error('recipient_down')); }
+    sent.push(a.turnId);
+    return Promise.resolve();
+  };
+  const events: string[] = [];
+  const readbacks = { correlation: () => Promise.resolve({ kind: 'none' as const }), generation: () => Promise.resolve({ kind: 'missing' as const }) };
+  const poll = new ClaimedReconcilePoll(reconciler, [gogo], sink, readbacks, event => events.push(event.code));
+  await poll.tick();
+  assert.deepEqual(sent, ['tgp-turn-2']);
+  await poll.tick();
+  await poll.tick();
+  assert.deepEqual(sent, ['tgp-turn-2', 'tgp-turn-1']);
+  assert.ok(events.includes('claimed_hold_alert_undelivered'));
+  assert.equal(work.filter(entry => entry === 'recover tgp-turn-1').length, 3);
+  assert.equal(work.filter(entry => entry === 'adjust').length, 3);
+  // Cleared, then held again: delivered again.
+  held = [];
+  await poll.tick();
+  held = [alert(2)];
+  await poll.tick();
+  assert.deepEqual(sent, ['tgp-turn-2', 'tgp-turn-1', 'tgp-turn-2']);
+  assert.throws(() => new ClaimedReconcilePoll(reconciler, [], sink, readbacks, () => undefined), /claimed_reconciler_scopes_required/u);
+  await assert.rejects(startPlannerVerifier({ pool: recordingPool().pool, environmentId, scopes: [gogo], providers: {}, forbiddenKeyPaths: [],
+    intervalMs: 1_000, signal: AbortSignal.timeout(1_000), report: () => undefined }), /telegram_planner_alert_recipient_required/u);
+  assert.deepEqual([usdDecimal(0.0123), usdDecimal(5), usdDecimal(100), usdDecimal(0), usdDecimal(1e-7)], ['0.0123', '5', '100', '0', '0.0000001']);
 });

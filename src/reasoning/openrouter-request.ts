@@ -6,6 +6,8 @@ interface RequestOptions {
   maxPrice: OpenRouterRoute['maxPrice'];
   maxTokens: number;
   includeUsage?: boolean;
+  // OpenRouter `session_id` (at most 256 characters): omitted when unset, so other callers' bodies are unchanged.
+  sessionId?: string;
 }
 
 export function openRouterRequestBody(route: Pick<OpenRouterRoute, 'model' | 'sampling'>, options: RequestOptions) {
@@ -21,5 +23,6 @@ export function openRouterRequestBody(route: Pick<OpenRouterRoute, 'model' | 'sa
     response_format: { type: 'json_object' },
     messages: options.messages,
     ...(temperature === undefined ? {} : { temperature }),
+    ...(options.sessionId === undefined ? {} : { session_id: options.sessionId }),
   } as const;
 }

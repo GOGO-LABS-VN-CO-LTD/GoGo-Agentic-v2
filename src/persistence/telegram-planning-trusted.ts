@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { CliReceipt, hasTerminalReceipt, settlement } from '../reasoning/receipt.ts';
 import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
 import { deny, digest, EvidenceRefSchema, id } from '../contracts/scope.ts';
+import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
 import type { EvidenceRef, Scope } from '../contracts/scope.ts';
 import type { ConnectionPool, Sql } from './postgres.ts';
 import { scopeParts, transaction, withConnection } from './postgres.ts';
@@ -11,10 +12,10 @@ import type { PlannerResult, PlannerTurn } from '../entry/production-planning.ts
 import { MAX_PROMPT_BYTES } from '../reasoning/routes.ts';
 
 // TGP-P1b budget (#574, tgp1b-budget.md §1, §3; tgp1b-cap.md §2): the trusted side of a claimed turn. The worker
-// session never writes a settlement fact, a provider request ID or a stop proof; these run on the provisioning identity
-// (interim, as the snapshot writer does) under the turn's Product and environment, and the 0117 definers bind every fact
-// to the stored start, invocation and lease. Owner/infra: dedicated DB roles for the adapter, the receipt verifier and
-// the reconciler (EXECUTE on their definer only), and the adapter/verifier UID holding the billing account credential.
+// session never writes a settlement fact, a provider request ID or a stop proof; these run on the two commissioned
+// identities of 0121 (adapter; verifier and reconciler) under the turn's Product and environment, and the definers bind
+// every fact to the stored start, invocation and lease. Owner/infra: the login of each role, and the verifier UID holding
+// the billing account's read credentials.
 
 export const ClaimedObservation = z.strictObject({ output: z.json(), receipt: CliReceipt, billedUsd: z.number().nonnegative().optional() });
 export type ClaimedObservation = z.infer<typeof ClaimedObservation>;
@@ -26,14 +27,18 @@ export function observedSettlement(turn: ClaimedTurn, observation: ClaimedObserv
   return settlement(turn.invocation, receipt, output !== null && billedUsd !== undefined, billedUsd);
 }
 
-function provision<T>(pool: ConnectionPool, turn: ClaimedTurn, environmentId: string, work: (sql: Sql) => Promise<T>) {
-  return provisionScope(pool, turn.invocation.scope, environmentId, work);
+// The two commissioned identities (0121): the adapter holds only the dispatch CAS and its first-hand bind; the verifier
+// (receipt verifier and reconciler) holds receipt, recovery, stop proof, reconciliation, hold alerts and adjustment.
+export type TrustedRole = 'v2_planner_adapter' | 'v2_planner_verifier';
+
+function provision<T>(pool: ConnectionPool, role: TrustedRole, turn: ClaimedTurn, environmentId: string, work: (sql: Sql) => Promise<T>) {
+  return provisionScope(pool, role, turn.invocation.scope, environmentId, work);
 }
 
-function provisionScope<T>(pool: ConnectionPool, scope: Scope, environmentId: string, work: (sql: Sql) => Promise<T>) {
+function provisionScope<T>(pool: ConnectionPool, role: TrustedRole, scope: Scope, environmentId: string, work: (sql: Sql) => Promise<T>) {
   const [kind, root, workspace, product] = scopeParts(scope);
   return withConnection(pool, client => transaction(client, async sql => {
-    await sql.query('SET LOCAL ROLE v2_provision');
+    await sql.query(role === 'v2_planner_adapter' ? 'SET LOCAL ROLE v2_planner_adapter' : 'SET LOCAL ROLE v2_planner_verifier');
     await sql.query(`SELECT set_config('v2.root_kind', $1, true), set_config('v2.root_id', $2, true),
       set_config('v2.workspace', $3, true), set_config('v2.product', $4, true), set_config('v2.environment', $5, true)`,
     [kind, root, workspace, product, environmentId]);
@@ -48,7 +53,7 @@ export class ClaimedProviderRequests {
 
   async bind(input: ClaimedTurn, leaseId: string, providerRequestId: string) {
     const turn = ClaimedTurnSchema.parse(input);
-    const ok: unknown = await provision(this.pool, turn, this.environmentId, async sql => (await sql.query(
+    const ok: unknown = await provision(this.pool, 'v2_planner_adapter', turn, this.environmentId, async sql => (await sql.query(
       'SELECT v2.record_telegram_planning_provider_request($1,$2,$3) AS ok', [turn.turnId, id.parse(leaseId), id.parse(providerRequestId)]))
       .rows[0]?.ok);
     if (ok !== true) return deny('claimed_planning_provider_request_unbound');
@@ -79,14 +84,23 @@ export class ClaimedPlannerDispatch {
     // Refused before the compare-and-set: a start is never marked dispatched for a request that cannot be sent.
     if (turn.role !== 'synthesis' || turn.invocation.route !== 'api') return deny('claimed_turn_binding');
     if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
-    const claimed: unknown = await provision(this.pool, turn, this.environmentId, async sql => (await sql.query(
+    const claimed: unknown = await provision(this.pool, 'v2_planner_adapter', turn, this.environmentId, async sql => (await sql.query(
       'SELECT v2.dispatch_claimed_turn($1,$2) AS dispatched', [turn.turnId, lease])).rows[0]?.dispatched);
     if (claimed == null) return { kind: 'refused' };
     const won = Dispatched.parse(claimed);
     if (won.turnId !== turn.turnId || won.leaseId !== lease || canonicalDigest(won.invocation) !== canonicalDigest(turn.invocation)) {
       return deny('claimed_turn_binding');
     }
-    const result = await this.planner(prompt, AbortSignal.timeout(Math.max(1, won.remainingMs)));
+    // The provider sees this dispatch's correlation key as its session (tgp1b-3c-review Q3): derived here from the
+    // invocation and the lease that won the CAS, never taken from the worker.
+    const sessionId = claimedDispatchCorrelation(turn.invocation.invocationId, lease);
+    const result = await this.planner(prompt, AbortSignal.timeout(Math.max(1, won.remainingMs)), { sessionId });
+    // A non-2xx reply that still named its generation: bound first-hand, then parked (the status proves no terminal state
+    // or cost; the reconciler reads the generation back).
+    if (!result.ok && result.rejectedRequestId !== undefined) {
+      await this.#requests.bind(turn, lease, result.rejectedRequestId);
+      return { kind: 'parked' };
+    }
     const requestId = result.receipt.providerRequestId;
     if (requestId === null) return { kind: 'parked' };
     await this.#requests.bind(turn, lease, requestId);
@@ -96,8 +110,11 @@ export class ClaimedPlannerDispatch {
 
 // The authenticated readback of one provider request on the billing account's own credential (OpenRouter: the
 // generation by ID). A port: the transport lives with the verifier's process, never in the worker.
+// `billing`: the authenticated billing evidence of that generation (reference, billing period, session it carried), when
+// the readback has it; required to record a stop proof or a billing adjustment, never for the receipt comparison.
+export type ClaimedBilling = Readonly<{ evidence: EvidenceRef; billingPeriod: string; sessionId: string | null }>;
 export type ProviderRequestReadback = (providerRequestId: string, signal: AbortSignal) => Promise<
-  | { kind: 'terminal'; receipt: CliReceipt; billedUsd?: number }
+  | { kind: 'terminal'; receipt: CliReceipt; billedUsd?: number; billing?: ClaimedBilling }
   | { kind: 'pending' | 'missing' }>;
 
 // The worker's only call into receipt verification: the turn, the digest of the observation it sealed, and that
@@ -117,7 +134,7 @@ export class ClaimedReceiptVerifier implements ClaimedReceiptVerification {
     const turn = ClaimedTurnSchema.parse(input);
     const observation = ClaimedObservation.parse(sealed);
     if (sha256(Buffer.from(canonicalize(1, observation))) !== digest.parse(envelopeDigest)) return deny('artifact_digest_mismatch');
-    const bound: unknown = await provision(this.pool, turn, this.environmentId, async sql => (await sql.query(
+    const bound: unknown = await provision(this.pool, 'v2_planner_verifier', turn, this.environmentId, async sql => (await sql.query(
       'SELECT v2.claimed_provider_request($1) AS request', [turn.turnId])).rows[0]?.request);
     const requestId = id.safeParse(bound).data ?? deny('claimed_planning_reconciliation_required');
     const read = await this.readback(requestId, AbortSignal.timeout(this.timeoutMs));
@@ -128,7 +145,7 @@ export class ClaimedReceiptVerifier implements ClaimedReceiptVerification {
         || canonicalDigest(receipt.served) !== canonicalDigest(observation.receipt.served)
         || read.billedUsd !== observation.billedUsd) return deny('claimed_planning_reconciliation_required');
     const record = settlement(turn.invocation, receipt, observation.output !== null && read.billedUsd !== undefined, read.billedUsd);
-    const ok: unknown = await provision(this.pool, turn, this.environmentId, async sql => (await sql.query(
+    const ok: unknown = await provision(this.pool, 'v2_planner_verifier', turn, this.environmentId, async sql => (await sql.query(
       'SELECT v2.record_telegram_planning_receipt($1,$2,$3::jsonb) AS ok',
       [turn.turnId, envelopeDigest, JSON.stringify(record)])).rows[0]?.ok);
     if (ok !== true) return deny('claimed_planning_reconciliation_required');
@@ -153,11 +170,13 @@ export function claimedDispatchCorrelation(invocationId: string, leaseId: string
   return 'tgp-correlation-' + canonicalDigest(['tgp-dispatch-correlation-v1', id.parse(invocationId), id.parse(leaseId)]);
 }
 
-// The verifier's authenticated search of the billing account for the generation carrying a correlation key. A port:
-// the transport lives with the verifier's process. Nothing found, or more than one, never binds.
-export type ProviderCorrelationReadback = (correlation: string, signal: AbortSignal) => Promise<
+// The verifier's authenticated search of the billing account for the generation carrying a correlation key, from the
+// dispatch's start. A port: the transport lives with the verifier's process (deploy/g5/host/g5-planner-verifier.ts).
+// Nothing found, more than one, or an answer it cannot vouch for as complete never binds.
+export type ProviderCorrelationQuery = Readonly<{ correlation: string; startedAt: string }>;
+export type ProviderCorrelationReadback = (query: ProviderCorrelationQuery, signal: AbortSignal) => Promise<
   | { kind: 'unique'; providerRequestId: string; evidence: EvidenceRef }
-  | { kind: 'none' | 'ambiguous' }>;
+  | { kind: 'none' | 'ambiguous' | 'incomplete' }>;
 
 // A dispatched start with no bound request past its lease: the reservation is held (never written off by TTL) and the
 // reconciler raises this alert until the binding is recovered or the start is reconciled. `alertId` is stable per start.
@@ -167,6 +186,16 @@ export type ClaimedHoldAlert = z.infer<typeof ClaimedHoldAlert>;
 export type ClaimedHoldAlertSink = (alert: ClaimedHoldAlert) => Promise<void>;
 const HeldRow = ClaimedHoldAlert.omit({ alertId: true });
 
+export const ClaimedQueueRow = z.strictObject({ step: z.enum(['stop', 'adjust']), turnId: id, invocationId: id, leaseId: id,
+  providerRequestId: id, launcherManifestId: id, startedAt: z.iso.datetime() });
+export type ClaimedQueueRow = z.infer<typeof ClaimedQueueRow>;
+
+// A provider-reported USD amount as the ledger's decimal string (no exponent; at most 12 fractional digits).
+export function usdDecimal(usd: number) {
+  if (!Number.isFinite(usd) || usd < 0 || usd > 1_000_000) throw new Error('claimed_planning_billing_amount');
+  return usd.toFixed(12).replace(/\.?0+$/u, '') || '0';
+}
+
 export class ClaimedReconciler {
   constructor(private readonly pool: ConnectionPool, private readonly environmentId: string) {}
 
@@ -174,7 +203,7 @@ export class ClaimedReconciler {
     const turn = ClaimedTurnSchema.parse(input);
     const value = ClaimedStopProof.parse(proof);
     const evidence: EvidenceRef = value.evidence;
-    const ok: unknown = await provision(this.pool, turn, this.environmentId, async sql => (await sql.query(
+    const ok: unknown = await provision(this.pool, 'v2_planner_verifier', turn, this.environmentId, async sql => (await sql.query(
       'SELECT v2.record_telegram_planning_stop_proof($1,$2,$3,$4,$5,$6::jsonb) AS ok',
       [turn.turnId, value.proofId, value.launcherManifestId, value.terminal === 'provider_terminal' ? value.providerRequestId : null,
         value.terminal, JSON.stringify(evidence)])).rows[0]?.ok);
@@ -183,7 +212,7 @@ export class ClaimedReconciler {
 
   // Every held start of the scope, as alerts (the same alert, same raisedAt, on every call until it clears).
   async holdAlerts(scope: Scope): Promise<ClaimedHoldAlert[]> {
-    const rows: unknown = await provisionScope(this.pool, scope, this.environmentId, async sql => (await sql.query(
+    const rows: unknown = await provisionScope(this.pool, 'v2_planner_verifier', scope, this.environmentId, async sql => (await sql.query(
       'SELECT v2.raise_claimed_hold_alerts() AS alerts')).rows[0]?.alerts);
     return z.array(HeldRow).parse(rows).map(row => ({ ...row,
       alertId: canonicalDigest(['tgp-hold-alert-v1', row.turnId, row.leaseId]) }));
@@ -197,27 +226,124 @@ export class ClaimedReconciler {
   }
 
   // Restores a lost binding from the verifier's authenticated correlation: exactly one generation carries this dispatch's
-  // key. None, several, a refused or another turn's ID: nothing is bound, the start stays held.
-  async recoverRequest(input: ClaimedTurn, leaseId: string, readback: ProviderCorrelationReadback, timeoutMs = 15_000) {
-    const turn = ClaimedTurnSchema.parse(input);
-    const lease = id.parse(leaseId);
-    const correlation = claimedDispatchCorrelation(turn.invocation.invocationId, lease);
-    const read = await readback(correlation, AbortSignal.timeout(timeoutMs));
+  // key. None, several, incomplete, a refused or another turn's ID: nothing is bound, the start stays held.
+  async recoverHeld(scope: Scope, held: Pick<ClaimedHoldAlert, 'turnId' | 'invocationId' | 'leaseId' | 'startedAt'>,
+    readback: ProviderCorrelationReadback, timeoutMs = 15_000) {
+    const turnId = id.parse(held.turnId);
+    const lease = id.parse(held.leaseId);
+    const correlation = claimedDispatchCorrelation(held.invocationId, lease);
+    const read = await readback({ correlation, startedAt: z.iso.datetime().parse(held.startedAt) }, AbortSignal.timeout(timeoutMs));
     if (read.kind !== 'unique') return deny('claimed_planning_correlation_unrecovered');
     const providerRequestId = id.parse(read.providerRequestId);
     const evidence: EvidenceRef = EvidenceRefSchema.parse(read.evidence);
-    const ok: unknown = await provision(this.pool, turn, this.environmentId, async sql => (await sql.query(
-      'SELECT v2.recover_telegram_planning_provider_request($1,$2,$3,$4::jsonb) AS ok', [turn.turnId, lease, providerRequestId,
+    const ok: unknown = await provisionScope(this.pool, 'v2_planner_verifier', scope, this.environmentId, async sql => (await sql.query(
+      'SELECT v2.recover_telegram_planning_provider_request($1,$2,$3,$4::jsonb) AS ok', [turnId, lease, providerRequestId,
         JSON.stringify({ correlation, matches: 1, providerRequestId, evidence })])).rows[0]?.ok);
     if (ok !== true) return deny('claimed_planning_correlation_unrecovered');
+  }
+
+  // The reconciler's queue (0122): bound starts past their lease to close, and lost settlements to adjust.
+  async queue(scope: Scope): Promise<ClaimedQueueRow[]> {
+    const rows: unknown = await provisionScope(this.pool, 'v2_planner_verifier', scope, this.environmentId, async sql => (await sql.query(
+      'SELECT v2.claimed_reconcile_queue() AS q')).rows[0]?.q);
+    return z.array(ClaimedQueueRow).parse(rows);
+  }
+
+  // A bound start past its lease, closed only on the authenticated terminal readback of its own generation: the stop
+  // proof (deterministic ID) then one reconciliation. Pending, missing or no billing evidence: still held.
+  async closeFromReadback(scope: Scope, row: ClaimedQueueRow, readback: ProviderRequestReadback, timeoutMs = 15_000) {
+    const item = ClaimedQueueRow.parse(row);
+    const read = await readback(item.providerRequestId, AbortSignal.timeout(timeoutMs));
+    if (read.kind !== 'terminal' || !read.billing || CliReceipt.parse(read.receipt).providerRequestId !== item.providerRequestId) {
+      return 'held' as const;
+    }
+    const evidence: EvidenceRef = EvidenceRefSchema.parse(read.billing.evidence);
+    const proofId = 'tgp-proof-' + canonicalDigest(['tgp-stop-proof-v1', item.turnId, item.leaseId, item.providerRequestId]);
+    return provisionScope(this.pool, 'v2_planner_verifier', scope, this.environmentId, async sql => {
+      const ok: unknown = (await sql.query('SELECT v2.record_telegram_planning_stop_proof($1,$2,$3,$4,$5,$6::jsonb) AS ok',
+        [item.turnId, proofId, item.launcherManifestId, item.providerRequestId, 'provider_terminal', JSON.stringify(evidence)])).rows[0]?.ok;
+      if (ok !== true) return deny('claimed_planning_stop_unverified');
+      return z.enum(claimedReconcileStates).parse((await sql.query('SELECT v2.reconcile_claimed_start($1,$2) AS state',
+        [item.turnId, proofId])).rows[0]?.state);
+    });
+  }
+
+  // tgp1b-3c-review Q4: a lost settlement (cost unknown) gets one adjustment once the bill of its bound generation is
+  // read back with authenticated evidence; the settlement itself is kept. The same evidence replays; another conflicts.
+  async adjustFromReadback(scope: Scope, row: ClaimedQueueRow, readback: ProviderRequestReadback, timeoutMs = 15_000) {
+    const item = ClaimedQueueRow.parse(row);
+    const read = await readback(item.providerRequestId, AbortSignal.timeout(timeoutMs));
+    if (read.kind !== 'terminal' || !read.billing || read.billedUsd === undefined) return null;
+    const billing = { providerRequestId: item.providerRequestId, amount: usdDecimal(read.billedUsd),
+      billingPeriod: z.string().regex(/^[0-9]{4}-(0[1-9]|1[0-2])$/u).parse(read.billing.billingPeriod),
+      evidence: EvidenceRefSchema.parse(read.billing.evidence) };
+    const record: unknown = await provisionScope(this.pool, 'v2_planner_verifier', scope, this.environmentId, async sql => (await sql.query(
+      'SELECT v2.adjust_claimed_lost_settlement($1,$2::jsonb) AS a', [item.turnId, JSON.stringify(billing)])).rows[0]?.a);
+    if (record == null) return deny('claimed_planning_adjustment_refused');
+    const parsed = UsageLedgerRecordSchema.parse(record);
+    if (parsed.kind !== 'adjustment') return deny('claimed_planning_adjustment_refused');
+    return parsed;
   }
 
   // Closes a start once: an observation that won the race stays the fact; a dispatched start with this stored proof
   // becomes a lost response; a pending start past its lease becomes absent. The same proof replays; another conflicts.
   async reconcile(input: ClaimedTurn, proofId: string) {
     const turn = ClaimedTurnSchema.parse(input);
-    const state: unknown = await provision(this.pool, turn, this.environmentId, async sql => (await sql.query(
+    const state: unknown = await provision(this.pool, 'v2_planner_verifier', turn, this.environmentId, async sql => (await sql.query(
       'SELECT v2.reconcile_claimed_start($1,$2) AS state', [turn.turnId, id.parse(proofId)])).rows[0]?.state);
     return z.enum(claimedReconcileStates).parse(state);
+  }
+}
+
+// tgp1b-3c-review: the production reconciler poll. Per tick and commissioned scope: every hold alert goes to the sink
+// until the sink accepts it once (keyed by the stable `alertId`; a failed delivery is retried next tick, one alert's
+// failure never blocks another), each held start tries recovery, then the queue's bound starts are closed and lost
+// settlements adjusted from the authenticated readback. Every refusal leaves the start held for the next tick.
+export type ClaimedPollEvent = Readonly<{ code: string; turnId?: string }>;
+export type ClaimedPollReadbacks = Readonly<{ correlation: ProviderCorrelationReadback; generation: ProviderRequestReadback }>;
+
+export class ClaimedReconcilePoll {
+  readonly #delivered = new Set<string>();
+  constructor(private readonly reconciler: Pick<ClaimedReconciler, 'holdAlerts' | 'recoverHeld' | 'queue' | 'closeFromReadback'
+    | 'adjustFromReadback'>, private readonly scopes: readonly Scope[], private readonly sink: ClaimedHoldAlertSink,
+  private readonly readbacks: ClaimedPollReadbacks, private readonly report: (event: ClaimedPollEvent) => void) {
+    if (scopes.length === 0) throw new Error('claimed_reconciler_scopes_required');
+  }
+
+  async tick() {
+    const listed = new Set<string>();
+    for (const scope of this.scopes) {
+      const alerts = await this.reconciler.holdAlerts(scope);
+      for (const alert of alerts) {
+        listed.add(alert.alertId);
+        if (this.#delivered.has(alert.alertId)) continue;
+        try {
+          await this.sink(alert);
+          this.#delivered.add(alert.alertId);
+        } catch { this.report({ code: 'claimed_hold_alert_undelivered', turnId: alert.turnId }); }
+      }
+      for (const alert of alerts) {
+        await this.reconciler.recoverHeld(scope, alert, this.readbacks.correlation)
+          .catch(() => this.report({ code: 'claimed_planning_correlation_unrecovered', turnId: alert.turnId }));
+      }
+      for (const row of await this.reconciler.queue(scope)) {
+        const work = row.step === 'stop' ? this.reconciler.closeFromReadback(scope, row, this.readbacks.generation)
+          : this.reconciler.adjustFromReadback(scope, row, this.readbacks.generation);
+        await work.catch(() => this.report({ code: `claimed_planning_${row.step}_unresolved`, turnId: row.turnId }));
+      }
+    }
+    // A cleared alert is forgotten; it is raised again (and delivered again) only if its start is held again.
+    for (const alertId of this.#delivered) if (!listed.has(alertId)) this.#delivered.delete(alertId);
+  }
+}
+
+export async function pollClaimedReconciliation(poll: Pick<ClaimedReconcilePoll, 'tick'>, intervalMs: number, signal: AbortSignal,
+  report: (event: ClaimedPollEvent) => void) {
+  while (!signal.aborted) {
+    await poll.tick().catch(() => report({ code: 'claimed_reconciler_tick_failed' }));
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, intervalMs);
+      signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
   }
 }

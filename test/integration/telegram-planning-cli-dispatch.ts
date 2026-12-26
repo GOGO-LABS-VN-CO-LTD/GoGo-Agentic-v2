@@ -22,6 +22,7 @@ import type { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import { provision } from './pg-fixture.ts';
 import { claimedPromptOf } from './fixtures/claimed-prompts.ts';
+import { blockedBy, holdInTransaction } from './fixtures/lock-barrier.ts';
 import { planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
 import { claimedEvidenceReader, prepareClaimedSynthesis as prepareClaimedTurn } from '../../src/reasoning/claimed-evidence.ts';
 import { directInputExpiryRead, directInputExpiryRestore, directInputSwaps } from './fixtures/direct-input-swaps.ts';
@@ -443,6 +444,24 @@ export async function telegramPlanningCliDispatchCases(input: {
     } });
   try {
     const client = createPlannerDispatchClient({ ...certs.trust, ...certs.worker, adapterUri: 'urn:gogo:broker', path });
+    // tgp1b-revoke-cas-design.md, CLI challenger, revoke first (v2_provision revoke, v2_planner_supervisor CAS): the revoke
+    // is paused after its update, before commit; the supervisor's dispatch blocks on it, then refuses. No session is bound,
+    // nothing launches, the start stays pending.
+    const cliSessions = async (turn: ClaimedTurn) => z.coerce.number().parse((await one(`SELECT count(*) AS n
+      FROM v2.telegram_planning_cli_sessions WHERE scope_id = $1 AND turn_id = $2`, [scope, turn.turnId]))?.n);
+    const startState = async (turn: ClaimedTurn) => (await one(`SELECT dispatch_state FROM v2.telegram_planning_starts
+      WHERE scope_id = $1 AND turn_id = $2`, [scope, turn.turnId]))?.dispatch_state;
+    const revokeHeld = holdInTransaction();
+    const revoking = revokeTelegramPlanningDirectInput(admin, binding, 'direct-input-1', revokeHeld.hook);
+    const revokePid = await revokeHeld.pid;
+    const blockedCli = supervisor.dispatch(lostTurn, lostStart.leaseId, 'Critique');
+    assert.equal((await blockedBy(admin, revokePid)).length, 1);
+    revokeHeld.release();
+    assert.equal(await revoking, true);
+    assert.deepEqual(await blockedCli, { kind: 'refused' });
+    assert.deepEqual([sessions.length, await cliSessions(lostTurn), await startState(lostTurn)], [0, 0, 'pending']);
+    assert.equal(await superuser(`UPDATE v2.telegram_planning_input_authorizations SET revoked_at = NULL
+      WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)`, authorization), 1);
     // Two concurrent IPC requests for one start: one is refused at once, the other's CLI session runs.
     const calls = [0, 1].map(index => {
       const abort = new AbortController();
@@ -489,10 +508,28 @@ export async function telegramPlanningCliDispatchCases(input: {
       denied('claimed_planning_provider_request_unbound'));
 
     // The held turn: launched, then its exit record could not be written (the disk refused it). Ambiguous.
+    // tgp1b-revoke-cas-design.md, CLI challenger, CAS first: its winning CAS is paused after its update, before commit; the
+    // revoke waits on it. The CAS commits and exactly one session launches, though the revoke commits before the launch;
+    // a replay launches nothing; a fresh pending critic start under the revoked authorization refuses.
     const failingJournal: CliJournal = { ...journal, write: () => Promise.reject(new Error('journal_disk')) };
-    await assert.rejects(new ClaimedCliDispatch(admin, environmentId, heldTurn.tool.manifestId,
-      ({ sessionId }) => spawn({ sessionId }), failingJournal).dispatch(heldTurn, heldStart.leaseId, 'Critique'), /journal_disk/u);
+    const casHeld = holdInTransaction();
+    const heldRun = new ClaimedCliDispatch(admin, environmentId, heldTurn.tool.manifestId,
+      ({ sessionId }) => spawn({ sessionId }), failingJournal, randomUUID, () => undefined, { afterCas: casHeld.hook })
+      .dispatch(heldTurn, heldStart.leaseId, 'Critique');
+    const casPid = await casHeld.pid;
+    const revokeAfter = revokeTelegramPlanningDirectInput(admin, binding, 'direct-input-1');
+    assert.equal((await blockedBy(admin, casPid)).length, 1);
+    casHeld.release();
+    await assert.rejects(heldRun, /journal_disk/u);
+    assert.equal(await revokeAfter, true);
     assert.equal(sessions.length, 2);
+    assert.deepEqual(await supervisor.dispatch(heldTurn, heldStart.leaseId, 'Critique'), { kind: 'refused' });
+    const answeredStart = await startClaimedPlanningTurn(startInput(answeredTurn));
+    assert.deepEqual(await supervisor.dispatch(answeredTurn, answeredStart.leaseId, 'Critique'), { kind: 'refused' });
+    assert.deepEqual([sessions.length, await cliSessions(heldTurn), await cliSessions(answeredTurn), await startState(answeredTurn)],
+      [2, 1, 0, 'pending']);
+    assert.equal(await superuser(`UPDATE v2.telegram_planning_input_authorizations SET revoked_at = NULL
+      WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)`, authorization), 1);
 
     // F-06: the worker's observation differing from the supervisor's bound receipt is refused and not stored.
     await assert.rejects(store(lostTurn).observe({ output: { findings: [] }, receipt: lostReceipt }), denied('claimed_planning_observation_mismatch'));
@@ -553,7 +590,14 @@ export async function telegramPlanningCliDispatchCases(input: {
     // F-01: the answered turn through runClaimedCritique: start, IPC dispatch, sealed observation, verified settlement,
     // the review returned; a replay returns the same review from storage without dispatching.
     let dispatched = 0;
-    const ports = { start: startClaimedPlanningTurn, store: store(answeredTurn),
+    // The answered turn's start was committed above (the fresh pending start the revoked authorization refused); this
+    // run uses it once, and its replay is served from storage before any start.
+    let prestarted: typeof answeredStart | undefined = answeredStart;
+    const ports = { start: (startArgs: ClaimedStart) => {
+      const once = prestarted;
+      prestarted = undefined;
+      return once && startArgs.turn.turnId === answeredTurn.turnId ? Promise.resolve(once) : startClaimedPlanningTurn(startArgs);
+    }, store: store(answeredTurn),
       dispatch: (turn: ClaimedTurn, leaseId: string, prompt: string, signal: AbortSignal) => { dispatched += 1; return client(turn, leaseId, prompt, signal); } };
     const critique = await runClaimedCritique(startInput(answeredTurn), ports, 'Critique');
     assert.equal(critique.kind, 'critiqued');

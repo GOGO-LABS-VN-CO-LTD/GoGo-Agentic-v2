@@ -30,6 +30,8 @@ import { telegramPlanningCliDispatchCases } from './telegram-planning-cli-dispat
 import { telegramSnapshotTestKey } from './telegram-planning-turns.ts';
 import { telegramPlanningLostRequestCases } from './telegram-planning-lost-request.ts';
 import { bindClaimedPrompt, claimedPromptOf } from './fixtures/claimed-prompts.ts';
+import { blockedBy, holdInTransaction } from './fixtures/lock-barrier.ts';
+import { revokeTelegramPlanningDirectInput } from '../../src/persistence/telegram-planning-manifest.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
 const denied = (code: string) => (error: unknown) => error instanceof Error && error.message === code;
@@ -369,13 +371,47 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   // A lease that is not the start's never dispatches.
   assert.deepEqual(await dispatcher.dispatch(winner.turn, 'tgp-lease-' + '0'.repeat(64), claimedPromptOf(winner.turn)), { kind: 'refused' });
   assert.equal(await dispatchState(winner), 'pending');
-  // Row 6: two concurrent IPC requests for the same start, then a replay (a lost ACK retried): exactly one POST.
-  const dispatched = await Promise.all([dispatcher.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn)),
-    dispatcher.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn))]);
-  assert.deepEqual(dispatched.map(outcome => outcome.kind).sort(), ['answered', 'refused']);
+  // tgp1b-revoke-cas-design.md, API synthesis, both orders, on real production-role connections (v2_provision revoke,
+  // v2_planner_adapter CAS). The revoke holds the route-manifest key exclusive through commit; the CAS holds it shared.
+  const authorization = [binding.environmentId, binding.route.routeId, 'direct-input-1'];
+  const restoreAuthorization = async () => assert.equal(await superuser(`UPDATE v2.telegram_planning_input_authorizations
+    SET revoked_at = NULL WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)`, authorization, true), 1);
+  // Revoke first: paused after its update, before commit. The dispatch blocks on it, then refuses: no POST, still pending.
+  const revokeHeld = holdInTransaction();
+  const revoking = revokeTelegramPlanningDirectInput(admin, binding, 'direct-input-1', revokeHeld.hook);
+  const revokePid = await revokeHeld.pid;
+  const blockedDispatch = dispatcher.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn));
+  assert.equal((await blockedBy(admin, revokePid)).length, 1);
+  revokeHeld.release();
+  assert.equal(await revoking, true);
+  assert.deepEqual(await blockedDispatch, { kind: 'refused' });
+  assert.equal(posts, 0);
+  assert.equal(await dispatchState(winner), 'pending');
+  await restoreAuthorization();
+  // CAS first, with Row 6 (two concurrent IPC requests for one start, then a replay of a lost ACK): the winning CAS is
+  // paused after its update, before commit. The other request and the revoke both wait on it. The CAS commits: exactly
+  // one POST, even though the revoke commits before the POST returns; the replay adds none; and a fresh pending start
+  // under the revoked authorization (the other Goal's) refuses, independently of replay protection.
+  const casHeld = holdInTransaction();
+  const hooked = new ClaimedPlannerDispatch(admin, environmentId, planner, { afterCas: casHeld.hook });
+  const winning = hooked.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn));
+  const casPid = await casHeld.pid;
+  const racing = dispatcher.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn));
+  // The racing request waits on the start row first, so the revoke queues behind the CAS, not ahead of the racer.
+  assert.equal((await blockedBy(admin, casPid)).length, 1);
+  const revokeAfter = revokeTelegramPlanningDirectInput(admin, binding, 'direct-input-1');
+  assert.equal((await blockedBy(admin, casPid, 2)).length, 2);
+  casHeld.release();
+  const dispatched = await Promise.all([winning, racing]);
+  assert.deepEqual(dispatched.map(outcome => outcome.kind), ['answered', 'refused']);
+  assert.equal(await revokeAfter, true);
   assert.deepEqual(await dispatcher.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn)), { kind: 'refused' });
   assert.equal(posts, 1);
   assert.equal(await dispatchState(winner), 'dispatched');
+  assert.deepEqual(await dispatcher.dispatch(loser.turn, loserStarted.leaseId, claimedPromptOf(loser.turn)), { kind: 'refused' });
+  assert.equal(posts, 1);
+  assert.equal(await dispatchState(loser), 'pending');
+  await restoreAuthorization();
   // The worker has no dispatch of its own any more, and cannot run the adapter's compare-and-set.
   assert.equal(await workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read', recoveryShared: true }, async sql =>
     (await sql.query('SELECT v2.check_telegram_planning_start($1,$2,$3,true) AS ok',

@@ -105,6 +105,8 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
     { tokenFile: config.G5_PILOT_CLAUDE_TOKEN });
   const gate = config.G5_PILOT_GATE_FILE;
   const enabled = async () => Boolean(gate && await pilotOwnerGateOpen(gate, forbidden).catch(() => false));
+  // Same file and forbidden roots as `enabled`, but only a positive `closed` read counts; a custody failure throws.
+  const planningGateClosed = async () => Boolean(gate) && await pilotOwnerGateOpen(gate!, forbidden, 'closed');
   const keyId = config.G5_PILOT_ARTIFACT_KEY_ID;
   const encryption = new ArtifactEncryption(async requested => {
     if (requested !== keyId) return undefined;
@@ -116,7 +118,7 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
     routes: loadRouteRegistry(), artifactPool: await custody.provision(), encryption, keyId, ...(config.G5_PILOT_WINDOW && { window: config.G5_PILOT_WINDOW }),
     costCenterId: config.G5_PILOT_COST_CENTER, billingAccountId: config.G5_PILOT_BILLING_ACCOUNT,
     skillDigest: config.G5_PILOT_CRITIC_SKILL, credentialFile: config.G5_PILOT_OPENROUTER_KEY,
-    forbiddenCredentialRoots: forbidden, enabled,
+    forbiddenCredentialRoots: forbidden, enabled, planningGateClosed,
     async executionReady(plan) {
       const route = await host.readExecutionRoute?.(plan);
       if (!route || route.environmentId !== host.environmentId || route.daemonId !== config.G5_DAEMON_ID

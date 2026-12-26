@@ -70,7 +70,7 @@ const loginNames = {
   app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', verification: 'g5_check_ingest', doctor: 'g5_doctor',
 } as const;
 const purpose = 'g5-readiness';
-const dispatchLengths = { renew: 4, 'renew-export': 8, prepare: 2, review: 3, approve: 7, 'run-card': 4, run: 7, 'await-claim': 6, revoke: 4, export: 6,
+const dispatchLengths = { renew: 4, 'renew-export': 8, 'renew-probe': 3, prepare: 2, review: 3, approve: 7, 'run-card': 4, run: 7, 'await-claim': 6, revoke: 4, export: 6,
   'resume-checkpoint': 3, 'resume-claim': 9, handover: 7, status: 6,
   attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'adopt-readback': 6, finalize: 5, abandon: 6, quarantines: 5,
   'quarantine-reject': 8, 'quarantine-adopt': 9, 'cancel-attempt': 6, 'release-stopped-claim': 4, 'close-unadmitted-goal': 4, 'relay-notices': 2,
@@ -1074,6 +1074,12 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string,
         const { reissuePilotCallerGrants } = await import('./g5-pilot-caller-reissue.ts');
         const proof = await check('caller_reissue_proof', async () => JSON.parse((await readPilotSecret(args[3]!)).toString()) as unknown);
         return await reissuePilotCallerGrants(config, host, args[2]!, proof);
+      }
+      if (command === 'renew-probe') {
+        // The probe names the release whose resolver it ran; the record stays canonical (sorted keys).
+        const record = await runPilotDispatch(config, host, [command, ...args.slice(2)]);
+        return z.record(z.string(), z.json()).parse(JSON.parse(canonicalize(1, { ...record,
+          release: await pilotReleaseSha(productionUser) })));
       }
       return await runPilotDispatch(config, host, [command, ...args.slice(2)]);
     }

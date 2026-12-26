@@ -248,8 +248,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let lease: Record<string, unknown> | undefined;
   let execution: Record<string, unknown> | undefined;
   const create = new Error('Goal intake reached');
+  const sqlLog: string[] = [];
   const sql: Sql = {
     query(statement, parameters) {
+      sqlLog.push(statement);
       const rows = (): Record<string, unknown>[] => {
         if (['g5_publish_absences', 'g5_publish_quarantines'].some(table => statement.includes('FROM v2.' + table))) return [];
         if (statement.includes('AS needs_reconcile')) return [{ needs_reconcile: !!lease || !!execution || !!publishDisposition }];
@@ -263,6 +265,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         if (setup === 'prepare' && statement.includes('FROM v2.run_checkpoints c LEFT JOIN v2.run_checkpoint_outbox')) return [];
         if (statement.startsWith('WITH binding AS (')) return checkpointSources();
         if (statement.includes('set_config(\'v2.checkpoint_goal\'') || statement === "SET LOCAL timezone = 'UTC'") return [];
+        if (statement === 'SET LOCAL transaction_read_only = on') return [];
         if (statement.includes('SELECT predecessor_request_id,successor_request_id')) {
           const side = statement.includes(',predecessor_request_id)=') ? 'predecessor_request_id' : 'successor_request_id';
           return successions.filter(receipt => receipt[side] === parameters?.[4]);
@@ -680,6 +683,29 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     return () => runPilotDispatch(deployment, host, ['renew', path.goalId, proofFile]);
   }
   return {
+    // #584: the read-only renewal probe with the renewal resolver and planning gate reader a test supplies.
+    async probeRenewal(options: { resolve?: PilotDispatchPorts['authority']['resolveRenewalDigests'];
+      gateClosed?: () => Promise<boolean>; fenced?: boolean } = {}) {
+      const saved = { resolve: ports.authority.resolveRenewalDigests, gateClosed: ports.authority.planningGateClosed };
+      const apply = (resolve: typeof saved.resolve, gateClosed: typeof saved.gateClosed) => {
+        if (resolve) ports.authority.resolveRenewalDigests = resolve;
+        else delete ports.authority.resolveRenewalDigests;
+        if (gateClosed) ports.authority.planningGateClosed = gateClosed;
+        else delete ports.authority.planningGateClosed;
+      };
+      apply(options.resolve, options.gateClosed);
+      authorizationFenced = options.fenced === true;
+      // As for renew: the control session's transactions run on this fixture's SQL.
+      t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
+        work(sql));
+      sqlLog.length = 0;
+      try { return await runPilotDispatch(deployment, host, ['renew-probe', path.goalId]); }
+      finally {
+        apply(saved.resolve, saved.gateClosed);
+        authorizationFenced = false;
+      }
+    },
+    sqlLog: () => [...sqlLog],
     grantCommand(verb: 'issue-grant' | 'record-verification', file: string) {
       const verificationHost = {
         ...host, verification: () => Promise.resolve(pool),

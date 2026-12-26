@@ -42,6 +42,7 @@ type PilotAuthorities = {
   authority: Required<Pick<CommandAuthority, 'resolvePlanDigests' | 'reviewExecution'>>
     & Pick<CommandAuthority, 'reviewExecutionAtDecision' | 'resolveRenewalDigests'> & {
     approvalGrant: (path: PlanPath) => Promise<DirectGrant | undefined>;
+    planningGateClosed?: () => Promise<boolean>;
   } & Partial<Pick<CommandAuthority, 'resolveReplan' | 'readReplanEvidence' | 'validateReplanEvidence'
     | 'readReplanCompletions' | 'readReplanCompletionProof' | 'reconcileAdmission'>>;
   planCandidate: (context: TenantContext, request: PilotPlanRequest) => Promise<PlanCandidate>;

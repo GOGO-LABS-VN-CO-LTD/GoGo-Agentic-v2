@@ -914,7 +914,10 @@ void test('#580 the model cache install accepts only the locked manifest, plain 
     assert.equal(result.status, 0, result.stderr);
   };
   const appended = ['hard link', 'hard link at a manifest path', 'fifo', 'device', 'extra file', 'traversal', 'duplicate'];
-  for (const variant of ['valid', 'other manifest', 'existing root', 'symlink', 'corrupt byte', 'file count', 'size', 'missing member', ...appended]) {
+  // Variants the archive check refuses before anything is created or extracted.
+  const archiveRefused = ['symlink', 'size', 'missing member', ...appended];
+  for (const variant of ['valid', 'other manifest', 'existing root', 'symlink', 'corrupt byte', 'file count', 'size', 'missing member', ...appended,
+    'symlink past the archive check']) {
     await t.test(variant, () => {
       const work = mkdtempSync(join(tmpdir(), 'f05-models-install-'));
       t.after(() => rmSync(work, { recursive: true, force: true }));
@@ -931,7 +934,7 @@ void test('#580 the model cache install accepts only the locked manifest, plain 
         const bytes = variant === 'corrupt byte' && path === 'config.json' ? text.replace('1', '2') : text;
         writeFileSync(join(snapshot, path), variant === 'size' && path === 'config.json' ? `${bytes} ` : bytes);
       }
-      if (variant === 'symlink') spawnSync('ln', ['-s', '/etc/passwd', join(snapshot, 'weights/link')]);
+      if (variant.startsWith('symlink')) spawnSync('ln', ['-s', '/etc/passwd', join(snapshot, 'weights/link')]);
       writeFileSync(join(cache, 'f05-models.sha256'), digest(manifest));
       writeFileSync(join(payload, 'models.json'), manifest);
       writeFileSync(join(payload, 'f05-notices/apache-2.0.txt'), 'licence fixture');
@@ -948,7 +951,10 @@ void test('#580 the model cache install accepts only the locked manifest, plain 
         'set -euo pipefail',
         'chown() { :; }',
         'as_user() { if [[ $1 == test ]]; then return 0; fi; "$@"; }',
-        block.replace(/^f05_root=\/opt\/gogo\/f05$/m, `f05_root='${f05Root}'`),
+        // Defence in depth: with the archive check neutered, the post-extraction scan still refuses the link.
+        (variant === 'symlink past the archive check'
+          ? block.replace('python3 -I -B - "$payload/models.json" "$payload/f05-models.tar" <<\'PY\'\n', "cat > /dev/null <<'PY'\n")
+          : block).replace(/^f05_root=\/opt\/gogo\/f05$/m, `f05_root='${f05Root}'`),
       ].join('\n')], { cwd: work, encoding: 'utf8', timeout: 30_000,
         env: { ...process.env, payload, stage: work, F05_MODELS_SHA256: sha, F05_MODELS_FILES: String(count) } });
       const output = result.stdout + result.stderr;
@@ -967,6 +973,8 @@ void test('#580 the model cache install accepts only the locked manifest, plain 
       }
       assert.notEqual(result.status, 0, output);
       assert.equal(existsSync(join(work, 'f05-models-verified.txt')), false, output);
+      // Refused before extraction: no cache root, no partial tree.
+      if (archiveRefused.includes(variant)) assert.equal(existsSync(f05Root), false, output);
       const snapshotName = `hub/models--org--model/snapshots/${revision}`;
       const notNamed = (path: string) => new RegExp(`model archive: '${snapshotName}/${path}' is not named by the manifest`);
       const notRegular = (path: string) => new RegExp(`model archive: '${snapshotName}/${path}' is not a regular file of its manifest size`);
@@ -984,6 +992,7 @@ void test('#580 the model cache install accepts only the locked manifest, plain 
         device: notRegular('weights/model\\.bin'),
         'extra file': notNamed('weights/extra\\.bin'),
         traversal: /model archive: 'hub\/\.\.\/\.\.\/escape' is not named by the manifest/,
+        'symlink past the archive check': /model cache holds a link or special file/,
         duplicate: new RegExp(`model archive: duplicate member '${snapshotName}/config\\.json'`),
       }[variant];
       assert.ok(reason);

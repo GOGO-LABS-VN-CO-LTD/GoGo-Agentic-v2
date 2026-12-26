@@ -11,7 +11,7 @@ import { authenticate, gogo } from '../contracts/fixtures.ts';
 const worker = authenticate('worker');
 const owner = authenticate('owner');
 const claimed = { scope: gogo, goalId: 'tg-' + 'a'.repeat(64), planId: 'tgp-plan-' + '2'.repeat(64) };
-const ports = { binding: () => deny('binding_unused'), readEvidence: () => deny('reader_unused') };
+const ports = { binding: () => deny('binding_unused'), reader: () => deny('reader_unused') };
 const untouched: Sql = { query: () => Promise.reject(new Error('storage touched')) };
 const schema = (attempts: boolean, facts: boolean): Sql => ({
   query: (text: string) => /to_regclass/u.test(text) ? Promise.resolve({ rows: [{ attempts, facts }], rowCount: 1 })

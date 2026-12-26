@@ -8,8 +8,13 @@ import type { GoalPath } from '../../src/contracts/scope.ts';
 import { snapshotTarget, telegramSnapshotWriter } from '../../src/context/telegram-snapshot.ts';
 import { productionPlannerRoute } from '../../src/entry/production-planning.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import type { ArtifactDecryptor } from '../../src/persistence/brain.ts';
+import type { PrincipalBroker } from '../../src/persistence/policy.ts';
+import { TelegramPlanningAttempts } from '../../src/persistence/telegram-planning-claim.ts';
+import { prepareClaimedSynthesis } from '../../src/reasoning/claimed-evidence.ts';
+import { bindClaimedPrompt } from './fixtures/claimed-prompts.ts';
 import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
-import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import type { PlanningClaimReceipt, PlanningClaimRef } from '../../src/persistence/telegram-planning-claim.ts';
 import { buildClaimedTurn, TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
 import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
@@ -27,7 +32,7 @@ export const telegramSnapshotTestKey = randomBytes(32);
 
 export async function telegramPlanningTurnCases({ admin, goal, receipt, claimRef, claims, worker, workerBroker, binding }: {
   admin: ConnectionPool; goal: GoalPath; receipt: PlanningClaimReceipt; claimRef: PlanningClaimRef; claims: TelegramPlanningClaims;
-  worker: TenantContext; workerBroker: { transactions: Pick<ConnectionBroker, 'run'> }; binding: PlanningClaimsBinding;
+  worker: TenantContext; workerBroker: PrincipalBroker<unknown>; binding: PlanningClaimsBinding;
 }) {
   const scope = scopeKey(goal.scope);
   const brainId = claims.providerGrantPolicy.brainId;
@@ -78,17 +83,29 @@ export async function telegramPlanningTurnCases({ admin, goal, receipt, claimRef
       (error: unknown) => sqlState(error) === '42501', statement);
   }
 
-  // The canonical synthesis turn: built only from rows the worker reads, stored once.
+  // The canonical synthesis turn: built only from rows the worker reads, stored once, through the claimed path (I2): the
+  // exported evidence's manifest digest and the prompt built from it are bound into the turn (TGP-P1b I3 assembles from
+  // exactly this export, so the lane's turn carries the real binding, not a stand-in).
   const turns = new TelegramPlanningTurns(workerBroker.transactions, worker, () => binding);
   const facts = await turns.facts(claimRef);
   assert.ok(facts);
   assert.equal(facts.snapshot.commit, first);
+  const open: ArtifactDecryptor = (id, ciphertext, sealed) => id === keyId ? encryption.open(id, ciphertext, sealed)
+    : Promise.reject(new Error('claimed_evidence_key'));
+  const ready = await prepareClaimedSynthesis({ broker: workerBroker, worker, binding: () => binding, claims, goal, open, turns,
+    planning: new TelegramPlanningAttempts(workerBroker.transactions, worker, () => binding), receipt, route: productionPlannerRoute,
+    signal: new AbortController().signal });
+  assert.equal(ready.kind, 'ready', JSON.stringify(ready));
+  if (ready.kind !== 'ready') throw new Error('unreachable');
+  bindClaimedPrompt(ready.turn, ready.prompt);
   const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute,
-  context: planningTestTurnContext('Plan') });
+    context: ready.turn.context ?? planningTestTurnContext('missing') });
+  assert.equal(canonicalDigest(ready.turn), canonicalDigest(turn));
   const prepared = await turns.prepare(turn);
   assert.equal(prepared.kind, 'prepared');
   assert.equal(prepared.kind === 'prepared' && prepared.turnDigest, canonicalDigest(turn));
   assert.deepEqual(await turns.prepare(turn), prepared);
+  assert.notDeepEqual(turn.context, planningTestTurnContext('Plan'));
   // Other bytes for the same slot roll back (the definer's 23505) and park: a restart whose re-export changed the evidence,
   // or bound another prompt, never replaces the stored turn (tgp1b-intake-design.md §1).
   const other = { ...turn, evidence: turn.evidence.map((item, index) => index ? item : { ...item, ref: { ...item.ref, revision: 2 } }) };

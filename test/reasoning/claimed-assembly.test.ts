@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { provenanceManifest, registeredEvidence } from '../../src/context/collection.ts';
+import type { EvidenceBinding, EvidenceReader, Origin } from '../../src/context/collection.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import { productionPlannerRoute } from '../../src/entry/production-planning.ts';
+import type { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import { planningGrantBindings } from '../../src/persistence/telegram-planning-claim.ts';
+import type { PlanningClaimReceipt } from '../../src/persistence/telegram-planning-claim.ts';
+import { buildClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
+import { observedSettlement } from '../../src/persistence/telegram-planning-trusted.ts';
+import { telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts';
+import type { ClaimedAuthorityInput } from '../../src/planning/telegram-claimed-authority.ts';
+import type { TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
+import { critiqueEvidenceReader } from '../../src/planning/critique-ledger.ts';
+import { assembleClaimedCandidate, claimedCritique, claimedCritiqueRequests, claimedResolverReader } from '../../src/reasoning/claimed-assembly.ts';
+import { LegacyContextCollectorFixture as ContextCollector } from '../fixtures/legacy-ingress.ts';
+import { planningTestClaims, planningTestKey, planningTestNow, planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
+import { authenticate, end, epoch, gogo, hash, now, start, worker } from '../contracts/fixtures.ts';
+
+// TGP-P1b I3 (#574, tgp1b-sliceb-design.md §1, tgp1b-intake-design.md §1/§3): claimed assembly, critique requests and
+// the publish review read through the per-attempt claimed reader. The reader here is the generic collector over fakes
+// (the PG lane composes the real claimed reader); a spy records every stage it is asked for.
+const context = authenticate('worker');
+const signal = new AbortController().signal;
+const environmentId = 'tg-production';
+const route = { routeId: telegramIntakeRouteId(environmentId, gogo, '1001', '-2001'), scope: gogo, botId: '1001', chatId: '-2001',
+  ownerUserId: '4001', repository: 'GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox', baseRef: 'main', allowedPaths: ['src', 'test'] };
+const key = planningTestKey();
+const signed = planningTestClaims({ environmentId, scope: gogo, route, signerKeyId: key.signerKeyId, worker });
+// Production signs no acceptance requirement the claimed evidence (direct input and snapshot files) cannot meet.
+const claims: TelegramPlanningClaims = { ...signed, requirements: { acceptance: [], contracts: [] },
+  catalog: { ...signed.catalog, checks: signed.catalog.checks.map(check => ({ ...check, acceptance: [] })) } };
+const binding = { environmentId, scope: gogo, route, now: planningTestNow, planner: claims.models.planner,
+  critic: claims.models.critic, signerKeyId: key.signerKeyId };
+const attemptId = 'tgp-attempt-' + '1'.repeat(64);
+const planId = 'tgp-plan-' + '2'.repeat(64);
+const pins = planningGrantBindings.map((name, index) => ({ binding: name,
+  grantId: name === 'publish' ? 'tgp-publish-' + '3'.repeat(64) : 'tgp-grant-' + String(index).repeat(64),
+  revision: 1 as const, revokeEpoch: 0 as const, resourceKind: name === 'publish' ? 'plan' as const : 'tool' as const,
+  resourceId: name === 'publish' ? planId : 'reasoning-launcher-openrouter',
+  capabilityDigest: String(index).repeat(64), expiresAt: '2026-12-25T00:30:00.000Z' }));
+const receipt: PlanningClaimReceipt = { attemptId, planId, planRevision: 1,
+  grant: { grantId: 'tgp-publish-' + '3'.repeat(64), revision: 1, revokeEpoch: 0 }, grants: pins,
+  grantSetDigest: canonicalDigest(pins), manifestRevision: 1, manifestDigest: 'e'.repeat(64), routeId: route.routeId,
+  requestRevision: 1, requestDigest: 'd'.repeat(64), scopeEpoch: epoch, membershipEpoch: epoch,
+  issuedAt: '2026-12-25T00:00:00.000Z', expiresAt: '2026-12-25T00:30:00.000Z' };
+const commit = 'f'.repeat(40);
+const goalId = 'tg-' + 'a'.repeat(64);
+const goal = { scope: gogo, goalId };
+const repo = claims.repositories[0]!;
+
+function source(brain: string, evidenceId: string, origin: Origin, body: string) {
+  const bytes = Buffer.from(body);
+  const ref = { evidenceId, revision: 1, digest: sha256(bytes) };
+  const evidence = { scope: gogo, brain, ref };
+  const entry: EvidenceBinding = { path: goal, evidence, origin, adapterId: 'fixture', export: null,
+    read: { kind: 'brain', grant: { grantId: 'planning-read', revision: 1, revokeEpoch: 1 }, resourceId: brain } };
+  const reader: EvidenceReader = {
+    observe: () => Promise.resolve({ origin, collector: 'context-worker', collectedAt: start, freshUntil: end,
+      corpusRevision: 'corpus-1', brainAclRevision: hash, contentDigest: ref.digest,
+      lineage: [{ scope: gogo, brain, documentId: evidenceId, documentRevision: 1, documentAclRevision: 1,
+        documentDigest: ref.digest, sourceId: evidenceId, sourceRevision: origin.sourceRevision, sourceAclRevision: 1,
+        sourceDigest: ref.digest }] }),
+    read: () => Promise.resolve(bytes),
+  };
+  return { binding: entry, reader, evidence };
+}
+const intake = source('telegram-intake', goalId, { kind: 'input', sourceRevision: 'request-1', locator: 'telegram' },
+  'Thêm kiểm tra cho src/index.ts');
+const fileSources = repo.snapshotPaths.map((path, index) => source(claims.providerGrantPolicy.brainId, `tgp-file-${index}`,
+  { kind: 'file', repositoryId: repo.repositoryId, installationId: repo.installationId, sourceRevision: commit, locator: path },
+  `export const file${index} = ${index};\n`));
+const facts = { goalId, createCursor: { lineage: '00000000-0000-4000-8000-000000000001', sequence: 1, token: 'c'.repeat(64) },
+  snapshot: { repositoryId: repo.repositoryId, commit,
+    files: repo.snapshotPaths.map((path, index) => ({ path, digest: fileSources[index]!.evidence.ref.digest })) },
+  files: repo.snapshotPaths.map((path, index) => ({ path, digest: fileSources[index]!.evidence.ref.digest,
+    evidence: fileSources[index]!.evidence })),
+  input: intake.evidence };
+const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute,
+  context: planningTestTurnContext() });
+const providerReceipt = { raw: { source: 'provider', eventId: 'gen-1', sourceVersion: 'openrouter-chat-v1',
+  usage: { input_tokens: 10, output_tokens: 5 } }, served: turn.invocation.requested, servedSource: 'provider_reported',
+  providerRequestId: 'gen-1' } as const;
+const draft = {
+  interpretation: 'Thêm bài kiểm tra cho tệp nguồn', estimate: { minutes: 10, costMicrodollars: 1000 }, risk: 'medium',
+  riskNotes: [], claims: [{ kind: 'assumption', statement: 'The existing unit runner covers the new test',
+    validationMethod: 'Run the unit command on the snapshot commit' }],
+  ownerQuestions: [], evidence: [intake.evidence.ref], tasks: [{ taskId: 'task-1', title: 'Thêm bài kiểm tra',
+    repositoryId: repo.repositoryId, risk: 'medium', dependencies: [], allowedPaths: ['src'], commands: ['unit'],
+    checks: ['unit-green'], actions: [], evidence: [fileSources[0]!.evidence.ref], produces: [], consumes: [] }],
+};
+const reply = { candidate: draft, alternatives: [] };
+const output = reply;
+const settlement = observedSettlement(turn, { output, receipt: providerReceipt, billedUsd: 0.05 });
+const replyDigest = canonicalDigest(reply);
+const author = { replyDigest, outputDigest: canonicalDigest(output), observationDigest: 'b'.repeat(64),
+  invocationId: turn.invocation.invocationId, providerRequestId: 'gen-1' };
+const digests = { effectiveConfigDigest: '1'.repeat(64), grantSnapshotDigest: receipt.grantSetDigest, budgetPolicyDigest: '3'.repeat(64) };
+
+const broker: Pick<ConnectionBroker, 'run'> = {
+  run: (_context, _policy, work) => work({ query: () => Promise.resolve({ rows: [{ allowed: true }], rowCount: 1 }) }),
+};
+const collector = new ContextCollector(broker,
+  { read: 'planning', export: 'planning' }, registeredEvidence([intake, ...fileSources]), () => undefined, () => Date.parse(now));
+const evidence = [intake.evidence, ...fileSources.map(item => item.evidence)];
+const exported = await collector.use(context, goal, evidence, 'export', signal, provenanceManifest);
+const base: ClaimedAuthorityInput = { claims, manifestDigest: receipt.manifestDigest, binding, receipt,
+  request: { revision: 1, digest: receipt.requestDigest }, goal, head: { revision: 1, planId: null }, worker, membershipEpoch: epoch,
+  scopeEpoch: epoch, turn, facts, route: productionPlannerRoute, settlement, outputDigest: author.outputDigest,
+  observationDigest: author.observationDigest, author, replyDigest, exported, ownerQuestions: [], digests };
+
+// The turn as the claimed path stores it: the manifest digest of exactly this export, in turn order.
+const bound = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute,
+  context: { ...planningTestTurnContext(), manifestDigest: canonicalDigest(exported) } });
+const stages: string[] = [];
+type Use = Pick<typeof collector, 'use'>['use'];
+const spy = (inner: Pick<typeof collector, 'use'> = collector): Pick<typeof collector, 'use'> => ({
+  use: ((...args: Parameters<Use>) => { stages.push(args[3]); return inner.use(...args); }) as Use,
+});
+const assembly = (change: Partial<Parameters<typeof assembleClaimedCandidate>[0]> = {}) => assembleClaimedCandidate({
+  ...base, turn: bound, context, reader: spy(), reply, signal, ...change });
+
+void test('#574 claimed assembly: export equals the bound manifest, then assembly and citation through the one reader', async () => {
+  stages.length = 0;
+  const first = await assembly();
+  assert.equal(first.kind, 'assembled');
+  assert.ok(first.kind === 'assembled');
+  assert.deepEqual(stages, ['export', 'assembly', 'citation']);
+  assert.equal(first.candidate.plan.revision, 2);
+  assert.deepEqual(first.candidate.plan.path, { ...goal, planId });
+  // Restart: the same durable inputs build the same bytes.
+  const again = await assembly();
+  assert.ok(again.kind === 'assembled' && again.candidate.canonicalBytes === first.candidate.canonicalBytes);
+});
+
+void test('#574 claimed assembly: other evidence than the turn bound parks before assembly; a denying reader denies', async () => {
+  stages.length = 0;
+  const moved = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute,
+    context: planningTestTurnContext() });
+  assert.deepEqual(await assembly({ turn: moved }), { kind: 'parked', code: 'claimed_evidence_changed' });
+  assert.deepEqual(stages, ['export']);
+  await assert.rejects(assembly({ turn: { ...bound, context: undefined } }), /claimed_turn_binding/u);
+  // RED shape of the generic path: a reader that denies the direct input at assembly never reaches a candidate.
+  const denying: Pick<typeof collector, 'use'> = { use: ((...args: Parameters<Use>) =>
+    args[3] === 'export' ? collector.use(...args) : Promise.reject(new Error('evidence_denied'))) as Use };
+  await assert.rejects(assembly({ reader: denying }), /evidence_denied/u);
+});
+
+void test('#574 claimed critique: requests meet the signed minimum profile and digest what PlanCritic builds', async () => {
+  // The route's risk floor is medium: every plan gets the dependencies review, above the signed standard minimum.
+  const assembled = await assembly();
+  assert.ok(assembled.kind === 'assembled');
+  const critique = claimedCritique({ candidate: assembled.candidate, authority: assembled.authority, claims, owner: worker, settlement });
+  assert.equal(critique.policy.effectiveConfigDigest, digests.effectiveConfigDigest);
+  assert.deepEqual(critique.evidence, evidence);
+  assert.deepEqual(await critique.readAuthor(context, assembled.candidate, signal), { planDigest: assembled.candidate.digest, usage: settlement });
+  stages.length = 0;
+  const built = await claimedCritiqueRequests(context, goal, spy(), critique, claims.critique.profile, signal);
+  assert.ok(built.kind === 'ready');
+  assert.deepEqual(stages, ['export']);
+  assert.deepEqual(built.requests.map(request => [request.profile, request.slot]),
+    ['ba', 'architecture', 'qa', 'security'].map(slot => ['dependencies', slot]));
+  assert.deepEqual(built.requestDigests, built.requests.map(request => canonicalDigest(request)));
+  const sorted = [...evidence].sort((a, b) => a.ref.evidenceId < b.ref.evidenceId ? -1 : 1);
+  const manifestDigest = canonicalDigest(await collector.use(context, goal, sorted, 'export', signal, provenanceManifest));
+  assert.deepEqual(built.requests.map(request => request.manifestDigest), built.requests.map(() => manifestDigest));
+  assert.deepEqual(built.requests[0]!.evidence, sorted);
+  // A signed specialist minimum: this medium plan would get less review than signed, so nothing is sealed.
+  const specialist = { ...claims, critique: { profile: 'specialist' as const } };
+  assert.deepEqual(await claimedCritiqueRequests(context, goal, spy(), claimedCritique({ candidate: assembled.candidate,
+    authority: assembled.authority, claims: { ...specialist, critique: { profile: 'standard' } }, owner: worker, settlement }),
+  specialist.critique.profile, signal), { kind: 'parked', code: 'claimed_critique_profile' });
+});
+
+void test('#574 claimed publish review: every read is a citation, whatever stage the caller names', async () => {
+  const review = critiqueEvidenceReader(spy(), 'citation');
+  stages.length = 0;
+  const planPath = { ...goal, planId };
+  const read = await review(context, planPath, evidence, signal);
+  await review(context, planPath, evidence, signal, 'export');
+  assert.deepEqual(stages, ['citation', 'citation']);
+  assert.equal(read.manifestDigest, canonicalDigest(exported));
+  stages.length = 0;
+  await critiqueEvidenceReader(spy())(context, planPath, evidence, signal);
+  assert.deepEqual(stages, ['export']);
+});
+
+void test('#574 claimed resolver reader: bound to the verified attempt and the exact caller context', async () => {
+  const factory = claimedResolverReader({ broker: { transactions: broker } as never, binding: () => binding, claims,
+    planning: { grantOf: () => Promise.resolve(undefined) }, open: () => Promise.reject(new Error('claimed_evidence_key')) });
+  const reader = factory({ context, goal, claim: { attemptId, planId, grantId: receipt.grant.grantId, grantSetDigest: receipt.grantSetDigest },
+    turn: bound });
+  assert.deepEqual(await reader.use(context, goal, [], 'citation', signal, items => items), []);
+  for (const [name, call] of [
+    ['equal but distinct context', () => reader.use({ ...context }, goal, [], 'citation', signal, items => items)],
+    ['other Goal', () => reader.use(context, { ...goal, goalId: 'tg-' + 'b'.repeat(64) }, [], 'citation', signal, items => items)],
+    ['ref outside the turn', () => reader.use(context, goal, [{ ...intake.evidence, ref: { ...intake.evidence.ref, digest: '9'.repeat(64) } }],
+      'citation', signal, items => items)],
+  ] as const) await assert.rejects(call(), /claimed_evidence_binding/u, name);
+});

@@ -138,6 +138,27 @@ async function shareFence(sql: Sql, binding: PlanningClaimsBinding) {
   }
 }
 
+// On the caller's transaction, after it took the shared fence keys (the class method, or the assembly read under the
+// full live check).
+export async function readClaimedTurnFacts(sql: Sql, worker: TenantContext, claim: PlanningClaimRef): Promise<ClaimedTurnFacts | undefined> {
+  // One definer read (0117 `claimed_turn_facts`): the Goal's direct intake input is not reachable through the
+  // worker's artifact grants under RLS, so the attempt, its pin and that input are read for the worker's own attempt.
+  const raw: unknown = (await sql.query('SELECT v2.claimed_turn_facts($1,$2,$3) AS facts',
+    [id.parse(claim.attemptId), id.parse(claim.planId), id.parse(claim.grantId)])).rows[0]?.facts;
+  if (raw == null) return undefined;
+  const row = StoredFacts.parse(raw);
+  const scope = worker.principal.scope;
+  return ClaimedTurnFactsSchema.parse({
+    goalId: row.goalId,
+    createCursor: { lineage: row.lineage, sequence: row.sequence, token: row.token },
+    snapshot: { repositoryId: row.repositoryId, commit: row.commitId,
+      files: row.files.map(file => ({ path: file.path, digest: file.digest })) },
+    files: row.files,
+    input: { scope, brain: row.input.brain, ref: { evidenceId: row.input.evidenceId, revision: row.input.revision,
+      digest: row.input.digest } },
+  });
+}
+
 export class TelegramPlanningTurns {
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly worker: TenantContext,
     private readonly binding: () => PlanningClaimsBinding) {}
@@ -146,22 +167,7 @@ export class TelegramPlanningTurns {
   facts(claim: PlanningClaimRef, signal?: AbortSignal): Promise<ClaimedTurnFacts | undefined> {
     return this.broker.run(this.worker, reasonRequest, async sql => {
       await shareFence(sql, this.binding());
-      // One definer read (0117 `claimed_turn_facts`): the Goal's direct intake input is not reachable through the
-      // worker's artifact grants under RLS, so the attempt, its pin and that input are read for the worker's own attempt.
-      const raw: unknown = (await sql.query('SELECT v2.claimed_turn_facts($1,$2,$3) AS facts',
-        [id.parse(claim.attemptId), id.parse(claim.planId), id.parse(claim.grantId)])).rows[0]?.facts;
-      if (raw == null) return undefined;
-      const row = StoredFacts.parse(raw);
-      const scope = this.worker.principal.scope;
-      return ClaimedTurnFactsSchema.parse({
-        goalId: row.goalId,
-        createCursor: { lineage: row.lineage, sequence: row.sequence, token: row.token },
-        snapshot: { repositoryId: row.repositoryId, commit: row.commitId,
-          files: row.files.map(file => ({ path: file.path, digest: file.digest })) },
-        files: row.files,
-        input: { scope, brain: row.input.brain, ref: { evidenceId: row.input.evidenceId, revision: row.input.revision,
-          digest: row.input.digest } },
-      });
+      return readClaimedTurnFacts(sql, this.worker, claim);
     }, signal);
   }
 

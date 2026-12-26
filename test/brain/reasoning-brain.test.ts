@@ -4,10 +4,13 @@ import { ApplicationFailure } from '@temporalio/activity';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import { reviewer, worker } from '../contracts/fixtures.ts';
+import { checkpointRef } from '../../src/reasoning/store.ts';
+import { checkpointReadback } from './checkpoint-readback.ts';
 import { harness } from './reasoning-harness.ts';
 
 void test('F-04 Temporal reason Activity: a granted builder re-proves Brain evidence before reservation', async t => {
   const h = await harness(t, 'investigator');
+  const live = checkpointReadback(t, h);
   h.world.state.assignments.set('builder:investigator', worker);
   await h.invoke();
   assert.equal(h.world.adapter.calls.length, 1);
@@ -16,10 +19,16 @@ void test('F-04 Temporal reason Activity: a granted builder re-proves Brain evid
   assert.equal(h.calls.reserve, 1);
   assert.equal(h.calls.apiTurn, 0);
   assert.deepEqual(h.calls.notices, ['budget_exhausted']);
+  const record = h.calls.checkpoints[0]!;
+  const read = () => h.store.readCheckpoint(record.path, checkpointRef(record), AbortSignal.timeout(5_000));
+  assert.deepEqual(await read(), record);
+  live.item = { ...live.item, provenance: { ...live.item.provenance, corpusRevision: 'changed' } };
+  await assert.rejects(read(), /reasoning_evidence_changed/);
 });
 
 void test('F-04 Temporal reason Activity: a builder without a Brain grant waits evidence_denied with zero I/O', async t => {
   const h = await harness(t, 'investigator');
+  checkpointReadback(t, h);
   h.world.state.assignments.set('builder:investigator', reviewer);
   await h.invoke();
   assert.equal(h.world.adapter.calls.length, 0);
@@ -30,9 +39,13 @@ void test('F-04 Temporal reason Activity: a builder without a Brain grant waits 
   assert.equal(h.calls.apiTurn, 0);
   assert.deepEqual(h.calls.checkpoints.map(record => record.outcome.kind === 'wait' && record.outcome.code), ['evidence_denied']);
   assert.equal(h.calls.finish, 1);
-  // Resume of the same Activity after the grant was issued re-authorizes and reads.
+  const record = h.calls.checkpoints[0]!;
+  const previous = checkpointRef(record);
+  assert.deepEqual(await h.store.readCheckpoint(record.path, previous, AbortSignal.timeout(5_000)), record);
+  // The next turn reads the published wait and re-authorizes after the grant was issued.
   h.world.state.granted.add(reviewer.principalId);
-  await h.invoke({ attempt: 2 });
+  await h.resume(previous);
+  assert.deepEqual(h.calls.checkpoints[1]?.outcome.scratch.preceding, previous);
   assert.equal(h.world.adapter.calls.length, 1);
   assert.deepEqual(h.outcomes.map(outcome => outcome.kind), ['denied', 'ok']);
 });

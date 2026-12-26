@@ -26,7 +26,7 @@ import { PilotTurnInProgress, pilotAttemptInvocation } from '../persistence/effe
 import { appendUsage } from '../persistence/usage.ts';
 import { Outcome } from './graph.ts';
 import { Checkpoint, checkpointIsPublished, checkpointRef, contentBinding, ContentMetadata, LaunchArguments,
-  readContentCiphertext, StoredCheckpoint } from './checkpoint.ts';
+  isPreCollectionWait, readContentCiphertext, StoredCheckpoint } from './checkpoint.ts';
 import type { ContentStage } from './checkpoint.ts';
 import { LaunchFailure } from '../contracts/cli.ts';
 import { CliReceipt, hasTerminalReceipt, settlement } from './receipt.ts';
@@ -450,7 +450,7 @@ export class ReasoningStore {
     return this.db.run(this.context, request, async sql => {
       await this.#requireCurrent(sql, record.path, record.sequence, record.args.grantEpoch, true, undefined, claim);
       await this.#writeContent(sql, record.path, record.sequence, 'checkpoint', record.invocation, record,
-        [record.args.input, ...record.args.evidence, ...(record.clarification?.search ?? [])], manifest);
+        isPreCollectionWait(record) ? [] : [record.args.input, ...record.args.evidence, ...(record.clarification?.search ?? [])], manifest);
       return ref;
     });
   }
@@ -648,7 +648,7 @@ export function nextScratch(previous: Checkpoint | null, turn: TurnRequest) {
   if (previous.args.grantEpoch !== turn.args.grantEpoch || previous.sequence >= turn.intent.expectedRevision
       || previous.path.goalId !== turn.intent.path.goalId || !sameGoal(previous.path, turn.intent.path)
       || (previous.outcome.kind === 'handoff' ? previous.outcome.next !== turn.args.role
-        : previous.outcome.kind !== 'question' || previous.args.role !== turn.args.role)) return deny('stale_reasoning_checkpoint');
+        : (previous.outcome.kind !== 'question' && !isPreCollectionWait(previous)) || previous.args.role !== turn.args.role)) return deny('stale_reasoning_checkpoint');
   return { ...previous.outcome.scratch, preceding: checkpointRef(previous) };
 }
 

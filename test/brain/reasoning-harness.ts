@@ -15,6 +15,7 @@ import { critiqueRequests } from '../../src/planning/critique.ts';
 import type { PlanCritic } from '../../src/planning/critique.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import type { EvidenceRef } from '../../src/contracts/scope.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import { createProductionReasoning } from '../../src/reasoning/root.ts';
@@ -33,11 +34,11 @@ const policy = { effectiveConfigDigest: hash, ownerEnabledCompact: false, infras
   skillDigest: hash };
 const requirements = { acceptance: [], contracts: [] };
 
-function turnFor(role: Role, input: ScopedEvidence, critiqueRequestDigest?: string) {
+function turnFor(role: Role, input: ScopedEvidence, critiqueRequestDigest?: string, previous?: EvidenceRef) {
   const args = { role, snapshot: { repositoryId: 'repo-1', commit, files: [{ path: 'README.md', digest: input.ref.digest }] },
-    input, evidence: [], grantEpoch: epoch, previous: null, ...(critiqueRequestDigest ? { critiqueRequestDigest } : {}) };
+    input, evidence: [], grantEpoch: epoch, previous: previous ?? null, ...(critiqueRequestDigest ? { critiqueRequestDigest } : {}) };
   const bound = effectAuthority(planAuthority(), null).recordedIntent;
-  const intent = { ...bound, approvedAction: { ...bound.approvedAction, argumentsDigest: canonicalDigest(args) } };
+  const intent = { ...bound, ...(previous && { expectedRevision: previous.revision + 1 }), approvedAction: { ...bound.approvedAction, argumentsDigest: canonicalDigest(args) } };
   const deliveryAttemptId = `${role}-attempt`;
   const attempt = { version: 1, path: intent.path, logicalActionId: intent.logicalActionId, deliveryAttemptId, sequence: 1, recordedAt: start };
   const { provider, family, model, ledger } = ROUTES[role];
@@ -184,6 +185,13 @@ export async function harness(t: TestContext, role: Role,
   const invoke = (info: { activityId?: string; attempt?: number } = {}) => new MockActivityEnvironment({
     workflowExecution: { workflowId, runId }, activityId: info.activityId ?? '1', attempt: info.attempt ?? 1,
   }).run(reason, anchor);
-  return { world, calls, outcomes, invoke, request, activities };
+  const resume = (previous: EvidenceRef) => {
+    const next = turnFor(role, world.evidence, undefined, previous);
+    t.mock.method(store, 'load', () => Promise.resolve({ kind: 'ready', turn: next,
+      ownerTask: { objective: 'Retry the frozen Brain evidence.' }, prePlan: true }));
+    return new MockActivityEnvironment({ workflowExecution: { workflowId, runId } }).run(reason,
+      { ...anchor, cursor: { ...anchor.cursor, sequence: next.intent.expectedRevision } });
+  };
+  return { world, calls, outcomes, invoke, request, activities, store, item, resume };
 }
 

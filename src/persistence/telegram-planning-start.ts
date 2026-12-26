@@ -173,7 +173,7 @@ const ClaimedState = z.strictObject({ dispatchState: z.enum(['pending', 'dispatc
   author: z.unknown(), reconciled: z.boolean(), invocation: z.unknown(), settlement: z.unknown(), receipt: z.boolean(),
   leaseRemainingMs: z.number().nonnegative() });
 
-function observationBinding(turn: ClaimedTurn, digestValue: string) {
+export function observationBinding(turn: ClaimedTurn, digestValue: string) {
   return { scope: turn.invocation.scope, brainId: 'reasoning-readback', reference: {
     evidenceId: canonicalDigest({ scope: turn.invocation.scope, attemptId: turn.attemptId, invocation: turn.invocation.invocationId }),
     revision: turn.createCursor.sequence, digest: digestValue,
@@ -243,7 +243,7 @@ export class ClaimedPlanningStore {
     const stored = Envelope.safeParse(state.observation).data;
     if (!stored) {
       const usage = await this.#settleClaimed(null);
-      if (usage) return { usage, output: null, outputDigest: canonicalDigest(null), observationDigest: null, author: undefined };
+      if (usage) return { usage, output: null, outputDigest: canonicalDigest(null), observationDigest: null, author: undefined, receipt: null };
       if (state.leaseRemainingMs > 0) throw new ClaimedTurnInProgress(state.leaseRemainingMs);
       // Dispatched with no observation after the lease: the provider may have run. Never settled as absent.
       return deny('claimed_planning_reconciliation_required');
@@ -257,8 +257,9 @@ export class ClaimedPlanningStore {
     if (!state.receipt) await this.receipts.verify(this.turn, stored.digest, observation);
     const usage = await this.#settleClaimed(stored.digest) ?? deny('claimed_planning_reconciliation_required');
     if (agreedFacts(usage) !== agreedFacts(observedSettlement(this.turn, observation))) return deny('claimed_planning_settlement_mismatch');
+    // The sealed observation's own receipt, agreeing with the trusted settlement above (I3b: the critique readback).
     return { usage, output: observation.output, outputDigest: canonicalDigest(observation.output), observationDigest: stored.digest,
-      author: state.author == null ? undefined : ClaimedAuthor.parse(state.author) };
+      author: state.author == null ? undefined : ClaimedAuthor.parse(state.author), receipt: observation.receipt };
   }
 
   // The planner's reply is sealed as the attempt's candidate only after a verified, succeeded settlement on the pinned

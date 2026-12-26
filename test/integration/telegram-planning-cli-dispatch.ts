@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { fileCliJournal } from '../../deploy/g5/host/g5-cli-supervisor.ts';
 import { listenPlannerAdapter } from '../../deploy/g5/host/g5-planner-adapter.ts';
-import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
@@ -380,6 +380,41 @@ export async function telegramPlanningCliDispatchCases(input: {
   assert.equal(await publishGate('tgp-publish-1', publishHash, headRevision, canonicalDigest(candidate)), 'publish_unbound');
   await assert.rejects(turns.bindPublish(live.claimRef, { commandId: 'tgp-publish-1', requestHash: publishHash, expectedRevision: headRevision + 1 }),
     (error: unknown) => sqlState(error) === '22023');
+  // I3b gates (0126, tgp1b-i3a-decisions.md 5), in the bind's own transaction: nothing binds before every sealed request has
+  // an attested verdict for exactly this candidate and the candidate is the Goal's latest critique draft. PlanCritic's
+  // attestation of real critic readbacks is the fresh attempt's case; here the superuser seeds the ledger rows of this
+  // synthetic candidate to isolate the definer's gates. Every refusal leaves the binding columns NULL.
+  const bindExact = () => turns.bindPublish(live.claimRef, { commandId: 'tgp-publish-1', requestHash: publishHash, expectedRevision: headRevision });
+  const commandBound = async () => (await one('SELECT command_id FROM v2.telegram_planning_handoffs WHERE scope_id = $1 AND attempt_id = $2',
+    [scope, live.receipt.attemptId]))?.command_id ?? null;
+  const parkedOn = async (code: string) => {
+    assert.deepEqual(await bindExact(), { kind: 'parked', code });
+    assert.equal(await commandBound(), null);
+  };
+  const candidateDigest = canonicalDigest(candidate);
+  const slots = ['ba', 'architecture', 'qa', 'security'];
+  const seedVerdict = (index: number, attested = true, planHash = candidateDigest) => superuser(`INSERT INTO v2.plan_critique_entries
+    (scope_id, goal_id, plan_id, plan_digest, entry_id, body, attested) VALUES ($1,$2,$3,$4,$5,$6,$7)`, [scope, live.goal.goalId,
+    live.claimRef.planId, planHash, slots[index], { kind: 'verdict', slot: slots[index], requestDigest: requests[index],
+      sessionId: `tgp-seed-session-${index}-${String(attested)}-${planHash.slice(0, 8)}`,
+      invocationId: `tgp-seed-invocation-${index}-${String(attested)}-${planHash.slice(0, 8)}` }, attested]);
+  const seedDraft = (body: object) => superuser(`INSERT INTO v2.plan_critique_drafts
+    (scope_id, goal_id, plan_id, plan_digest, body, canonical_bytes) VALUES ($1,$2,$3,$4,$5,$6)`,
+  [scope, live.goal.goalId, live.claimRef.planId, canonicalDigest(body), body, canonicalize(1, body)]);
+  await parkedOn('critique_unattested');
+  for (const index of [0, 1, 2]) assert.equal(await seedVerdict(index), 1);
+  await parkedOn('critique_unattested');
+  assert.equal(await seedVerdict(3, false), 1);
+  await parkedOn('critique_unattested');
+  assert.equal(await seedVerdict(3, true, 'd'.repeat(64)), 1);
+  await parkedOn('critique_unattested');
+  assert.equal(await seedVerdict(3), 1);
+  await parkedOn('critique_predecessor_required');
+  const newer = { ...candidate, newer: true };
+  assert.equal(await seedDraft(candidate), 1);
+  assert.equal(await seedDraft(newer), 1);
+  await parkedOn('critique_predecessor_required');
+  assert.equal(await superuser('DELETE FROM v2.plan_critique_drafts WHERE scope_id = $1 AND plan_digest = $2', [scope, canonicalDigest(newer)]), 1);
   const bound = { kind: 'bound', commandId: 'tgp-publish-1', expectedRevision: headRevision };
   assert.deepEqual(await turns.bindPublish(live.claimRef, { commandId: 'tgp-publish-1', requestHash: publishHash, expectedRevision: headRevision }), bound);
   assert.deepEqual(await turns.bindPublish(live.claimRef, { commandId: 'tgp-publish-1', requestHash: publishHash, expectedRevision: headRevision }), bound);

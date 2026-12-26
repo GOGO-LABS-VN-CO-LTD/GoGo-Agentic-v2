@@ -696,7 +696,7 @@ const recovery124Manifest = new Map([...recovery123Manifest,
 const recovery125Manifest = new Map([...recovery124Manifest,
   ['0125_telegram_planning_handoff.sql', 'd2234591613fb1c4201f579f84a94f7a4e580dca25bc20bf736e5ca79cb15a5c']]);
 const recovery126Manifest = new Map([...recovery125Manifest,
-  ['0126_telegram_planning_publish_binding.sql', 'ae329a62d5df9b2467180f668532e7e2b2099df362d224a658c6430a7409ad00']]);
+  ['0126_telegram_planning_publish_binding.sql', '6d295620021e1ce047325728a76637529a5bd9d3b65bce0b187971d23ae75bfa']]);
 const recovery127Manifest = new Map([...recovery126Manifest,
   ['0127_telegram_planning_binding_facts.sql', '5aa012cf5d00073fa3aa1b06b0e44b8ee14db0e4df776d9bcbbfd6d1ea0446ed']]);
 const registryRecoveryCuts = {

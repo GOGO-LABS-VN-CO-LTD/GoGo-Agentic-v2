@@ -4,7 +4,10 @@
 --   (command ID, canonical request hash) and the `expectedRevision` it will carry to its sealed handoff. The only write is
 --   a narrow UPDATE of the three NULL binding columns; the same values again are a replay (also after the publish
 --   committed, so a lost ACK resubmits the same command), any other values raise 23505.
---   Same locks, in the same order, as the handoff writer (0125), then the attempt fence.
+--   Same locks, in the same order, as the handoff writer (0125), then the attempt fence. Two gates in the same
+--   transaction before anything binds (tgp1b-i3a-decisions.md 5): every critique request the handoff sealed has an
+--   attested verdict for exactly the sealed candidate (`critique_unattested`), and that candidate is the Goal's latest
+--   critique draft (`critique_predecessor_required`). The definer reads both ledgers; the worker reads neither.
 -- * `telegram_planning_publish_lock`: called by Commands before it locks the Goal head for any `publish_plan`. When the
 --   target plan ID is a claimed attempt's plan, it takes the attempt's shared fence keys (recovery, manifest, intake
 --   binding, pin), so the gate below reads a fence no installer write can move before commit.
@@ -19,6 +22,12 @@ GRANT CREATE ON SCHEMA v2 TO v2_policy;
 GRANT UPDATE (command_id, command_hash, expected_revision) ON v2.telegram_planning_handoffs TO v2_policy;
 CREATE POLICY telegram_planning_handoffs_publish_bind ON v2.telegram_planning_handoffs FOR UPDATE TO v2_policy
   USING (scope_id = v2.selected_scope() AND command_id IS NULL) WITH CHECK (scope_id = v2.selected_scope());
+-- The publish gates read the attested critique ledger and the drafts of the selected scope only.
+GRANT SELECT ON v2.plan_critique_entries, v2.plan_critique_drafts TO v2_policy;
+CREATE POLICY plan_critique_entries_publish_gate ON v2.plan_critique_entries FOR SELECT TO v2_policy
+  USING (scope_id = v2.selected_scope() AND attested);
+CREATE POLICY plan_critique_drafts_publish_gate ON v2.plan_critique_drafts FOR SELECT TO v2_policy
+  USING (scope_id = v2.selected_scope());
 
 -- The shared fence keys of one attempt, in the established order (0119/0124/0125). Returns false (no lock) without one.
 CREATE FUNCTION v2.telegram_planning_share_fence(a v2.telegram_planning_attempts) RETURNS boolean
@@ -68,6 +77,17 @@ BEGIN
   IF NOT COALESCE(cmd_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$', false) OR NOT COALESCE(cmd_hash ~ '^[0-9a-f]{64}$', false)
       OR expected_rev IS DISTINCT FROM head_revision OR expected_rev IS DISTINCT FROM saved.candidate_revision::bigint - 1 THEN
     RAISE EXCEPTION 'telegram_planning_publish_binding' USING ERRCODE = '22023';
+  END IF;
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(saved.critique_requests) r WHERE NOT EXISTS (
+      SELECT 1 FROM v2.plan_critique_entries e
+      WHERE (e.scope_id, e.goal_id::text, e.plan_id::text, e.plan_digest::text) = (s, a.goal_id::text, a.plan_id::text, saved.candidate_digest::text)
+        AND e.attested AND e.body->>'kind' = 'verdict' AND e.body->>'requestDigest' = r->>'requestDigest')) THEN
+    RETURN '"critique_unattested"'::jsonb;
+  END IF;
+  IF (SELECT (d.plan_id::text, d.plan_digest::text) FROM v2.plan_critique_drafts d
+      WHERE (d.scope_id, d.goal_id::text) = (s, a.goal_id::text) ORDER BY d.ordinal DESC LIMIT 1)
+      IS DISTINCT FROM (a.plan_id::text, saved.candidate_digest::text) THEN
+    RETURN '"critique_predecessor_required"'::jsonb;
   END IF;
   IF saved.command_id IS NOT NULL THEN
     IF (saved.command_id::text, saved.command_hash::text, saved.expected_revision::bigint) IS NOT DISTINCT FROM (cmd_id, cmd_hash, expected_rev) THEN

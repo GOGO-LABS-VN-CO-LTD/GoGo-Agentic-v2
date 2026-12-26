@@ -120,7 +120,7 @@ const reasonRequest = { purpose: 'reason', action: 'read', recoveryShared: true 
 export const claimedHandoffCodes = ['unclaimable', 'snapshot_missing', 'planner_unauthored', 'create_fence_moved', 'manifest_changed',
   'manifest_unpinned', 'manifest_mismatch', 'grant_expired', 'grant_revoked', 'grant_set_mismatch'] as const;
 export const claimedPublishCodes = ['unclaimable', 'handoff_missing', 'create_fence_moved', 'manifest_changed', 'manifest_unpinned',
-  'manifest_mismatch', 'grant_expired', 'grant_revoked', 'grant_set_mismatch'] as const;
+  'manifest_mismatch', 'grant_expired', 'grant_revoked', 'grant_set_mismatch', 'critique_unattested', 'critique_predecessor_required'] as const;
 const PublishBinding = z.union([z.strictObject({ commandId: id, expectedRevision: revision }), z.enum(claimedPublishCodes)]);
 export type ClaimedPublishBinding = { kind: 'bound'; commandId: string; expectedRevision: number }
   | { kind: 'parked'; code: typeof claimedPublishCodes[number] };

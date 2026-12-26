@@ -14,6 +14,12 @@ import type { ClaimedAuthorityInput } from '../../src/planning/telegram-claimed-
 import type { TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { critiqueEvidenceReader } from '../../src/planning/critique-ledger.ts';
 import { assembleClaimedCandidate, claimedCritique, claimedCritiqueRequests, claimedResolverReader } from '../../src/reasoning/claimed-assembly.ts';
+import { claimedCritiqueDispatch, claimedPublishCommand, publishClaimedCandidate } from '../../src/reasoning/claimed-critique.ts';
+import type { ClaimedCriticPorts } from '../../src/reasoning/claimed-critique.ts';
+import { ClaimedTurnInProgress, observationBinding } from '../../src/persistence/telegram-planning-start.ts';
+import { criticSlot } from '../../src/persistence/telegram-planning-turns.ts';
+import { productionCriticRoute } from '../../src/entry/production-planning.ts';
+import { DomainDenial } from '../../src/contracts/scope.ts';
 import { LegacyContextCollectorFixture as ContextCollector } from '../fixtures/legacy-ingress.ts';
 import { planningTestClaims, planningTestKey, planningTestNow, planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
 import { authenticate, end, epoch, gogo, hash, now, start, worker } from '../contracts/fixtures.ts';
@@ -209,4 +215,109 @@ void test('#574 claimed resolver reader: bound to the verified attempt and the e
     ['ref outside the turn', () => reader.use(context, goal, [{ ...intake.evidence, ref: { ...intake.evidence.ref, digest: '9'.repeat(64) } }],
       'citation', signal, items => items)],
   ] as const) await assert.rejects(call(), /claimed_evidence_binding/u, name);
+});
+
+// TGP-P1b I3b (tgp1b-i3a-decisions.md 5): the claimed critic dispatch. Only a sealed request runs, as the canonical critic
+// turn of its digest, over the challenger export of that turn's evidence; the confirmed readback carries all six
+// DispatchReceipt fields from the trusted settlement and the sealed observation, and a restart returns the same fields.
+void test('#574 claimed critic dispatch: sealed requests only, six trusted readback fields, waits never defer', async () => {
+  const assembled = await assembly();
+  assert.ok(assembled.kind === 'assembled');
+  const critique = claimedCritique({ candidate: assembled.candidate, authority: assembled.authority, claims, owner: worker, settlement });
+  const built = await claimedCritiqueRequests(context, goal, collector, critique, claims, signal);
+  assert.ok(built.kind === 'ready');
+  const [request] = built.requests;
+  const [requestDigest] = built.requestDigests;
+  assert.ok(request && requestDigest);
+  const criticTurn = (digestValue: string) => buildClaimedTurn({ receipt, claims, facts, slot: criticSlot(digestValue),
+    requestDigest: digestValue, route: productionCriticRoute });
+  const session = '00000000-0000-4000-8000-0000000000aa';
+  const review = { reviews: [{ discipline: 'ba', verdict: 'clear', citations: [intake.evidence.ref], objections: [] }] };
+  const cliReceipt = (eventId: string) => ({ raw: { source: 'claude_result' as const, eventId, usage: { input_tokens: 4, output_tokens: 2 } },
+    served: criticTurn(requestDigest).invocation.requested, servedSource: 'provider_reported' as const, providerRequestId: null,
+    completedTurn: true as const });
+  const usage = observedSettlement(criticTurn(requestDigest), { output: review, receipt: cliReceipt(session) });
+  assert.equal(usage.kind, 'settlement');
+  const observationDigest = 'a'.repeat(64);
+  const critiqued = { kind: 'critiqued' as const, review, reviewDigest: canonicalDigest(review), observationDigest,
+    usage: usage as never, receipt: cliReceipt(session) };
+  const calls: string[] = [];
+  const prompts: string[] = [];
+  let outcome: () => Promise<unknown> = () => Promise.resolve(critiqued);
+  const ports = (change: Partial<ClaimedCriticPorts> = {}): ClaimedCriticPorts => ({
+    worker: context, sealed: built.requestDigests, reader: spy(), turn: criticTurn,
+    prepare: (turn) => { calls.push('prepare'); return Promise.resolve({ kind: 'prepared', turnId: turn.turnId, turnDigest: canonicalDigest(turn), turn }); },
+    critique: (_turn, prompt) => { calls.push('critique'); prompts.push(prompt); return outcome() as never; },
+    queueAndNotify: () => Promise.resolve(), ...change });
+  const run = (change: Partial<ClaimedCriticPorts> = {}, caller = context, which = request) =>
+    claimedCritiqueDispatch(ports(change)).run(caller, which, signal);
+  stages.length = 0;
+  const confirmed = await run();
+  const turn = criticTurn(requestDigest);
+  assert.deepEqual(confirmed, { kind: 'confirmed', output: review, receipt: { requestDigest, sessionId: session,
+    invocationId: turn.invocation.invocationId, outputDigest: canonicalDigest(review),
+    receipt: observationBinding(turn, observationDigest).reference, usage: cliReceipt(session) } });
+  assert.deepEqual([calls, stages], [['prepare', 'critique'], ['export']]);
+  // The Owner task is the direct input itself; every evidence item is in the prompt.
+  const sent = JSON.parse(prompts[0]!) as { ownerTask: { objective: string }; evidence: { ref: unknown }[] };
+  assert.equal(sent.ownerTask.objective, 'Thêm kiểm tra cho src/index.ts');
+  assert.deepEqual(sent.evidence.map(item => item.ref), [turn.input, ...turn.evidence].map(item => item.ref));
+  // Restart: the settled readback again, the same six fields.
+  assert.deepEqual(await run(), confirmed);
+  // Refused before any prepare or critic call: another caller (even an equal copy), a request the handoff did not seal,
+  // a turn that is not that request's canonical critic turn.
+  calls.length = 0;
+  await assert.rejects(run({}, { ...context }), /claimed_critique_binding/u);
+  await assert.rejects(run({ sealed: built.requestDigests.slice(1) }), /claimed_critique_request/u);
+  await assert.rejects(run({ turn: () => criticTurn(built.requestDigests[1]!) }), /claimed_critique_binding/u);
+  await assert.rejects(run({}, context, { ...request, evidence: request.evidence.slice(1) }), /claimed_critique_request/u);
+  assert.deepEqual(calls, []);
+  // A turn the database parks is never critiqued.
+  await assert.rejects(run({ prepare: () => Promise.resolve({ kind: 'parked', code: 'grant_expired' }) }), /claimed_critique_grant_expired/u);
+  assert.deepEqual(calls, []);
+  // In progress or parked for the reconciler: waiting, never a deferral (PlanCritic then starts no later slot).
+  for (const error of [new ClaimedTurnInProgress(1000), new DomainDenial('claimed_planning_reconciliation_required')]) {
+    outcome = () => Promise.reject(error);
+    assert.deepEqual(await run(), { kind: 'unconfirmed' });
+  }
+  outcome = () => Promise.reject(new DomainDenial('claimed_planning_dispatch_refused'));
+  await assert.rejects(run(), /claimed_planning_dispatch_refused/u);
+  // The sealed receipt naming another session than the trusted settlement's bound one is a readback mismatch.
+  outcome = () => Promise.resolve({ ...critiqued, receipt: cliReceipt('00000000-0000-4000-8000-0000000000bb') });
+  await assert.rejects(run(), /critique_readback_mismatch/u);
+  // A run with no reported usage defers as unavailable; any other failed settlement is the reply's fault.
+  const unavailable = { raw: { source: 'unavailable' as const, reason: 'not_reported' as const }, served: null, providerRequestId: null };
+  outcome = () => Promise.resolve({ kind: 'failed', usage: observedSettlement(turn, { output: null, receipt: unavailable }) });
+  assert.deepEqual(await run(), { kind: 'unavailable', reason: 'provider_unavailable' });
+  outcome = () => Promise.resolve({ kind: 'failed', usage: { ...usage, outcome: 'failed' } });
+  assert.deepEqual(await run(), { kind: 'invalid_input', code: 'malformed_plan_critique' });
+});
+
+// tgp1b-i3a-decisions.md 3, 5: one deterministic publish envelope per attempt and candidate; bound once at revision - 1
+// with the hash Commands computes, then submitted unchanged. A parked bind submits nothing.
+void test('#574 claimed publish envelope: deterministic, bound before submission, nothing submitted when parked', async () => {
+  const assembled = await assembly();
+  assert.ok(assembled.kind === 'assembled');
+  const claim = { attemptId, planId, grantId: receipt.grant.grantId, grantSetDigest: receipt.grantSetDigest };
+  const first = claimedPublishCommand(claim, assembled.candidate);
+  const again = await assembly();
+  assert.ok(again.kind === 'assembled');
+  assert.deepEqual(claimedPublishCommand(claim, again.candidate), first);
+  assert.equal(first.command.expectedRevision, assembled.candidate.plan.revision - 1);
+  assert.equal(first.requestHash, canonicalDigest(first.command));
+  assert.notEqual(claimedPublishCommand({ attemptId: 'tgp-attempt-' + '9'.repeat(64) }, assembled.candidate).command.commandId,
+    first.command.commandId);
+  const log: unknown[] = [];
+  const turns = (bound: { kind: 'bound'; commandId: string; expectedRevision: number } | { kind: 'parked'; code: 'critique_unattested' }) =>
+    ({ bindPublish: (_claim: unknown, command: unknown) => { log.push(['bind', command]); return Promise.resolve(bound); } });
+  const commands = { execute: (caller: unknown, command: unknown) => { log.push(['execute', caller === context, command]); return Promise.resolve({ kind: 'goal_phase' } as never); } };
+  assert.deepEqual(await publishClaimedCandidate({ worker: context, turns: turns({ kind: 'parked', code: 'critique_unattested' }), commands },
+    claim, assembled.candidate), { kind: 'parked', code: 'critique_unattested' });
+  assert.deepEqual(log, [['bind', { commandId: first.command.commandId, requestHash: first.requestHash, expectedRevision: first.command.expectedRevision }]]);
+  log.length = 0;
+  const published = await publishClaimedCandidate({ worker: context, turns: turns({ kind: 'bound', commandId: first.command.commandId,
+    expectedRevision: first.command.expectedRevision }), commands }, claim, assembled.candidate);
+  assert.equal(published.kind, 'published');
+  assert.deepEqual(log, [['bind', { commandId: first.command.commandId, requestHash: first.requestHash, expectedRevision: first.command.expectedRevision }],
+    ['execute', true, first.command]]);
 });

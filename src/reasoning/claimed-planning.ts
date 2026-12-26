@@ -51,15 +51,16 @@ type Complete<T> = (ports: ClaimedSynthesisPorts, settled: Settled, route: Route
 // The critique's completion: a succeeded settlement of this turn's invocation, served by the pinned critic model as the
 // provider reported it (Claude CLI: no provider request ID, no bill), with its sealed output. Anything else failed.
 type Critique = { kind: 'failed'; usage: Settled['usage'] }
-  | { kind: 'critiqued'; review: NonNullable<Settled['output']>; reviewDigest: string; observationDigest: string; usage: Settled['usage'] };
+  | { kind: 'critiqued'; review: NonNullable<Settled['output']>; reviewDigest: string; observationDigest: string; usage: Settled['usage'];
+    receipt: NonNullable<Settled['receipt']> };
 export function completeCritique(_ports: ClaimedSynthesisPorts, settled: Settled, route: RouteSelection): Promise<Critique> {
-  const { usage, output, observationDigest } = settled;
+  const { usage, output, observationDigest, receipt } = settled;
   const served = usage.kind === 'settlement' ? providerVerifiedModel(usage) : null;
-  if (usage.outcome !== 'succeeded' || output === null || observationDigest === null || !served
+  if (usage.outcome !== 'succeeded' || output === null || observationDigest === null || !receipt || !served
       || canonicalDigest(modelIdentity(served)) !== canonicalDigest(modelIdentity(route)) || usage.providerRequestId !== null) {
     return Promise.resolve({ kind: 'failed', usage });
   }
-  return Promise.resolve({ kind: 'critiqued', review: output, reviewDigest: canonicalDigest(output), observationDigest, usage });
+  return Promise.resolve({ kind: 'critiqued', review: output, reviewDigest: canonicalDigest(output), observationDigest, usage, receipt });
 }
 
 async function runClaimedTurn<T>(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string, complete: Complete<T>) {

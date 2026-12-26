@@ -238,6 +238,11 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       const boundary = await collectorBoundary(stack);
       const result = await built.dispatchOnce(`control-${mode.toLowerCase()}-${source}`, { mode, topK: 1,
         query: 'harbour ferry for tenant gogo sails at nine' }, source === 'ticket' ? new Date(Date.now() + 25_000) : undefined);
+      // The read sequence prints before any assertion, so a 502/503 run still shows what the gate observed.
+      await collectorBoundary(stack);
+      const window = collectorWindow(stack, boundary);
+      t.diagnostic(`f05 control ${label} status=${result.status} reads ` + JSON.stringify(window.reads.map(event =>
+        `${event.session ?? '?'}:${event.op ?? '?'}:${String(event.dispatch ?? null)}`)));
       const jwtExp = (JSON.parse(Buffer.from(result.jwt.split('.')[1] ?? '', 'base64url').toString('utf8')) as { exp: number }).exp;
       assert.ok(jwtExp * 1_000 <= Date.now() + (f05NativeJwtLifetimeSeconds + 5) * 1_000, label + ': pinned JWT lifetime');
       assert.equal(result.status, 200, label + ': released');
@@ -266,8 +271,6 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       }
       // Zero resend: one prepared send, one search request at the gate, every correlated read on this dispatch.
       assert.equal(built.sends.count - sendsBefore, 1, label + ': one send');
-      await collectorBoundary(stack);
-      const window = collectorWindow(stack, boundary);
       assert.equal(window.complete, true, label + ': collector window complete');
       const searches = window.entries.filter(event => event.listener === 'gate' && event.path === '/api/v1/search');
       assert.equal(searches.length, 1, label + ': one search reached Cognee');

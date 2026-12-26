@@ -141,6 +141,8 @@ def main() -> int:
         status, body, _ = run("CHUNKS_LEXICAL", [(KUZU, 12), (KUZU, 12), (KUZU, 12)], 200)
         assert (status, body) == (200, b'{"r":1}') and [args[2] for args in finishes()] == [lexical], finishes()
         # Off-signature reads: E is recorded as `unmatched` and nothing is released.
+        status, body, _ = run("CHUNKS_LEXICAL", [(KUZU, 12), (LANCE, 112), (KUZU, 12)], 200)
+        assert (status, body) == (200, b'{"r":1}') and [args[2] for args in finishes()] == [lexical], "only op 131 tells CHUNKS"
         for mode, reads in (("CHUNKS", [(KUZU, 12), (KUZU, 12)]), ("CHUNKS_LEXICAL", [(KUZU, 12), (LANCE, 131), (KUZU, 12)]),
                             ("CHUNKS", [(LANCE, 131), (KUZU, 12)])):
             assert run(mode, reads, 200) == (502, b"", None), (mode, reads)

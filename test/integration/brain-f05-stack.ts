@@ -353,7 +353,7 @@ export const f05Operations = (() => {
  * F-06, oracle side and independent of the gate: every protected read in the measured window belongs to `dispatchId`
  * (a read without a dispatch, or with another one, fails), and the recorder's read sequence is the mode's operation.
  * The sequence is read from the collector here, not from the gate's signature table: first a graph query (Kuzu op 12,
- * is_empty), then a LanceDB vector search (op 131) for CHUNKS; another graph query and no LanceDB read for
+ * is_empty), then a LanceDB vector search (op 131) for CHUNKS; another graph query and no LanceDB vector search for
  * CHUNKS_LEXICAL. Returns the operation the recorder saw, to compare with the ledger's E.
  */
 export function observedReads(window: ReturnType<typeof collectorWindow>, dispatchId: string,
@@ -364,10 +364,10 @@ export function observedReads(window: ReturnType<typeof collectorWindow>, dispat
   `${label}: every protected read belongs to dispatch ${dispatchId}`);
   const [first, ...rest] = window.reads;
   const graph = (event: CollectorEvent | undefined) => event?.session === 'KuzuSubprocessSession' && event.op === 12;
-  const lance = (event: CollectorEvent) => event.session === 'LanceDBSubprocessSession';
+  const vectorSearch = (event: CollectorEvent) => event.session === 'LanceDBSubprocessSession' && event.op === 131;
   const seen = !graph(first) ? 'unmatched'
-    : rest.some(event => lance(event) && event.op === 131) ? f05Operations.CHUNKS
-      : !rest.some(lance) && rest.some(graph) ? f05Operations.CHUNKS_LEXICAL : 'unmatched';
+    : rest.some(vectorSearch) ? f05Operations.CHUNKS
+      : rest.some(graph) ? f05Operations.CHUNKS_LEXICAL : 'unmatched';
   assert.equal(seen, f05Operations[mode], `${label}: the recorder saw the ${mode} operation `
     + JSON.stringify(window.reads.map(event => `${event.session ?? '?'}:${event.op ?? '?'}`)));
   return seen;

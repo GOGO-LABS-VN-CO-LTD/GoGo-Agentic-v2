@@ -18,7 +18,7 @@
     "cognee/modules/retrieval/lexical_retriever.py": { "pristine": "e4027b7b1b9684fbb97eed0773836f8b864f732c717d10bf641fc4b6c5591def" },
     "cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py": { "pristine": "03384c26e1f2eb440c22932f802b8bc09a4739604b23fb5751786037c9bdd1c2" },
     "cognee/infrastructure/databases/vector/lancedb/subprocess/proxy.py": { "pristine": "01d49bfdb7a1b505e4deb6ec79add4d56effb14d893350114ef92e062c8647c4" },
-    "cognee/infrastructure/databases/graph/ladybug/adapter.py": { "pristine": "4b927dcdd7dcc99a154eb5e7467a68002c460fc245e55d4ad85dd695a8c0975f" },
+    "cognee/infrastructure/databases/graph/ladybug/adapter.py": { "pristine": "4b927dcdd7dcc99a154eb5e7467a68002c460fc245e55d4ad85dd695a8c0975f", "patched": "229f9cb0ab950812286984ab8e6b0022fa406fd249001251a207615ed4380ff5" },
     "cognee/api/client.py": { "pristine": "420bc3ba9845ad0f90b909c8e0c751f2139aa3860f0c37571cf0295291671513" },
     "cognee_db_workers/harness.py": { "pristine": "ea0c0e1fbbf1cecd41f398d38a91d9a81b084089bdb5e9055210b8010c296aa6", "patched": "28316c6560c6dd2a6a74a8ae6f6d1e7404726c54e1997a24329e969cb884db97" },
     "cognee_db_workers/kuzu_protocol.py": { "pristine": "3288946f59955f9242995c87a62cda453692d7f9646d2b84f0175d0292239c52" },
@@ -74,7 +74,8 @@
     { "file": "cognee/modules/search/methods/get_retriever_output.py", "patched_line": 100, "text": "_f05_gate.require_checked(query_type, kwargs.get(\"dataset\"))", "role": "deny: any path into get_retriever_output without a committed C for this dataset and mode" },
     { "file": "cognee_db_workers/harness.py", "patched_line": 1090, "text": "_f05_recorder.observe_backend(self, req_to_send)", "role": "recorder: sync worker request" },
     { "file": "cognee_db_workers/harness.py", "patched_line": 1123, "text": "_f05_recorder.observe_backend(self, req_to_send)", "role": "recorder: async worker request" },
-    { "file": "cognee_db_workers/harness.py", "patched_line": 1439, "text": "_f05_recorder.observe_backend(self, req_to_send)", "role": "recorder: respawn replay" }
+    { "file": "cognee_db_workers/harness.py", "patched_line": 1439, "text": "_f05_recorder.observe_backend(self, req_to_send)", "role": "recorder: respawn replay" },
+    { "file": "cognee/infrastructure/databases/graph/ladybug/adapter.py", "patched_line": 970, "text": "return self.executor.submit(_f05_contextvars.copy_context().run, fn, *args)", "role": "attribution: Ladybug queries run on executor threads (pristine adapter.py:967) and call KuzuSubprocessSession.call there; without the caller's context the recorder and the gate cannot tie a graph read to its admission" }
   ],
   "modes": {
     "CHUNKS": {
@@ -124,7 +125,7 @@
         { "at": "cognee/modules/search/methods/search.py:619", "path": "access control off: _search_without_context", "disposition": "closed: refuse_unscoped" }
       ],
       "backend_operation": "ladybug.is_empty:ladybug.get_filtered_graph_data",
-      "observed_reads": { "first": ["KuzuSubprocessSession", 12], "then": [["KuzuSubprocessSession", 12]], "absent": ["LanceDBSubprocessSession"] }
+      "observed_reads": { "first": ["KuzuSubprocessSession", 12], "then": [["KuzuSubprocessSession", 12]], "absent": [["LanceDBSubprocessSession", 131]] }
     }
   },
   "refused": {
@@ -137,7 +138,7 @@
     "The first protected read is the dataset graph is_empty() at search.py:469 for both modes, before any mode-specific retriever runs; C sits immediately before it, inside the dataset context. The mode-specific first reads (vector search, graph chunk load) come later.",
     "set_database_global_context_variables (search.py:461) may start the worker processes (open ops 1/2/10/100) before C; the recorder records them, and the collector does not count open ops as reads.",
     "Authority clock continuity for PostgreSQL clock_timestamp() remains unproved (open for B3).",
-    "E names the operation the gate observed, not configuration: the gate counts read ops (recorder.read_ops) that reached a worker after C, through recorder.listen_backend after the collector acknowledged each; no read means no E. observed_reads is the per-mode signature: the first read, then these reads in order, and no read from an absent session. backend_operation is reported only on a match; any other observed sequence finishes E as `unmatched` and releases nothing. is_empty and get_filtered_graph_data are both Kuzu op 12, so CHUNKS_LEXICAL is told apart by a second graph query and no LanceDB read."
+    "E names the operation the gate observed, not configuration: the gate counts read ops (recorder.read_ops) that reached a worker after C, through recorder.listen_backend after the collector acknowledged each; no read means no E. observed_reads is the per-mode signature: the first read, then these reads in order, and none of the absent reads. backend_operation is reported only on a match; any other observed sequence finishes E as `unmatched` and releases nothing. is_empty and get_filtered_graph_data are both Kuzu op 12, so CHUNKS_LEXICAL is told apart by a second graph query and no LanceDB vector search (op 131). Source for the LEXICAL sequence (1.6.10 sdist): C precedes is_empty (pristine search.py:468, adapter.py:747 self.query); get_search_type_retriever_instance.py:408 builds a new BM25ChunksRetriever per search, whose initialize (lexical_retriever.py:57-67) calls get_filtered_graph_data, which issues self.query (adapter.py:3398-3402), with no cache across requests."
   ],
   "recorder": {
     "read_ops": { "KuzuSubprocessSession": [12], "LanceDBSubprocessSession": [110, 112, 120, 121, 126, 130, 131] },

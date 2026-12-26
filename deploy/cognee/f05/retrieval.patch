@@ -93,3 +93,24 @@
          self._req_q.put(req_to_send)
          _deadline, effective_timeout = self._resolve_deadline(...)
          # ``effective_timeout is None`` means the caller explicitly
+--- a/cognee/infrastructure/databases/graph/ladybug/adapter.py
++++ b/cognee/infrastructure/databases/graph/ladybug/adapter.py
+@@ -1,6 +1,7 @@
+ """Adapter for Ladybug graph database."""
+ 
+ import asyncio
++import contextvars as _f05_contextvars
+ import json
+ import os
+ import tempfile
+@@ -964,7 +965,9 @@
+         with self._lifecycle_lock:
+             if self._permanently_closed or self.executor is None:
+                 raise RuntimeError("LadybugAdapter is closed; a new adapter must be created.")
+-            return self.executor.submit(fn, *args)
++            # GoGo F-05: run the query thread in the caller's context, so the recorder and the gate attribute this
++            # worker request (a protected read) to the admitted request that issued it.
++            return self.executor.submit(_f05_contextvars.copy_context().run, fn, *args)
+ 
+     def _drop_native_resources(self) -> None:
+         """Synchronously drop the native Ladybug Database + Connection handles.

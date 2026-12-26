@@ -223,13 +223,14 @@ _recorder.listen_backend(_observe_backend)
 
 def observed_operation(config: Config, mode: str, reads: list[tuple[str, int]]) -> str | None:
     """None when no protected read started (no E). The mode's backend_operation when the reads follow its
-    observed_reads signature (first read, then each listed read in order, no read from an absent session);
+    observed_reads signature (first read, then each listed read in order, none of the absent reads);
     UNMATCHED otherwise."""
     if not reads:
         return None
     signature = config.signatures[mode]
     first = tuple(signature["first"])
-    if reads[0] != first or any(session in signature.get("absent", []) for session, _ in reads):
+    absent = {tuple(step) for step in signature.get("absent", [])}
+    if reads[0] != first or any(read in absent for read in reads):
         return UNMATCHED
     rest = iter(reads[1:])
     for step in signature.get("then", []):

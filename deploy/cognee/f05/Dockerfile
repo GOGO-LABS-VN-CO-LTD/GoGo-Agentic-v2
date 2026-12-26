@@ -17,8 +17,9 @@ RUN set -eu; \
     cd /app && git apply --verbose -p1 /opt/gogo-f05/retrieval.patch; \
     mirror=/app/.venv/lib/python3.12/site-packages; \
     present=0; for f in cognee/modules/search/methods/search.py cognee/modules/search/methods/get_retriever_output.py \
-      cognee_db_workers/harness.py; do if [ -e "$mirror/$f" ]; then present=$((present + 1)); fi; done; \
-    if [ "$present" -eq 3 ]; then cd "$mirror" && git apply --verbose -p1 /opt/gogo-f05/retrieval.patch; \
+      cognee_db_workers/harness.py cognee/infrastructure/databases/graph/ladybug/adapter.py; do \
+      if [ -e "$mirror/$f" ]; then present=$((present + 1)); fi; done; \
+    if [ "$present" -eq 4 ]; then cd "$mirror" && git apply --verbose -p1 /opt/gogo-f05/retrieval.patch; \
     elif [ "$present" -ne 0 ]; then echo "F05: partial mirror copy" >&2; exit 1; fi
 COPY --chown=root:root --chmod=0444 gate.py recorder.py verify_token.py routes.py /app/gogo_f05/
 RUN set -eu; : > /app/gogo_f05/__init__.py; chmod 0444 /app/gogo_f05/__init__.py; \

@@ -29,17 +29,35 @@ case "$1 $2" in
     if [[ $4 == *RepoDigests* ]]; then grep -Fxq "$ref" "$F05_STUB_LOCAL" || exit 1; digest "$ref"; exit 0; fi
     echo linux/amd64 ;;
   'image tag') ;;
-  'compose '*) ;;
+  'context show') echo "\${F05_STUB_CONTEXT:-default}" ;;
+  'buildx inspect') printf 'Name:          %s\\nDriver:        %s\\n' "$3" "\${F05_STUB_DRIVER:-docker}" ;;
+  'buildx build')
+    while (( $# )); do if [[ $1 == --iidfile ]]; then printf 'sha256:%064d\\n' 1 > "$2"; fi; shift; done
+    printf '%s\\n' 'F05 entrypoints: pristine ok' 'F05 entrypoints: patched ok' 'F05 entrypoints: imports ok' \\
+      'F05 routes: ok' 'F05 recorder: correlation ok' ;;
+  'compose '*)
+    if [[ " $* " == *' down '* && \${F05_STUB_DOWN_FAIL:-} == 1 ]]; then echo 'Error: network in use' >&2; exit 1; fi ;;
   *)
     case "$1" in
       pull) ref=\${!#}; printf '%s\\n' "$ref" >> "$F05_STUB_LOCAL" ;;
-      build)
-        while (( $# )); do if [[ $1 == --iidfile ]]; then printf 'sha256:%064d\\n' 1 > "$2"; fi; shift; done
-        printf '%s\\n' 'F05 entrypoints: pristine ok' 'F05 entrypoints: patched ok' 'F05 entrypoints: imports ok' \\
-          'F05 routes: ok' 'F05 recorder: correlation ok' ;;
       *) exit 9 ;;
     esac ;;
 esac
+`;
+// Enough of openssl for run-oracle.sh pki: every -keyout/-out file and the CA serial exist afterwards.
+const opensslStub = `#!/usr/bin/env bash
+if [[ $1 == rand ]]; then echo 0123456789abcdef; exit 0; fi
+prev=
+for arg in "$@"; do
+  case "$prev" in -keyout|-out) : > "$arg" ;; -CA) : > "\${arg%.crt}.srl" ;; esac
+  prev=$arg
+done
+if [[ " $* " == *' -outform DER '* ]]; then printf 'der'; fi
+`;
+// The lane's test suite: records its call and exits with F05_STUB_NODE_STATUS.
+const nodeStub = `#!/usr/bin/env bash
+printf 'node %s\\n' "$*" >> "$F05_STUB_LOG"
+exit "\${F05_STUB_NODE_STATUS:-0}"
 `;
 const pythonStub = `#!/usr/bin/env bash
 printf 'python3 %s\\n' "$*" >> "$F05_STUB_LOG"
@@ -59,7 +77,7 @@ function fixture(t: TestContext, local: string[] = [...thirdParty, ...bases]) {
   cpSync(join(root, 'deploy/cognee/f05'), f05, { recursive: true });
   const bin = join(work, 'bin');
   mkdirSync(bin);
-  for (const [name, body] of [['docker', dockerStub], ['python3', pythonStub]] as const) {
+  for (const [name, body] of [['docker', dockerStub], ['python3', pythonStub], ['openssl', opensslStub], ['node', nodeStub]] as const) {
     writeFileSync(join(bin, name), body);
     chmodSync(join(bin, name), 0o755);
   }
@@ -69,15 +87,16 @@ function fixture(t: TestContext, local: string[] = [...thirdParty, ...bases]) {
   writeFileSync(localFile, local.map(ref => `${ref}\n`).join(''));
   const scratch = join(work, 'scratch');
   mkdirSync(scratch);
-  const oracle = (...args: string[]) => {
+  const oracleWith = (env: Record<string, string>, ...args: string[]) => {
     const result = spawnSync('bash', [join(f05, 'run-oracle.sh'), ...args], {
       cwd: work, encoding: 'utf8', timeout: 30_000,
       env: { PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`, HOME: work, TMPDIR: scratch,
-        F05_STUB_LOG: log, F05_STUB_LOCAL: localFile },
+        F05_STUB_LOG: log, F05_STUB_LOCAL: localFile, ...env },
     });
     assert.ifError(result.error);
     return { status: result.status, output: result.stdout + result.stderr, calls: readFileSync(log, 'utf8').split('\n').filter(Boolean) };
   };
+  const oracle = (...args: string[]) => oracleWith({}, ...args);
   // What `run-oracle.sh pki` leaves behind, without generating keys.
   const runDir = (name = 'run') => {
     const dir = join(scratch, name);
@@ -89,7 +108,7 @@ function fixture(t: TestContext, local: string[] = [...thirdParty, ...bases]) {
     mkdirSync(join(scratch, 'models'), { recursive: true });
     return dir;
   };
-  return { work, repo, scratch, oracle, runDir };
+  return { work, repo, scratch, oracle, oracleWith, runDir };
 }
 
 void test('#580 models only verifies: a missing cache fails and nothing is fetched or created', t => {
@@ -149,17 +168,82 @@ void test('#580 create refuses a missing model cache and a run id that cannot na
   assert.equal(badId.calls.filter(call => call.startsWith('docker compose ')).length, 0);
 });
 
-void test('#580 build runs every target with no cache, no pull and no network', t => {
+void test('#580 build checks both bases locally, then runs every target on the local builder with no cache, pull or network', t => {
   const { scratch, oracle } = fixture(t);
   const result = oracle('build', join(scratch, 'build'));
   assert.equal(result.status, 0, result.output);
-  const builds = result.calls.filter(call => call.startsWith('docker build '));
+  const builds = result.calls.filter(call => call.startsWith('docker buildx build '));
   assert.equal(builds.length, 2);
   for (const [index, target] of ['gate', 'collector'].entries()) {
-    assert.match(builds[index] ?? '', new RegExp(`^docker build --pull=false --network=none --no-cache --target ${target} `));
+    assert.match(builds[index] ?? '',
+      new RegExp(`^docker buildx build --builder default --load --pull=false --network=none --no-cache --target ${target} `));
   }
+  // Both base digests and the builder driver are checked before the first build starts.
+  const first = result.calls.findIndex(call => call.startsWith('docker buildx build '));
+  for (const ref of bases) {
+    const at = result.calls.findIndex(call => call.startsWith('docker image inspect') && call.endsWith(ref));
+    assert.ok(at >= 0 && at < first, ref);
+  }
+  const inspect = result.calls.indexOf('docker buildx inspect default');
+  assert.ok(inspect >= 0 && inspect < first, result.calls.join('\n'));
+  assert.equal(result.calls.filter(call => /^docker (?:pull|build)\b/.test(call)).length, 0, result.calls.join('\n'));
   assert.match(readFileSync(join(scratch, 'build/images.env'), 'utf8'), /^gate_image=sha256:0{63}1$/m);
 });
+
+for (const missing of bases) {
+  void test(`#580 build starts no build when base ${missing.split(':')[0]} is not local with its digest`, t => {
+    const { scratch, oracle } = fixture(t, [...thirdParty, ...bases.filter(ref => ref !== missing)]);
+    const result = oracle('build', join(scratch, 'build'));
+    assert.equal(result.status, 1, result.output);
+    assert.ok(result.output.includes(`F05 build: base ${missing} is not local with its pinned digest`), result.output);
+    assert.equal(result.calls.filter(call => /^docker (?:pull|build|buildx)\b/.test(call)).length, 0, result.calls.join('\n'));
+  });
+}
+
+void test('#580 build refuses a builder that is not the engine\'s local docker driver', t => {
+  const { scratch, oracleWith } = fixture(t);
+  const remote = oracleWith({ F05_STUB_CONTEXT: 'ci', F05_STUB_DRIVER: 'docker-container' }, 'build', join(scratch, 'build'));
+  assert.equal(remote.status, 1, remote.output);
+  assert.match(remote.output, /F05 build: builder ci does not use the local docker driver \(docker-container\)/);
+  assert.equal(remote.calls.filter(call => call.startsWith('docker buildx build ')).length, 0, remote.calls.join('\n'));
+  // A named context selects its own builder explicitly.
+  const named = oracleWith({ F05_STUB_CONTEXT: 'rootless' }, 'build', join(scratch, 'build-2'));
+  assert.equal(named.status, 0, named.output);
+  assert.ok(named.calls.filter(call => call.startsWith('docker buildx build ')).every(call => call.startsWith('docker buildx build --builder rootless --load ')));
+});
+
+void test('#580 down fails when compose down --volumes fails', t => {
+  const { oracleWith, runDir } = fixture(t);
+  const run = runDir();
+  writeFileSync(join(run, 'ports.env'), '');
+  const failed = oracleWith({ F05_STUB_DOWN_FAIL: '1' }, 'down', run);
+  assert.equal(failed.status, 1, failed.output);
+  assert.match(failed.output, /F05 down: compose down --volumes failed for /);
+  assert.match(failed.output, /Error: network in use/);
+  const ok = oracleWith({}, 'down', run);
+  assert.equal(ok.status, 0, ok.output);
+  assert.ok(ok.calls.some(call => call.startsWith(`docker compose --project-name ${project} `) && call.endsWith(' down --volumes --timeout 20')));
+});
+
+for (const [name, env, status, message] of [
+  ['passing suite, teardown fails', { F05_STUB_DOWN_FAIL: '1' }, 1, /F05 run: compose down failed/],
+  ['failing suite, teardown ok', { F05_STUB_NODE_STATUS: '3' }, 3, undefined],
+  ['failing suite, teardown fails', { F05_STUB_NODE_STATUS: '3', F05_STUB_DOWN_FAIL: '1' }, 3, /F05 run: compose down failed/],
+  ['passing suite, teardown ok', {}, 0, undefined],
+] as const) {
+  void test(`#580 run lane status: ${name}`, t => {
+    const { scratch, oracleWith } = fixture(t);
+    for (const dir of ['build', 'root', 'models']) mkdirSync(join(scratch, dir));
+    const result = oracleWith({ ...env, F05_RUN_ROOT: join(scratch, 'root') }, 'run', join(scratch, 'build'), join(scratch, 'models'));
+    assert.equal(result.status, status, result.output);
+    // The suite ran, and the stack was torn down after it on every path.
+    const suite = result.calls.findIndex(call => call.startsWith('node --import tsx --test '));
+    const down = result.calls.findIndex(call => call.startsWith('docker compose ') && call.includes(' down --volumes '));
+    assert.ok(suite >= 0 && down > suite, result.calls.join('\n'));
+    if (message) assert.match(result.output, message);
+    else assert.doesNotMatch(result.output, /compose down failed/);
+  });
+}
 
 void test('#580 pull is the only command that pulls: four pinned images for linux/amd64', t => {
   const { oracle } = fixture(t, []);

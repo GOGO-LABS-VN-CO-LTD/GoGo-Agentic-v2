@@ -99,6 +99,10 @@ void test('GOGO-82 T3 a pinned image whose lock disagrees with the tree fails, o
     /Image python:3\.12\.14-slim-bookworm@/],
     ['F-05 front image', (path, text) => path === 'deploy/cognee/f05/compose.yml' ? text.replace('nginx:1.29.3-alpine@', 'nginx:1.29.4-alpine@') : text,
       /Image nginx:1\.29\.4-alpine@/],
+    // F-03: a service whose key is quoted still names an image the lock must carry.
+    ['F-05 quoted-key service', (path, text) => path === 'deploy/cognee/f05/compose.yml'
+      ? text.replace(/^networks:$/m, `  extra:\n    "image": "redis:7@sha256:${'d'.repeat(64)}"\nnetworks:`) : text,
+    /Image redis:7@sha256:d{64} is not in the guest image lock/],
     ['F-05 model manifest bytes', (path, text) => path === 'deploy/cognee/f05/models.json' ? text.replace(/\n$/, '\n\n') : text,
       /Locked deploy\/cognee\/f05\/models\.json sha256 cc46434c[0-9a-f]{56} differs from the tree [0-9a-f]{64}/],
     ['F-05 model file size', (path, text) => path === 'deploy/cognee/f05/models.json' ? text.replace('"size": 4103,', '"size": 4104,') : text,
@@ -445,11 +449,31 @@ void test('#580 the F-05 Dockerfile bases and compose images are digest pins rea
     ['no FROM', '# empty\n', /has no FROM/],
   ];
   for (const [name, text, error] of dockerfileMutants) await t.test(`Dockerfile: ${name}`, () => assert.throws(() => dockerfileBases(text), error));
+  const nginx = /^(\s+)image: (nginx:\S+)$/m;
+  const pin = (repo: string) => `${repo}:1@sha256:${'c'.repeat(64)}`;
+  const extra = (lines: string) => f05Compose.replace(/^networks:$/m, `${lines}\nnetworks:`);
+  // F-03: the services come from the parsed YAML, so a quoted key or a flow mapping cannot hide an image.
+  assert.deepEqual(composeImages(extra(`  extra:\n    "image": ${pin('quoted')}`)).at(-1), pin('quoted'));
+  assert.deepEqual(composeImages(extra(`  extra: { 'image': ${pin('flow')} }`)).at(-1), pin('flow'));
+  assert.deepEqual(composeImages(f05Compose.replace(nginx, '$1image: $2 # front')), composeImages(f05Compose));
   const composeMutants: [string, string, RegExp][] = [
-    ['tag-only service', f05Compose.replace(/nginx:1\.29\.3-alpine@sha256:[0-9a-f]{64}/, 'nginx:1.29.3-alpine'), /:106 image is not a digest pin/],
-    ['renamed local image', f05Compose.replace('gogo-f05-gate:${F05_RUN_ID:?}', 'gogo-f05-gate:latest'), /:36 image is not a digest pin/],
-    ['trailing comment', f05Compose.replace(/(nginx:1\.29\.3-alpine@sha256:[0-9a-f]{64})/, '$1 # front'), /:106 image is not a digest pin/],
-    ['flow mapping', f05Compose.replace(/^(\s+)image: (nginx:\S+)$/m, '$1x: { image: $2 }'), /names an image outside a plain image: line/],
+    ['tag-only service', f05Compose.replace(/nginx:1\.29\.3-alpine@sha256:[0-9a-f]{64}/, 'nginx:1.29.3-alpine'), /services\.front\.image is not a digest pin/],
+    ['renamed local image', f05Compose.replace('gogo-f05-gate:${F05_RUN_ID:?}', 'gogo-f05-gate:latest'), /services\.cognee-gate builds an image that is not built locally/],
+    ['local image without build', f05Compose.replace(nginx, '$1image: gogo-f05-gate:${F05_RUN_ID:?}'), /services\.front names a local image without building it/],
+    ['quoted key, tag only', extra('  extra:\n    "image": busybox:1'), /services\.extra\.image is not a digest pin/],
+    ['single-quoted key, tag only', extra("  extra:\n    'image': busybox:1"), /services\.extra\.image is not a digest pin/],
+    ['image moved into another key', f05Compose.replace(nginx, '$1x: { image: $2 }'), /not the F-05 Compose shape: services\.front\.image/],
+    ['anchor and alias', f05Compose.replace(nginx, '$1image: &pin $2').replace(/^networks:$/m, '  extra:\n    image: *pin\nnetworks:'), /uses a YAML (?:alias|anchor or tag)/],
+    ['merge key', extra(`  extra:\n    <<: { image: ${pin('merged')} }\n    image: ${pin('own')}`), /uses a YAML merge key or a complex key/],
+    ['complex key', extra('  extra:\n    ? [image]\n    : busybox:1'), /uses a YAML merge key or a complex key/],
+    ['Compose tag', f05Compose.replace(nginx, '$1image: !override $2'), /is not plain YAML: Unresolved tag: !override/],
+    ['core tag', f05Compose.replace(nginx, '$1image: !!str $2'), /uses a YAML anchor or tag/],
+    ['duplicate key', f05Compose.replace(nginx, `$1image: $2\n$1image: busybox:1`), /is not plain YAML: Map keys must be unique/],
+    ['second document', `${f05Compose}---\nservices: {}\n`, /is not plain YAML/],
+    ['include', `include:\n  - other.yml\n${f05Compose}`, /not the F-05 Compose shape: .*include/],
+    ['extension field', `x-image: ${pin('ext')}\n${f05Compose}`, /not the F-05 Compose shape: .*x-image/],
+    ['extends', extra('  extra:\n    image: ' + pin('own') + '\n    extends: { file: other.yml, service: web }'), /services\.extra extends is refused/],
+    ['no services', 'name: gogo-f05\n', /not the F-05 Compose shape: services/],
   ];
   for (const [name, text, error] of composeMutants) await t.test(`compose: ${name}`, () => assert.throws(() => composeImages(text), error));
 });

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { createHash } from 'node:crypto';
@@ -890,7 +890,31 @@ void test('#580 the model cache install accepts only the locked manifest, plain 
   const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
   const manifest = `${JSON.stringify({ version: 1, repos: [{ repo: 'org/model', revision,
     files: Object.entries(files).map(([path, text]) => ({ path, size: Buffer.byteLength(text), sha256: digest(text) })) }] })}\n`;
-  for (const variant of ['valid', 'other manifest', 'existing root', 'symlink', 'corrupt byte', 'file count']) {
+  // Members appended to the archive with Python's tarfile (types the system tar would not emit on its own).
+  const append = (archive: string, variant: string) => {
+    const snapshot = `./hub/models--org--model/snapshots/${revision}`;
+    const code = [
+      'import io, sys, tarfile',
+      'archive, kind, snapshot = sys.argv[1:4]',
+      'def member(name, type=tarfile.REGTYPE, data=b"", link=""):',
+      '    info = tarfile.TarInfo(name); info.type = type; info.size = len(data); info.linkname = link',
+      '    return info, (io.BytesIO(data) if data else None)',
+      'members = {',
+      '  "hard link": member(snapshot + "/weights/extra.bin", tarfile.LNKTYPE, link=snapshot + "/config.json"),',
+      '  "hard link at a manifest path": member(snapshot + "/weights/model.bin", tarfile.LNKTYPE, link=snapshot + "/config.json"),',
+      '  "fifo": member(snapshot + "/weights/pipe", tarfile.FIFOTYPE),',
+      '  "device": member(snapshot + "/weights/model.bin", tarfile.CHRTYPE),',
+      '  "extra file": member(snapshot + "/weights/extra.bin", data=b"x"),',
+      '  "traversal": member("./hub/../../escape", data=b"x"),',
+      '  "duplicate": member(snapshot + "/config.json", data=open(sys.argv[4], "rb").read()),',
+      '}',
+      'with tarfile.open(archive, "a", format=tarfile.GNU_FORMAT) as tar: tar.addfile(*members[kind])',
+    ].join('\n');
+    const result = spawnSync('python3', ['-I', '-c', code, archive, variant, snapshot, join(dirname(archive), 'config.fixture')], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const appended = ['hard link', 'hard link at a manifest path', 'fifo', 'device', 'extra file', 'traversal', 'duplicate'];
+  for (const variant of ['valid', 'other manifest', 'existing root', 'symlink', 'corrupt byte', 'file count', 'size', 'missing member', ...appended]) {
     await t.test(variant, () => {
       const work = mkdtempSync(join(tmpdir(), 'f05-models-install-'));
       t.after(() => rmSync(work, { recursive: true, force: true }));
@@ -901,12 +925,20 @@ void test('#580 the model cache install accepts only the locked manifest, plain 
       mkdirSync(join(payload, 'f05-notices'), { recursive: true });
       mkdirSync(join(cache, 'hub/models--org--model/refs'));
       writeFileSync(join(cache, 'hub/models--org--model/refs/main'), revision);
-      for (const [path, text] of Object.entries(files)) writeFileSync(join(snapshot, path), variant === 'corrupt byte' && path === 'config.json' ? text.replace('1', '2') : text);
+      for (const [path, text] of Object.entries(files)) {
+        // These variants put their own member at this path (or none at all).
+        if (['missing member', 'hard link at a manifest path', 'device'].includes(variant) && path === 'weights/model.bin') continue;
+        const bytes = variant === 'corrupt byte' && path === 'config.json' ? text.replace('1', '2') : text;
+        writeFileSync(join(snapshot, path), variant === 'size' && path === 'config.json' ? `${bytes} ` : bytes);
+      }
       if (variant === 'symlink') spawnSync('ln', ['-s', '/etc/passwd', join(snapshot, 'weights/link')]);
       writeFileSync(join(cache, 'f05-models.sha256'), digest(manifest));
       writeFileSync(join(payload, 'models.json'), manifest);
       writeFileSync(join(payload, 'f05-notices/apache-2.0.txt'), 'licence fixture');
-      assert.equal(spawnSync('tar', ['-C', cache, '-cf', join(payload, 'f05-models.tar'), '.']).status, 0);
+      // COPYFILE_DISABLE: macOS tar would add AppleDouble `._*` members, which the archive check rightly refuses.
+      assert.equal(spawnSync('tar', ['-C', cache, '-cf', join(payload, 'f05-models.tar'), '.'], { env: { ...process.env, COPYFILE_DISABLE: '1' } }).status, 0);
+      writeFileSync(join(payload, 'config.fixture'), files['config.json']);
+      if (appended.includes(variant)) append(join(payload, 'f05-models.tar'), variant);
       writeFileSync(join(payload, 'fetch_models.py'), readFileSync(fetcher));
       const f05Root = join(work, 'opt/gogo/f05');
       if (variant === 'existing root') mkdirSync(f05Root, { recursive: true });
@@ -930,21 +962,90 @@ void test('#580 the model cache install accepts only the locked manifest, plain 
         assert.equal(mode(join(installed, 'hub/models--org--model/snapshots', revision, 'weights')), '755');
         assert.equal(readFileSync(join(f05Root, 'licenses/apache-2.0.txt'), 'utf8'), 'licence fixture');
         assert.equal(existsSync(`${installed}.partial`), false);
+        assert.match(output, /model archive: 11 members match the manifest/);
         return;
       }
       assert.notEqual(result.status, 0, output);
       assert.equal(existsSync(join(work, 'f05-models-verified.txt')), false, output);
+      const snapshotName = `hub/models--org--model/snapshots/${revision}`;
+      const notNamed = (path: string) => new RegExp(`model archive: '${snapshotName}/${path}' is not named by the manifest`);
+      const notRegular = (path: string) => new RegExp(`model archive: '${snapshotName}/${path}' is not a regular file of its manifest size`);
       const reason = {
         'other manifest': /payload models\.json is not the locked manifest/,
         'existing root': /already exists/,
-        symlink: /model cache holds a link or special file/,
+        symlink: notNamed('weights/link'),
         'corrupt byte': /F05 models: sha256 mismatch: org\/model\/config\.json/,
         'file count': /model cache: F05 models: verify ok \(2 files/,
+        size: notRegular('config\\.json'),
+        'missing member': new RegExp(`model archive: missing '${snapshotName}/weights/model\\.bin'`),
+        'hard link': notNamed('weights/extra\\.bin'),
+        'hard link at a manifest path': notRegular('weights/model\\.bin'),
+        fifo: notNamed('weights/pipe'),
+        device: notRegular('weights/model\\.bin'),
+        'extra file': notNamed('weights/extra\\.bin'),
+        traversal: /model archive: 'hub\/\.\.\/\.\.\/escape' is not named by the manifest/,
+        duplicate: new RegExp(`model archive: duplicate member '${snapshotName}/config\\.json'`),
       }[variant];
       assert.ok(reason);
       assert.match(output, reason);
     });
   }
+});
+
+void test('#580 A6: build.json keeps the peak runner disk use and the provisioning wall time', () => {
+  const builder = source('build.sh');
+  const at = (text: string) => {
+    const index = builder.indexOf(text);
+    assert.ok(index >= 0, text);
+    return index;
+  };
+  for (const line of [
+    'disk_used() { df -B1 --output=used "$work" | tail -n 1 | tr -d \' \'; }',
+    'disk_start=$(disk_used)',
+    '( while kill -0 $$ 2>/dev/null; do disk_used; sleep 5; done ) > "$work/disk-samples" 2>/dev/null &',
+    'provision_seconds=$(( SECONDS - provision_start ))',
+    'while read -r used; do sample_disk "$used"; done < "$work/disk-samples"',
+    '  --argjson provisionSeconds "$provision_seconds" --argjson diskStart "$disk_start" --argjson diskPeak "$disk_peak" \\',
+    '     measurements: { provisionSeconds: $provisionSeconds, diskUsedStartBytes: $diskStart, diskUsedPeakBytes: $diskPeak } }\' \\',
+  ]) assert.ok(builder.includes(`\n${line}\n`), line);
+  // A sample is taken while each large duplicate still exists, around the VM and before build.json is written.
+  assert.ok(builder.lastIndexOf('sample_disk\n', at('rm -rf "$work/f05-models"\n')) > at('-cf "$payload/f05-models.tar" .'));
+  assert.ok(builder.lastIndexOf('sample_disk\n', at('rm -f "$payload/f05-models.tar"\n')) > at('xorriso -as mkisofs -quiet -r -J -V PAYLOAD'));
+  assert.ok(at('disk_sampler=$!') < at('provision_start=$SECONDS'));
+  assert.ok(at('provision_start=$SECONDS') < at('timeout --kill-after=30 "$vm_timeout" qemu-system-x86_64'));
+  assert.ok(at('qemu_exit=$?') < at('provision_seconds=$(( SECONDS - provision_start ))'));
+  assert.ok(at('kill "$disk_sampler" 2>/dev/null || true') < at('if (( qemu_exit == 124 )); then'));
+  assert.ok(builder.lastIndexOf('sample_disk\n', at('rm -f "$work/work.qcow2"')) > at('qemu-img convert -c -O qcow2'));
+  assert.ok(builder.lastIndexOf('sample_disk\n', at('built_at=$(date -u')) > at('bash "$here/reports.sh"'));
+});
+
+void test('#580 A6: sample_disk keeps the largest byte count and refuses anything else', async t => {
+  const builder = source('build.sh');
+  const helpers = builder.slice(builder.indexOf('# #580 A6:'), builder.indexOf('disk_start=$(disk_used)\n'));
+  assert.match(helpers, /^disk_peak=0$/m);
+  const work = mkdtempSync(join(tmpdir(), 'build-disk-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  // df prints a header and the next value of DF_VALUES on each call.
+  writeFileSync(join(work, 'df'), '#!/usr/bin/env bash\nn=$(cat "$DF_STATE" 2>/dev/null || echo 0)\necho $((n + 1)) > "$DF_STATE"\nread -ra v <<< "$DF_VALUES"\nprintf \' Used\\n%s\\n\' "${v[$n]}"\n');
+  chmodSync(join(work, 'df'), 0o755);
+  const run = (values: string, script: string) => spawnSync('bash', ['-c', [
+    'set -euo pipefail', 'fail() { echo "::error::$*"; exit 1; }', `work='${work}'`, helpers,
+    'disk_start=$(disk_used)', 'sample_disk "$disk_start"', script, 'echo "start=$disk_start peak=$disk_peak"'].join('\n')],
+  { encoding: 'utf8', env: { ...process.env, PATH: `${work}${delimiter}${process.env.PATH ?? ''}`, DF_VALUES: values, DF_STATE: join(work, `state-${values.length}-${script.length}`) } });
+  await t.test('peak over direct samples and VM samples', () => {
+    const result = run('500 900 700', `sample_disk\nprintf '600\\n1200\\n800\\n' > '${work}/samples'\nwhile read -r used; do sample_disk "$used"; done < '${work}/samples'\nsample_disk`);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), 'start=500 peak=1200');
+  });
+  await t.test('a lower later sample keeps the peak', () => {
+    const result = run('500 2000 100', 'sample_disk\nsample_disk');
+    assert.equal(result.stdout.trim(), 'start=500 peak=2000', result.stderr);
+  });
+  await t.test('a value that is not a byte count fails the build', () => {
+    const result = run('500 9G', 'sample_disk');
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, /::error::disk use of .* is not a byte count: 9G/);
+  });
 });
 
 void test('#580 the build summary reports the F-05 smoke apart from the roster', () => {

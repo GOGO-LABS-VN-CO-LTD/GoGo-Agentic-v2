@@ -26,6 +26,18 @@ export XDG_CACHE_HOME="$work/cache" GRYPE_DB_CACHE_DIR="$work/cache/grype-db" SY
 
 fail() { echo "::error::$*"; exit 1; }
 lock() { jq -er "$1" "$lockfile"; }
+# #580 A6: the runner is discarded after the build, so its peak disk use and the provisioning wall time are measured
+# here and kept in build.json. disk_used reads the filesystem holding the work directory; sample_disk keeps the peak,
+# taken before every step that drops a large copy and every 5 s while the build VM runs.
+disk_used() { df -B1 --output=used "$work" | tail -n 1 | tr -d ' '; }
+disk_peak=0
+sample_disk() {
+  local used=${1-$(disk_used)}
+  [[ $used =~ ^[0-9]+$ ]] || fail "disk use of $work is not a byte count: $used"
+  if (( used > disk_peak )); then disk_peak=$used; fi
+}
+disk_start=$(disk_used)
+sample_disk "$disk_start"
 fetch() {
   # GitHub release downloads redirect to their object store; every hop must stay on https.
   curl --fail --silent --show-error --proto '=https' --proto-redir '=https' --location --tlsv1.2 \
@@ -138,6 +150,7 @@ fetched_models=$(python3 -I -B "$fetcher" fetch "$models_manifest" "$work/f05-mo
   fail "unexpected model fetch result: $fetched_models"
 # One archive on the payload disk: the build VM extracts it, sets root ownership and verifies again.
 tar -C "$work/f05-models" --sort=name --owner=0 --group=0 --numeric-owner -cf "$payload/f05-models.tar" .
+sample_disk
 rm -rf "$work/f05-models"
 install -m 0644 "$models_manifest" "$payload/models.json"
 install -m 0644 "$fetcher" "$payload/fetch_models.py"
@@ -183,6 +196,7 @@ printf 'instance-id: gogo-admission-guest-build\nlocal-hostname: admission\n' > 
 xorriso -as mkisofs -quiet -r -J -V cidata -o "$work/cidata.iso" "$work/cidata"
 xorriso -as mkisofs -quiet -r -J -V PAYLOAD -o "$work/payload.iso" "$payload"
 # The ISO holds the only copy the VM needs; keep the runner's disk to one copy of the model archive.
+sample_disk
 rm -f "$payload/f05-models.tar"
 echo '::endgroup::'
 
@@ -191,6 +205,10 @@ mv "$work/base.img" "$work/work.qcow2"
 qemu-img resize "$work/work.qcow2" 24G
 rm -f "$work/out.raw"
 truncate -s 512M "$work/out.raw"
+# The sampler stops with the VM, or with this script if it exits first.
+( while kill -0 $$ 2>/dev/null; do disk_used; sleep 5; done ) > "$work/disk-samples" 2>/dev/null &
+disk_sampler=$!
+provision_start=$SECONDS
 set +e
 timeout --kill-after=30 "$vm_timeout" qemu-system-x86_64 -nodefaults -no-user-config -machine q35,accel=kvm -cpu host \
   -m 6G -smp 2 -display none -monitor none -no-reboot -nic user,model=virtio-net-pci \
@@ -205,6 +223,12 @@ timeout --kill-after=30 "$vm_timeout" qemu-system-x86_64 -nodefaults -no-user-co
   -serial "file:$work/serial.log" < /dev/null
 qemu_exit=$?
 set -e
+provision_seconds=$(( SECONDS - provision_start ))
+kill "$disk_sampler" 2>/dev/null || true
+wait "$disk_sampler" 2>/dev/null || true
+while read -r used; do sample_disk "$used"; done < "$work/disk-samples"
+rm -f "$work/disk-samples"
+echo "Provisioning took ${provision_seconds}s; peak disk use so far $disk_peak bytes (start $disk_start)"
 truncate -s '<16M' "$work/serial.log"
 cp "$work/serial.log" "$evidence/build-serial.log"
 if (( qemu_exit == 124 )); then
@@ -225,6 +249,7 @@ echo '::endgroup::'
 echo '::group::Standalone compressed qcow2'
 rm -f "$out/guest.qcow2"
 qemu-img convert -c -O qcow2 "$work/work.qcow2" "$out/guest.qcow2"
+sample_disk
 rm -f "$work/work.qcow2" "$work/out.raw" "$work/cidata.iso" "$work/payload.iso"
 mv "$payload/npm" "$work/report-locks"
 rm -rf "$payload"
@@ -241,13 +266,17 @@ if [[ ${DEFER_GUEST_IMAGE_REPORTS:-0} != 1 ]]; then
   bash "$here/reports.sh" "$repo" "$work" "$out"
 fi
 
+sample_disk
 built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 jq -n --arg builtAt "$built_at" --arg sha256 "$image_sha" --argjson bytes "$bytes" \
+  --argjson provisionSeconds "$provision_seconds" --argjson diskStart "$disk_start" --argjson diskPeak "$disk_peak" \
   --arg key "admission-guest-$(date -u +%Y%m%d)-${image_sha:0:12}.qcow2" \
   --arg inputsLockSha256 "$(sha256sum "$lockfile" | cut -d' ' -f1)" \
   --arg qemu "$(qemu-system-x86_64 --version | head -1)" --argjson info "$info" \
   --slurpfile resolved "$evidence/inputs.lock.resolved.json" --arg extraLockSha "$extra_lock_sha" \
   '{ builtAt: $builtAt, extraLockSha: (if $extraLockSha == "" then null else $extraLockSha end), sha256: $sha256, bytes: $bytes, key: $key, inputsLockSha256: $inputsLockSha256,
      dockerBranch: $resolved[0].docker.branch, aptSnapshot: $resolved[0].apt.snapshot, npmLocks: $resolved[0].npmLocks,
-     hostQemu: $qemu, virtualSize: $info."virtual-size" }' > "$evidence/build.json"
+     hostQemu: $qemu, virtualSize: $info."virtual-size",
+     measurements: { provisionSeconds: $provisionSeconds, diskUsedStartBytes: $diskStart, diskUsedPeakBytes: $diskPeak } }' \
+  > "$evidence/build.json"
 cat "$evidence/build.json"

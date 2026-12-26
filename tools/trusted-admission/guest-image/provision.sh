@@ -238,6 +238,48 @@ f05_root=/opt/gogo/f05
 models_dir="$f05_root/models/$F05_MODELS_SHA256"
 [[ $(sha256sum "$payload/models.json" | cut -d' ' -f1) == "$F05_MODELS_SHA256" ]] || { echo 'payload models.json is not the locked manifest'; exit 1; }
 [[ ! -e $f05_root ]] || { echo "$f05_root already exists"; exit 1; }
+# Every member is checked before root extracts anything: exactly the directories and regular files the manifest names
+# (hub layout of fetch_models.py plus the cache stamp), each once and at its manifest size. A hard link, symlink, device,
+# FIFO, sparse or other special member, an unexpected or duplicate path, or a missing one refuses the archive.
+python3 -I -B - "$payload/models.json" "$payload/f05-models.tar" <<'PY'
+import json, sys, tarfile
+
+manifest, archive = sys.argv[1], sys.argv[2]
+doc = json.load(open(manifest, "rb"))
+dirs, files = {".", "hub"}, {"f05-models.sha256": 64}
+for repo in doc["repos"]:
+    base = "hub/models--" + repo["repo"].replace("/", "--")
+    snapshot = base + "/snapshots/" + repo["revision"]
+    dirs.update({base, base + "/refs", base + "/snapshots", snapshot})
+    files[base + "/refs/main"] = len(repo["revision"])
+    for entry in repo["files"]:
+        path = snapshot + "/" + entry["path"]
+        parts = path.split("/")
+        dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
+        files[path] = entry["size"]
+if dirs & set(files):
+    sys.exit("model archive: the manifest names one path as a file and a directory")
+seen = set()
+with tarfile.open(archive, "r:") as tar:
+    for member in tar:
+        name = member.name[2:] if member.name.startswith("./") else member.name
+        name = name.rstrip("/") or "."
+        if name in seen:
+            sys.exit(f"model archive: duplicate member {name!r}")
+        seen.add(name)
+        if name in files:
+            if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or member.size != files[name]:
+                sys.exit(f"model archive: {name!r} is not a regular file of its manifest size")
+        elif name in dirs:
+            if member.type != tarfile.DIRTYPE:
+                sys.exit(f"model archive: {name!r} is not a directory")
+        else:
+            sys.exit(f"model archive: {name!r} is not named by the manifest")
+missing = sorted(((dirs - {"."}) | set(files)) - seen)
+if missing:
+    sys.exit(f"model archive: missing {missing[0]!r}")
+print(f"model archive: {len(seen)} members match the manifest")
+PY
 install -d -m 0755 "$f05_root/models" "$f05_root/licenses"
 mkdir -m 0700 "$models_dir.partial"
 tar -xf "$payload/f05-models.tar" -C "$models_dir.partial" --no-same-owner --no-same-permissions

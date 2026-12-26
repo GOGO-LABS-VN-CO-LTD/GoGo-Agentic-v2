@@ -187,7 +187,9 @@ if [[ "$command" == down && -n "$out" ]]; then
   run=$(cd "$out" && pwd)
   dump_logs "$run"
   compose "$run" logs --no-color > "$run/compose.log" 2>&1 || true
-  compose "$run" down --volumes --timeout 20 > "$run/compose-down.log" 2>&1
+  # A failed teardown fails the command (#580): containers, volumes or the network may be left behind.
+  compose "$run" down --volumes --timeout 20 > "$run/compose-down.log" 2>&1 ||
+    { tail -n 40 "$run/compose-down.log" >&2; echo "F05 down: compose down --volumes failed for $run" >&2; exit 1; }
   echo "F05 down: $run"
   exit 0
 fi
@@ -208,7 +210,18 @@ if [[ "$command" == run && -n "$out" && -n "${3:-}" ]]; then
   "$0" models "$3" >&2
   run="$root/$(date -u +%Y%m%dT%H%M%SZ)-$$"
   "$0" pki "$run" >&2
-  trap '"$0" down "$run" >&2 || echo "F05 run: compose down failed" >&2' EXIT
+  # The stack is torn down on every exit; a failed teardown turns a passing lane into a failure (#580).
+  # shellcheck disable=SC2329 # invoked by the EXIT trap
+  teardown() {
+    local status=$?
+    trap - EXIT
+    if ! "$0" down "$run" >&2; then
+      echo "F05 run: compose down failed" >&2
+      (( status != 0 )) || status=1
+    fi
+    exit "$status"
+  }
+  trap teardown EXIT
   "$0" up "$run" "$build/images.env" "$3" >&2
   cd "$repo"
   V2_PG_IT=1 V2_COGNEE_IT=1 F05_RUN_DIR="$run" F05_BUILD_DIR="$build" node --import tsx --test --test-reporter=tap \
@@ -221,10 +234,24 @@ out=$(cd "$out" && pwd)
 run_id=$(date -u +%Y%m%dT%H%M%SZ)-$$
 log="$out/build-$run_id.log"
 
+# Nothing resolves remotely (#580). --pull=false does not stop BuildKit from fetching a FROM base that is missing,
+# and --network=none covers RUN only, so both bases must already be local with their pinned digest before either
+# build starts, and the build runs on the engine's own builder (driver docker, the local image store), never on a
+# selected docker-container or remote builder.
+bases=$(sed -n 's/^FROM \([^ ]*@sha256:[0-9a-f]\{64\}\)\( AS [a-z][a-z0-9_-]*\)\{0,1\} *$/\1/p' "$here/Dockerfile")
+[[ $(wc -l <<< "$bases") -eq 2 ]] || { echo "F05 build: expected 2 digest-pinned FROM bases" >&2; exit 1; }
+while read -r ref; do
+  local_digest "$ref" || { echo "F05 build: base $ref is not local with its pinned digest (run pull when connected)" >&2; exit 1; }
+done <<< "$bases"
+# The engine's own builder carries the name of the active context (default when DOCKER_HOST is set, as in the guest).
+builder=$(docker context show)
+[[ $builder =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "F05 build: no active Docker context" >&2; exit 1; }
+driver=$(docker buildx inspect "$builder" 2>/dev/null | sed -n 's/^Driver: *//p' | head -n 1)
+[[ $driver == docker ]] || { echo "F05 build: builder $builder does not use the local docker driver (${driver:-none})" >&2; exit 1; }
 for target in gate collector; do
   # No cache (#580): every verifier stage runs again and prints its evidence line; a cached step would print none.
-  docker build --pull=false --network=none --no-cache --target "$target" --tag "gogo-f05-$target:$run_id" \
-    --iidfile "$out/$target.iid" --progress=plain "$here" >> "$log" 2>&1 ||
+  docker buildx build --builder "$builder" --load --pull=false --network=none --no-cache --target "$target" \
+    --tag "gogo-f05-$target:$run_id" --iidfile "$out/$target.iid" --progress=plain "$here" >> "$log" 2>&1 ||
     { echo "F05 build failed for $target; last lines of $log:" >&2; tail -n 40 "$log" >&2; exit 1; }
 done
 

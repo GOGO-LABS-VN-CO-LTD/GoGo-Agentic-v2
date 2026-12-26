@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { isScalar, parseDocument, visit } from 'yaml';
 import { z } from 'zod';
 import { digest } from '../contract.ts';
 
@@ -136,18 +137,39 @@ export function dockerfileBases(text: string, file = f05Dockerfile): string[] {
   return bases;
 }
 
-/** #580: every `image:` of the F-05 stack is a digest pin, or one of the two images run-oracle.sh builds locally. */
+// The Compose keys the F-05 stack uses. `include`, top-level extensions and service `extends` would let Compose read an
+// image this check never sees, so they are refused rather than followed.
+const composeService = z.looseObject({ image: z.string(), build: z.unknown().optional() }).refine(service => !('extends' in service),
+  { message: 'extends is refused' });
+const composeFile = z.strictObject({
+  name: z.string().optional(), services: z.record(z.string(), composeService),
+  networks: z.record(z.string(), z.unknown()).optional(), volumes: z.record(z.string(), z.unknown()).optional(),
+});
+
+/**
+ * #580: the image of every F-05 Compose service, read from the parsed YAML (any key quoting or flow style), is a digest
+ * pin or one of the two images run-oracle.sh builds locally. Anchors, aliases, merge keys and explicit tags (Compose
+ * resolves `<<`, `!reset`, `!override`) are refused, so the parsed services are exactly the ones Compose runs.
+ */
 export function composeImages(text: string, file = f05Compose): string[] {
+  const document = parseDocument(text, { uniqueKeys: true, merge: false });
+  const [problem] = [...document.errors, ...document.warnings];
+  if (problem) throw new Error(`${file} is not plain YAML: ${problem.message.split('\n')[0] ?? ''}`);
+  visit(document, {
+    Alias: () => { throw new Error(`${file} uses a YAML alias`); },
+    Node: (_key, node) => { if (node.anchor || node.tag) throw new Error(`${file} uses a YAML anchor or tag`); },
+    Pair: (_key, pair) => { if (!isScalar(pair.key) || pair.key.value === '<<') throw new Error(`${file} uses a YAML merge key or a complex key`); },
+  });
+  const parsed = composeFile.safeParse(document.toJS());
+  if (!parsed.success) throw new Error(`${file} is not the F-05 Compose shape: ${parsed.error.issues.map(issue => `${issue.path.join('.')} ${issue.message}`).join('; ')}`);
   const images: string[] = [];
-  for (const [index, line] of text.split('\n').entries()) {
-    if (!/^\s*image\s*:/.test(line)) {
-      if (/\bimage\s*:/.test(line.replace(/#.*$/, ''))) throw new Error(`${file}:${index + 1} names an image outside a plain image: line`);
-      continue;
-    }
-    const value = /^\s+image: (\S+)$/.exec(line.trimEnd())?.[1];
-    if (value && f05LocalImages.has(value)) continue;
-    if (!value || !imageRef.safeParse(value).success) throw new Error(`${file}:${index + 1} image is not a digest pin`);
-    images.push(value);
+  for (const [name, service] of Object.entries(parsed.data.services)) {
+    const local = f05LocalImages.has(service.image);
+    if (!local && service.build !== undefined) throw new Error(`${file} services.${name} builds an image that is not built locally`);
+    if (local && service.build === undefined) throw new Error(`${file} services.${name} names a local image without building it`);
+    if (local) continue;
+    if (!imageRef.safeParse(service.image).success) throw new Error(`${file} services.${name}.image is not a digest pin`);
+    images.push(service.image);
   }
   return images;
 }

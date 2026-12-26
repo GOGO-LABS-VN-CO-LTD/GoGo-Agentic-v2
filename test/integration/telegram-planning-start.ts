@@ -508,11 +508,12 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   await assert.rejects(start(loser), denied('claimed_planning_started'));
   assert.deepEqual(await ledger(), after);
 
-  // tgp1b-3c.md Q1: three critic slots of the winner's attempt as claimed Claude CLI turns, dispatched by the launcher
-  // supervisor (one spawn per start, the session bound in the winning transaction). Three slots, one window call each, 0 micros.
+  // tgp1b-3c.md Q1: critic slots of the winner's attempt as claimed Claude CLI turns, dispatched by the launcher supervisor
+  // (one spawn per start, the session bound in the winning transaction). Four slots (three dispatched, one refused under a
+  // revoked authorization), one window call each, 0 micros.
   await telegramPlanningCliDispatchCases({ admin, race, claims, worker, workerBroker, binding, policy, planning: attempts, decrypt: commissioned.decrypt,
     live: { goal: winner.goal, receipt: winner.receipt, claimRef: winner.claimRef, turn: winner.turn } });
-  const afterCritique = { ...after, calls: after.calls + 3 };
+  const afterCritique = { ...after, calls: after.calls + 4 };
   assert.deepEqual(await ledger(), afterCritique);
 
   // Revocation versus start (run by the claim cases after the second attempt's grant is revoked): the second Goal's

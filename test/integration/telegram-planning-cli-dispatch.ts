@@ -50,7 +50,7 @@ import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
 const denied = (code: string) => (error: unknown) => error instanceof Error && error.message === code;
 
-// TGP-P1b (#574, tgp1b-3c.md Q1, tgp1b-step3-review F-01..F-06) against real roles: three critic slots of the winner's
+// TGP-P1b (#574, tgp1b-3c.md Q1, tgp1b-step3-review F-01..F-06) against real roles: four critic slots of the winner's
 // attempt, each a claimed turn on the pinned Claude CLI route, prepared and started by the worker (one call, 0 OpenRouter
 // micros, on the same G3 window) and dispatched by the launcher supervisor.
 // * lost ACK: two concurrent IPC requests and a replay spawn one session; the worker never sees the answer, a differing
@@ -60,7 +60,7 @@ const denied = (code: string) => (error: unknown) => error instanceof Error && e
 //   supervisor's restart reports it ambiguous, nothing is released, nothing respawns.
 // * answered: runClaimedCritique starts, dispatches over the socket and completes with the review, which a replay returns.
 // The worker, the planner adapter and the verifier cannot reach the CLI entry; the API-only writers refuse a CLI turn.
-// Commits three critic starts (window calls +3); the held start keeps its reservation.
+// Commits four critic starts (window calls +4); the held and the refused revoked start keep their reservations.
 export async function telegramPlanningCliDispatchCases(input: {
   admin: ConnectionPool; race?: ConnectionPool | undefined; claims: TelegramPlanningClaims; worker: TenantContext;
   workerBroker: PrincipalBroker<unknown>;
@@ -260,7 +260,8 @@ export async function telegramPlanningCliDispatchCases(input: {
 
   // The sealed handoff carrying exactly these critique requests, recorded by the worker through the 0125 writer (the
   // planner turn was authored by the start cases). Its candidate revision is the fenced create head's + 1.
-  const requests = ['lost-ack', 'held', 'answered'].map(tag => sha256(`tgp-critique-request-${tag}`));
+  // The fourth slot is the fresh pending start the revoked authorization refuses (tgp1b-revoke-cas-design.md, CAS first).
+  const requests = ['lost-ack', 'held', 'answered', 'revoked'].map(tag => sha256(`tgp-critique-request-${tag}`));
   const headRevision = z.coerce.number().parse((await one('SELECT revision FROM v2.goal_heads WHERE scope_id = $1 AND goal_id = $2',
     [scope, live.goal.goalId]))?.revision);
   const candidate = { revision: headRevision + 1, path: { scope: live.goal.scope, goalId: live.goal.goalId, planId: live.claimRef.planId } };
@@ -378,7 +379,7 @@ export async function telegramPlanningCliDispatchCases(input: {
     assert.equal(critic.invocation.route, 'claude_cli');
     assert.equal((await turns.prepare(critic)).kind, 'prepared');
   }
-  const [lostTurn, heldTurn, answeredTurn] = critics as [ClaimedTurn, ClaimedTurn, ClaimedTurn];
+  const [lostTurn, heldTurn, answeredTurn, revokedTurn] = critics as [ClaimedTurn, ClaimedTurn, ClaimedTurn, ClaimedTurn];
   const invocations = critics.map(critic => critic.invocation.invocationId);
 
   // One call debit each, 0 OpenRouter micros, on the route's G3 window.
@@ -529,9 +530,11 @@ export async function telegramPlanningCliDispatchCases(input: {
     assert.equal(await revokeAfter, true);
     assert.equal(sessions.length, 2);
     assert.deepEqual(await supervisor.dispatch(heldTurn, heldStart.leaseId, 'Critique'), { kind: 'refused' });
-    const answeredStart = await startClaimedPlanningTurn(startInput(answeredTurn));
-    assert.deepEqual(await supervisor.dispatch(answeredTurn, answeredStart.leaseId, 'Critique'), { kind: 'refused' });
-    assert.deepEqual([sessions.length, await cliSessions(heldTurn), await cliSessions(answeredTurn), await startState(answeredTurn)],
+    // Its own slot: a refused pending start stays pending while its lease runs and then settles absent, so the answered
+    // turn below is never used for this (its settle-before-start would find it in progress).
+    const revokedStart = await startClaimedPlanningTurn(startInput(revokedTurn));
+    assert.deepEqual(await supervisor.dispatch(revokedTurn, revokedStart.leaseId, 'Critique'), { kind: 'refused' });
+    assert.deepEqual([sessions.length, await cliSessions(heldTurn), await cliSessions(revokedTurn), await startState(revokedTurn)],
       [2, 1, 0, 'pending']);
     assert.equal(await superuser(`UPDATE v2.telegram_planning_input_authorizations SET revoked_at = NULL
       WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)`, authorization), 1);
@@ -595,14 +598,7 @@ export async function telegramPlanningCliDispatchCases(input: {
     // F-01: the answered turn through runClaimedCritique: start, IPC dispatch, sealed observation, verified settlement,
     // the review returned; a replay returns the same review from storage without dispatching.
     let dispatched = 0;
-    // The answered turn's start was committed above (the fresh pending start the revoked authorization refused); this
-    // run uses it once, and its replay is served from storage before any start.
-    let prestarted: typeof answeredStart | undefined = answeredStart;
-    const ports = { start: (startArgs: ClaimedStart) => {
-      const once = prestarted;
-      prestarted = undefined;
-      return once && startArgs.turn.turnId === answeredTurn.turnId ? Promise.resolve(once) : startClaimedPlanningTurn(startArgs);
-    }, store: store(answeredTurn),
+    const ports = { start: startClaimedPlanningTurn, store: store(answeredTurn),
       dispatch: (turn: ClaimedTurn, leaseId: string, prompt: string, signal: AbortSignal) => { dispatched += 1; return client(turn, leaseId, prompt, signal); } };
     const critique = await runClaimedCritique(startInput(answeredTurn), ports, 'Critique');
     assert.equal(critique.kind, 'critiqued');
@@ -625,8 +621,9 @@ export async function telegramPlanningCliDispatchCases(input: {
       WHERE scope_id = $1 AND invocation_id = ANY($2) AND kind = 'settlement' GROUP BY invocation_id ORDER BY invocation_id`,
     [scope, invocations]))).rows, [lostTurn, answeredTurn].map(turn => turn.invocation.invocationId).sort()
       .map(invocation_id => ({ invocation_id, n: 1 })));
-    assert.deepEqual(await window(), { calls: before.calls + 3, micros: before.micros });
-    // Three critic starts consumed window calls and two settled: the candidate's bindings are unchanged.
+    // Four critic starts, one window call each (the revoked slot's start stays pending, never dispatched).
+    assert.deepEqual(await window(), { calls: before.calls + 4, micros: before.micros });
+    // Four critic starts consumed window calls and two settled: the candidate's bindings are unchanged.
     assert.deepEqual(digestsOf(await resolveAs('planning')), digestsOf(resolved));
   } finally {
     release();

@@ -522,7 +522,8 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   closeUnadmitted?: (approvalId: string, planDigest: string, phase: () => Promise<unknown>,
     projectApproval: () => Promise<void>) => Promise<void>,
   authority?: { finding: 'A-02' | 'A-03' | 'A-05' | 'A-06'; control: ConnectionBroker; workerBroker: ConnectionBroker; worker: TenantContext; owner: TenantContext; grant: DirectGrant },
-  reissue?: (request: z.infer<typeof ExecutionRequestSchema>, approvalId: string, planDigest: string, logicalRunId: string) => Promise<void>) {
+  reissue?: (request: z.infer<typeof ExecutionRequestSchema>, approvalId: string, planDigest: string, logicalRunId: string) => Promise<void>,
+  renewalGateClosed: <T>(work: () => Promise<T>) => Promise<T> = work => work()) {
   const { privateKey: ownerKey } = ownerKeys;
   const result = await cli('prepare');
   const prepared = receipt.parse(result);
@@ -1461,11 +1462,12 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     await assert.rejects(submit({ ...repository, nonce: claims.nonce }), /BLOCKED renewal_nonce_reused/u);
     assert.equal((await query('SELECT 1 FROM v2.grants WHERE scope_id=$1 AND grant_id=$2',
       [scopeId, repository.successorGrantRef.grantId])).rowCount, 0);
-    const contenders = await Promise.allSettled([
+    // Close the gate once, before either contender starts, so both race with it closed.
+    const contenders = await renewalGateClosed(() => Promise.allSettled([
       submit(repository),
       submit({ ...repository, nonce: 'competing-nonce', commandId: 'competing-command',
         successorGrantRef: { ...repository.successorGrantRef, grantId: 'competing-successor' } }),
-    ]);
+    ]));
     assert.equal(contenders.filter(result => result.status === 'fulfilled').length, 1);
     await assert.rejects(claim(), /BLOCKED use\/agent/u);
     if (expiredCheckpoint) await assert.rejects(resume(expiredCheckpoint, 'resume-without-agent'), /BLOCKED use\/agent/u);
@@ -1917,6 +1919,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       }
     }
     const admissionModelTrace = join(tenantRoot, 'admission-model-calls.log');
+    let admissionGate: string | undefined;
     if (admission) {
       const runtimeHome = await realpath(ownerDirectory);
       const profile = join(runtimeHome, '.colima', 'g5rt');
@@ -1927,6 +1930,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       const { openrouter, artifact } = await pilotAdmissionKeys(runtimeHome);
       const colima = join(runtimeHome, 'mountinfo');
       await writeFile(gate, 'open', { mode: 0o644 });
+      admissionGate = gate;
       await writeFile(join(profile, 'docker.sock'), '', { mode: 0o600 });
       await writeFile(colima, "#!/bin/sh\nprintf '%s\\n' '1 - ext4' '2 - tmpfs'\n", { mode: 0o700 });
       Object.assign(env, {
@@ -1945,7 +1949,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
     }
     let activePlannerProcess: ReturnType<typeof exec>['child'] | undefined;
     let lostAckWatch: ReturnType<typeof watchLostAck> | undefined;
-    const invokeObserved = async (signal: AbortSignal, extraPreload: string[], extraEnv: NodeJS.ProcessEnv,
+    const invokeObservedVerb = async (signal: AbortSignal, extraPreload: string[], extraEnv: NodeJS.ProcessEnv,
       observe: ReturnType<typeof closeExitProbe>['observe'] | undefined, verb: string, ...args: string[]) => {
       const workerProof = extraEnv.G5_TEST_CANCEL_WORKER_PROOF;
       const callerConfig = workerProof ? await files.file('worker-cancel-config.json', JSON.stringify({
@@ -1970,6 +1974,37 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       const result = await child;
       return JSON.parse(result.stdout) as unknown;
     };
+    // Operators keep the planning gate closed. Every committed-run renewal in these cases runs with it closed, through
+    // the production gate file for admission cases and the fixture switch otherwise. A renewal launches only after the
+    // `closed` write has finished; renewals that overlap share one window, and the last one out restores `open`.
+    let gateWrites: Promise<void> = Promise.resolve();
+    const writeGate = (state: 'open' | 'closed') => {
+      const gate = admissionGate;
+      const write = gateWrites.then(() => gate ? writeFile(gate, state) : undefined);
+      gateWrites = write.catch(() => undefined);
+      return write;
+    };
+    let renewalWindow: { holders: number; closed: Promise<void> } | undefined;
+    const withRenewalGateClosed = async <T>(work: () => Promise<T>): Promise<T> => {
+      const window = renewalWindow ??= { holders: 0, closed: writeGate('closed') };
+      let held = false;
+      try {
+        window.holders++;
+        held = true;
+        await window.closed;
+        return await work();
+      } finally {
+        if (held && --window.holders === 0) {
+          if (renewalWindow === window) renewalWindow = undefined;
+          await writeGate('open');
+        }
+      }
+    };
+    const invokeObserved = async (signal: AbortSignal, extraPreload: string[], extraEnv: NodeJS.ProcessEnv,
+      observe: ReturnType<typeof closeExitProbe>['observe'] | undefined, verb: string, ...args: string[]) =>
+      verb === 'renew' ? withRenewalGateClosed(() => invokeObservedVerb(signal, extraPreload,
+        { ...extraEnv, G5_TEST_PLANNER_CLOSED: '1' }, observe, verb, ...args))
+        : invokeObservedVerb(signal, extraPreload, extraEnv, observe, verb, ...args);
     const invokeWithSignal = (signal: AbortSignal, extraPreload: string[], extraEnv: NodeJS.ProcessEnv,
       verb: string, ...args: string[]) => invokeObserved(signal, extraPreload, extraEnv, undefined, verb, ...args);
     const invoke = invokeWithSignal.bind(null, t.signal);
@@ -2966,7 +3001,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             });
             assert.equal((await handle.describe()).runId, before.runId);
           } finally { await Promise.all([connection.close(), recovery.end()]); }
-        } : undefined);
+        } : undefined, withRenewalGateClosed);
         return;
       }
       if (production) {

@@ -2333,6 +2333,15 @@ void test('#379 an Owner-signed renewal under a new ID passes the ledger check a
   assert.deepEqual([pilot.ledgerLookups(), pilot.authorizations()], [lookups + 1, allows + 1]);
 });
 
+void test('renewal without a renewal resolver fails closed and never falls back to the planning resolver', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+  const head = pilot.renewalHead();
+  await assert.rejects(pilot.renewAgainstLedger(claims, { withoutRenewalAuthority: true }), blocked('renewal_authority_unavailable'));
+  assert.equal(pilot.planningReads(), 0);
+  assert.deepEqual(pilot.renewalHead(), head);
+});
+
 void test('#379 renew waits its turn behind another grant mutation of the same Goal', async t => {
   const pilot = fixture(t, 'ordered');
   const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));

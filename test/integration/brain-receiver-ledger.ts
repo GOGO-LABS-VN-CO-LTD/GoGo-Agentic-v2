@@ -1,14 +1,39 @@
 // #576 B1 / ADR 0006 option (a): migration 0111 catalog, privilege and uniqueness oracle on a real PostgreSQL 17.
-// Runs only in the integration-cognee lane (`npm run test:cognee:it`); the issuance-chain races, both revoke orders,
-// restart replay and the end-to-end R/A/E/U counts belong to test/integration/brain-f05-cognee.test.ts (B1 remaining).
+// Folded into the F-05 suite (brain-f05-cognee.test.ts, 4b design B2/B3): registerLedgerCases adds five direct cases
+// to that suite, so the slot gate counts them and a lost ledger file fails qualification. They run as one serial
+// phase on their own PostgreSQL 17 container, torn down inside the last case, before the F-05 chain opens its pools.
+// The issuance-chain races, revoke orders, restart replay and end-to-end R/A/E/U counts are the F-05 cells.
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import type { TestContext } from 'node:test';
 import { withConnection } from '../../src/persistence/postgres.ts';
-import type { Sql } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { bootstrap } from './pg-fixture.ts';
 import { persistencePools, startPersistenceFixture } from './postgres-persistence-fixture.ts';
 
-const optedIn = process.env.V2_PG_IT === '1';
+/** Fixture ownership for one phase: closers run in reverse on `close`, every failure surfaces, a second close is a no-op. */
+export class PhaseScope {
+  #closers: (() => unknown)[] = [];
+  #closed: Promise<void> | undefined;
+  /** True once `close` has started: its outcome was already reported to whoever called it. */
+  get closing() { return this.#closed !== undefined; }
+  after(close: () => unknown) {
+    if (this.#closed) throw new Error('phase scope already closed');
+    this.#closers.push(close);
+  }
+  close(): Promise<void> {
+    this.#closed ??= (async () => {
+      const failures: unknown[] = [];
+      for (const close of this.#closers.reverse()) {
+        try { await close(); }
+        catch (error) { failures.push(error); }
+      }
+      this.#closers = [];
+      if (failures.length) throw new AggregateError(failures, 'phase fixture teardown failed');
+    })();
+    return this.#closed;
+  }
+}
+
 const path = ['search_path=pg_catalog, v2, pg_temp'];
 // name, owner, security definer, executable by receiver, executable by gate, executable by ingress.
 const functions = [
@@ -56,22 +81,42 @@ async function catalog(sql: Sql) {
   }
 }
 
-void test('Brain receiver ledger (migration 0111)', {
-  skip: optedIn ? false : 'Set V2_PG_IT=1 or run npm run test:cognee:it',
-  timeout: 10 * 60_000,
-}, async t => {
-  const fixture = await startPersistenceFixture(t);
-  const { pool } = await persistencePools(t, fixture);
-  const admin = pool();
-  const receiver = pool('test', 'brain_receiver');
-  const gate = pool('test', 'brain_gate');
-  await bootstrap(admin);
+/**
+ * The five 0111 cases as direct cases of the caller's suite `t` (the F-05 suite; it runs only with V2_COGNEE_IT=1, so
+ * none of these can skip). The PostgreSQL container and its three pools (admin, receiver, gate; plus the transient
+ * version probe) live only in this phase: the last case closes them and fails when teardown fails.
+ */
+export async function registerLedgerCases(t: TestContext) {
+  const scope = new PhaseScope();
+  let pools: { admin: ConnectionPool; receiver: ConnectionPool; gate: ConnectionPool } | undefined;
+  const opened = () => {
+    assert.ok(pools, 'the ledger fixture opened in the first 0111 case');
+    return pools;
+  };
+  try {
+    await registerCases(t, scope, async probe => {
+      const fixture = await startPersistenceFixture(scope);
+      const { pool } = await persistencePools(probe, fixture);
+      const admin = pool();
+      await bootstrap(admin);
+      pools = { admin, receiver: pool('test', 'brain_receiver'), gate: pool('test', 'brain_gate') };
+    }, opened);
+  } finally {
+    // The last case always runs (a failed sibling never aborts it) and owns teardown and its failure. This closes only
+    // when registration itself threw before that case started teardown.
+    if (!scope.closing) await scope.close();
+  }
+}
 
-  await t.test('B1 0111 functions and ledger tables expose only the intended login boundary', async () => {
-    await withConnection(admin, catalog);
+async function registerCases(t: TestContext, scope: PhaseScope, open: (probe: TestContext) => Promise<void>,
+  opened: () => { admin: ConnectionPool; receiver: ConnectionPool; gate: ConnectionPool }) {
+  await t.test('B1 0111 functions and ledger tables expose only the intended login boundary', async probe => {
+    await open(probe);
+    await withConnection(opened().admin, catalog);
   });
 
   await t.test('B1 0111 stored proof columns are v2.brain_read_head field by field and A reads them as fields', async () => {
+    const { admin } = opened();
     await withConnection(admin, async sql => {
       const typeOf = `SELECT a.attname::text AS name, format_type(a.atttypid, a.atttypmod) AS type FROM pg_attribute a
         WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attname = ANY($2) ORDER BY a.attnum`;
@@ -91,7 +136,7 @@ void test('Brain receiver ledger (migration 0111)', {
   });
 
   await t.test('B1 0111 definer lookups resolve the receiver and gate service environments', async () => {
-    await withConnection(admin, async sql => {
+    await withConnection(opened().admin, async sql => {
       const { rows: [row] } = await sql.query(`SELECT pg_get_functiondef('v2.brain_issuance_environment()'::regprocedure) AS body,
         pg_get_userbyid(p.proowner) AS owner FROM pg_proc p WHERE p.oid = 'v2.brain_issuance_environment()'::regprocedure`);
       for (const role of ['v2_brain_broker', 'v2_brain_ingress', 'v2_brain_receiver', 'v2_brain_gate']) {
@@ -102,7 +147,7 @@ void test('Brain receiver ledger (migration 0111)', {
   });
 
   await t.test('B1 0111 handle and dispatch uniqueness are two independent constraints', async () => {
-    await withConnection(admin, async sql => {
+    await withConnection(opened().admin, async sql => {
       const { rows } = await sql.query(`SELECT conrelid::regclass::text AS relation, pg_get_constraintdef(oid) AS definition
         FROM pg_constraint WHERE contype IN ('u','p','f') AND conrelid = ANY(ARRAY['v2.brain_receiver_reservations'::regclass,
           'v2.brain_admission_spends'::regclass,'v2.brain_execution_receipts'::regclass]) ORDER BY 1, 2`);
@@ -122,21 +167,30 @@ void test('Brain receiver ledger (migration 0111)', {
   });
 
   await t.test('B1 0111 service logins cannot write the ledger or call the other side', async () => {
-    await withConnection(receiver, async sql => {
-      await assert.rejects(sql.query('SELECT reservation_id FROM v2.brain_receiver_reservations'), { code: '42501' });
-      await assert.rejects(sql.query('SELECT * FROM v2.spend_brain_admission(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)'),
-        { code: '42501' });
-      // Not provisioned in v2.brain_read_service_logins: the definer refuses before any lock or write.
-      const { rows } = await sql.query(`SELECT * FROM v2.reserve_brain_receiver(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
-        NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)`);
-      assert.deepEqual(rows, []);
-    });
-    await withConnection(gate, async sql => {
-      await assert.rejects(sql.query('INSERT INTO v2.brain_admission_spends DEFAULT VALUES'), { code: '42501' });
-      await assert.rejects(sql.query(`SELECT * FROM v2.reserve_brain_receiver(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
-        NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)`), { code: '42501' });
-      assert.deepEqual((await sql.query('SELECT * FROM v2.witness_brain_admission(gen_random_uuid(), repeat(\'0\',64))')).rows,
-        [{ witness_brain_admission: null }]);
-    });
+    try {
+      await serviceLogins(opened());
+    } finally {
+      // The phase ends here: its container and pools close before the F-05 chain opens its own; a failure fails this case.
+      await scope.close();
+    }
   });
-});
+}
+
+async function serviceLogins({ receiver, gate }: { receiver: ConnectionPool; gate: ConnectionPool }) {
+  await withConnection(receiver, async sql => {
+    await assert.rejects(sql.query('SELECT reservation_id FROM v2.brain_receiver_reservations'), { code: '42501' });
+    await assert.rejects(sql.query('SELECT * FROM v2.spend_brain_admission(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)'),
+      { code: '42501' });
+    // Not provisioned in v2.brain_read_service_logins: the definer refuses before any lock or write.
+    const { rows } = await sql.query(`SELECT * FROM v2.reserve_brain_receiver(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
+      NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)`);
+    assert.deepEqual(rows, []);
+  });
+  await withConnection(gate, async sql => {
+    await assert.rejects(sql.query('INSERT INTO v2.brain_admission_spends DEFAULT VALUES'), { code: '42501' });
+    await assert.rejects(sql.query(`SELECT * FROM v2.reserve_brain_receiver(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
+      NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)`), { code: '42501' });
+    assert.deepEqual((await sql.query('SELECT * FROM v2.witness_brain_admission(gen_random_uuid(), repeat(\'0\',64))')).rows,
+      [{ witness_brain_admission: null }]);
+  });
+}

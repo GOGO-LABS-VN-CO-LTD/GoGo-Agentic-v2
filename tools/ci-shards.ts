@@ -210,14 +210,15 @@ export const integrationShards = [
   },
   {
     // #576 B1 F-05 Cognee oracle on the real stack (deploy/cognee/f05/run-oracle.sh: pinned gate image, PostgreSQL,
-    // mTLS front). Minimum = direct cases of the named oracle suite (probe 14, run 51860761118: 21). The receiver
-    // ledger suite runs in the same TAP stream and must pass (# fail 0) but is not the counted suite.
+    // mTLS front). Minimum = direct cases of the named oracle suite: 21 F-05 cases (probe 14, run 51860761118) + the
+    // 5 migration-0111 ledger cases folded into it (brain-receiver-ledger.ts registerLedgerCases) = 26. The 4b design
+    // (night/brainb1-guest-4b-design.md B3) targets 33 with seven real-worker cases; those are not in the suite yet.
     name: 'integration-cognee',
     kind: 'temporal',
     gate: temporalGate,
     script: 'test:cognee:it',
     title: 'B1 F-05 Cognee oracle: native auth, SNI and registration on the real stack',
-    minimum: 21,
+    minimum: 26,
   },
   {
     name: 'integration-launcher',

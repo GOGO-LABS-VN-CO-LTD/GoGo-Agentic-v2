@@ -210,7 +210,7 @@ const fileLabels = {
   'integration-temporal-workflow': ['workflow.test.ts'],
   'integration-temporal-brain': ['brain.test.ts'],
   'integration-temporal-br20': ['br20-stock.test.ts'],
-  'integration-cognee': ['brain-f05-cognee.test.ts', 'brain-receiver-ledger.test.ts'],
+  'integration-cognee': ['brain-f05-cognee.test.ts', 'brain-receiver-ledger.ts', 'postgres-persistence-fixture.ts'],
   'integration-launcher': ['launcher.test.ts'],
   'integration-g5-stop': ['execution-stop.test.ts'],
   'integration-g5-workspace': ['workspace-leases.test.ts'],

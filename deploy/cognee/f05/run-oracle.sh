@@ -168,8 +168,9 @@ if [[ "$command" == run && -n "$out" && -n "${3:-}" ]]; then
   trap '"$0" down "$run" >&2 || echo "F05 run: compose down failed" >&2' EXIT
   "$0" up "$run" "$build/images.env" "$3" >&2
   cd "$repo"
-  V2_PG_IT=1 V2_COGNEE_IT=1 F05_RUN_DIR="$run" F05_BUILD_DIR="$build" node --import tsx --test --test-reporter=tap \
-    --test-concurrency=1 test/integration/brain-receiver-ledger.test.ts test/integration/brain-f05-cognee.test.ts
+  # One top-level suite: the 0111 ledger cases are direct cases of the F-05 suite (brain-receiver-ledger.ts).
+  V2_COGNEE_IT=1 F05_RUN_DIR="$run" F05_BUILD_DIR="$build" node --import tsx --test --test-reporter=tap \
+    --test-concurrency=1 test/integration/brain-f05-cognee.test.ts
   exit 0
 fi
 [[ "$command" == build && -n "$out" ]] || { echo "$usage" >&2; exit 2; }

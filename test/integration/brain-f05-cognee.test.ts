@@ -28,8 +28,11 @@
 // D source; the third revoke order (parked after response and citation read, revoke, release -> 1/1/1/0 with a
 // discard) shares the suite's one credential revoke with revoke-first.
 //
+// The migration 0111 ledger cases (brain-receiver-ledger.ts) run first as five direct cases of this suite.
+//
 // Not yet in this suite, with the reason and where each runs:
-// - Real U on a Temporal server, worker and workflow (decision 4, commit 4b): pending the Owner's lane-time decision.
+// - Real U on a Temporal server, worker and workflow (decision 4, commit 4b; night/brainb1-guest-4b-design.md B1-B5):
+//   the seven real-worker cases are not in this suite yet (design points open, see the 4b report).
 // - C->E with the protected read itself after D (a real late read, not only a late receipt): no PG lock separates C
 //   from the Kuzu/LanceDB read; needs an oracle-only pause overlay on a derived image; candidate overlay lane.
 // - Equality at D / token expiry tick, clock step, suspend/resume, deployed-topology route inventory: mini lane
@@ -55,6 +58,7 @@ import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
 import { f05BarrierPool, gateApplication, LockHold, receiverLogin, statementGone, waitFor, withHolds } from './brain-f05-barrier.ts';
 import type { Arrival } from './brain-f05-barrier.ts';
 import { startF05Chain, tapAdmissionTokens } from './brain-f05-chain.ts';
+import { registerLedgerCases } from './brain-receiver-ledger.ts';
 import type { F05Chain } from './brain-f05-chain.ts';
 import { startF05Use } from './brain-f05-use.ts';
 import type { F05Use, RealUse } from './brain-f05-use.ts';
@@ -83,6 +87,9 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
   const runDir = process.env.F05_RUN_DIR;
   const buildDir = process.env.F05_BUILD_DIR;
   assert.ok(runDir && buildDir, 'F05_RUN_DIR and F05_BUILD_DIR are required in the cognee lane');
+  // Phase 1 (4b design B2): the five migration-0111 ledger cases, direct cases of this suite, on their own PostgreSQL
+  // container that the last of them tears down before the stack's pools open.
+  await registerLedgerCases(t);
   const stack: F05Stack = loadF05Stack(runDir);
   await waitF05Ready(stack);
   // The gate's ledger functions exist only once the compose PostgreSQL is provisioned like PG-A.

@@ -306,7 +306,7 @@ export async function telegramPlanningCliDispatchCases(input: {
   // route's dependencies review, four slots, over the evidenceId-sorted export under the challenger slot.
   const critique = claimedCritique({ candidate: claimedCandidate, authority: assembled.authority, claims: assemblyFacts.claims,
     owner: assemblyFacts.owner, settlement: settledSynthesis.usage });
-  const built = await claimedCritiqueRequests(worker, live.goal, reader, critique, assemblyFacts.claims.critique.profile,
+  const built = await claimedCritiqueRequests(worker, live.goal, reader, critique, assemblyFacts.claims,
     new AbortController().signal);
   assert.equal(built.kind, 'ready');
   assert.ok(built.kind === 'ready');

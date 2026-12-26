@@ -24,7 +24,7 @@ type Reader = Pick<ContextCollector, 'use'>;
 // the attempt holds no grant on the intake Brain). Re-export the stored turn's evidence in turn order and require the
 // digest the turn bound before dispatch (a restart that reads other evidence parks, it never re-plans); then build the
 // authority, assemble at the fenced revision and revalidate every citation, all through the same reader.
-export const claimedAssemblyParkCodes = ['claimed_evidence_changed', 'claimed_critique_profile'] as const;
+export const claimedAssemblyParkCodes = ['claimed_evidence_changed', 'claimed_critique_profile', 'claimed_critique_skill_ambiguous'] as const;
 export type ClaimedAssemblyInput = Omit<ClaimedAuthorityInput, 'exported'> & {
   context: TenantContext; reader: Reader; reply: unknown; signal: AbortSignal;
 };
@@ -57,7 +57,8 @@ export function claimedCritique(input: { candidate: PlanCandidate; authority: Pl
   return {
     live: { version: 1, plan, owner: input.owner, membershipEpoch: authority.membershipEpoch, scopeEpoch: authority.scopeEpoch,
       revision: plan.revision, ...digests },
-    // The signed order puts the critique skill first.
+    // The sole signed skill digest (tgp1b-i3a-decisions.md 2); with several, claimedCritiqueRequests parks the commission
+    // as ambiguous before any critic: the signed schema names no critic skill among them.
     policy: { effectiveConfigDigest: authority.effectiveConfigDigest, ownerEnabledCompact: profile === 'compact',
       infrastructure: false, securitySensitive: profile === 'specialist', skillDigest: claims.skillDigests[0]! },
     requirements: authority.requirements, evidence: authority.evidence,
@@ -69,16 +70,23 @@ export function claimedCritique(input: { candidate: PlanCandidate; authority: Pl
 // their canonical digests are what the handoff seals, never the turn-order digest of assembly. The export runs under
 // the challenger slot's disclosure, as PlanCritic's own evidence check does. The signed profile is the minimum review
 // (compact < standard < dependencies < specialist): a riskier plan gets its stricter profile, a plan whose profile is
-// below the signed one parks.
+// below the signed one parks (tgp1b-i3a-decisions.md 1). A signed `dependencies` review computed as `specialist` also
+// parks: the specialist request drops the "uncertain contracts and dependencies" focus the signed profile asks for.
 const profileOrder = ['compact', 'standard', 'dependencies', 'specialist'] as const;
+const meets = (computed: (typeof profileOrder)[number], signed: (typeof profileOrder)[number]) =>
+  profileOrder.indexOf(computed) >= profileOrder.indexOf(signed) && !(signed === 'dependencies' && computed === 'specialist');
 export async function claimedCritiqueRequests(context: TenantContext, goal: GoalPath, reader: Reader,
-  critique: CritiqueAuthority, profile: TelegramPlanningClaims['critique']['profile'], signal: AbortSignal) {
+  critique: CritiqueAuthority, claims: Pick<TelegramPlanningClaims, 'critique' | 'skillDigests'>, signal: AbortSignal) {
+  const { profile } = claims.critique;
+  if (claims.skillDigests.length !== 1 || critique.policy.skillDigest !== claims.skillDigests[0]) {
+    return { kind: 'parked', code: 'claimed_critique_skill_ambiguous' } as const;
+  }
   const { plan } = critique.live;
   const inputs = [...critique.evidence].sort((a, b) => a.ref.evidenceId < b.ref.evidenceId ? -1 : 1);
   const manifestDigest = await reader.use(context, goal, inputs, 'export', signal,
     items => canonicalDigest(provenanceManifest(items)));
   const built = critiqueRequests(plan, critique.policy, critique.requirements, inputs, manifestDigest);
-  if (built.some(request => profileOrder.indexOf(request.profile) < profileOrder.indexOf(profile))) return { kind: 'parked', code: 'claimed_critique_profile' } as const;
+  if (built.some(request => !meets(request.profile, profile))) return { kind: 'parked', code: 'claimed_critique_profile' } as const;
   return { kind: 'ready', requests: built, requestDigests: built.map(request => canonicalDigest(request)) } as const;
 }
 

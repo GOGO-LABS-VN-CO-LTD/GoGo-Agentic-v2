@@ -24,7 +24,7 @@ const controlLifetimeMs = 300_000;
 // The receiver waits this long, at most, for the dispatch's hello and then for the answer (each bounded by D).
 const controlWaitMs = 2_000;
 const controlReplyMs = 2_000;
-// A closed or ambiguous entry is kept this long so a late lookup sees why, then dropped.
+// A closed or ambiguous dispatch keeps a socket-free tombstone this long so a late lookup sees why, then dropped.
 const controlTombstoneMs = 60_000;
 
 const unavailable = () => new BrainIssuanceFailure('unavailable');
@@ -139,12 +139,12 @@ type Entry = {
 
 /** Receiver side: one registry per listener, keyed by dispatch ID. */
 export function createControlRegistry(now: () => number) {
-  const entries = new Map<string, Entry | 'ambiguous'>();
+  const entries = new Map<string, Entry | 'ambiguous' | 'closed'>();
   const watchers = new Map<string, Set<() => void>>();
   const notify = (dispatchId: string) => {
     for (const wake of watchers.get(dispatchId) ?? []) wake();
   };
-  const tombstone = (dispatchId: string, value: Entry | 'ambiguous') => {
+  const tombstone = (dispatchId: string, value: 'ambiguous' | 'closed') => {
     setTimeout(() => {
       if (entries.get(dispatchId) === value) entries.delete(dispatchId);
     }, controlTombstoneMs).unref();
@@ -153,28 +153,48 @@ export function createControlRegistry(now: () => number) {
   async function accept(socket: ControlSocket, peer: string): Promise<void> {
     const lifetime = AbortSignal.timeout(controlLifetimeMs);
     lifetime.addEventListener('abort', () => socket.destroy(), { once: true });
+    // F-07: the listener allows half-open sockets, so the peer ending its write side leaves ours open. Any end, close
+    // or error destroys the socket and keeps only a socket-free tombstone; listeners attach before the first await so
+    // an EOF that arrives with the hello is never missed.
+    let ended = false;
+    const state: { registered?: { dispatchId: string; entry: Entry } } = {};
+    const closed = () => {
+      if (ended) return;
+      ended = true;
+      socket.destroy();
+      if (!state.registered) return;
+      const { dispatchId, entry } = state.registered;
+      entry.alive.abort();
+      if (entries.get(dispatchId) === entry) {
+        entries.set(dispatchId, 'closed');
+        tombstone(dispatchId, 'closed');
+      }
+      notify(dispatchId);
+    };
+    socket.once('end', closed);
+    socket.once('close', closed);
+    socket.on('error', closed);
     const frames = controlFrames(socket, [controlHelloBytes, controlChallengeBytes]);
     const hello = decodeControlHello(await frames.next(AbortSignal.timeout(controlHelloTimeoutMs)));
     const prior = entries.get(hello.dispatchId);
     if (prior !== undefined) {
       // Two control channels for one dispatch: neither can vouch for the call, both are closed.
-      if (prior !== 'ambiguous') prior.socket.destroy();
+      if (typeof prior !== 'string') prior.socket.destroy();
       entries.set(hello.dispatchId, 'ambiguous');
       tombstone(hello.dispatchId, 'ambiguous');
       socket.destroy();
       notify(hello.dispatchId);
       return;
     }
-    const alive = new AbortController();
-    const entry: Entry = { peer, claimId: hello.claimId, socket, frames, alive, used: false };
-    const closed = () => {
-      alive.abort();
-      tombstone(hello.dispatchId, entry);
+    if (ended) {
+      // The peer sent its hello and ended in the same flight: the dispatch's control channel is already closed.
+      entries.set(hello.dispatchId, 'closed');
+      tombstone(hello.dispatchId, 'closed');
       notify(hello.dispatchId);
-    };
-    socket.once('end', closed);
-    socket.once('close', closed);
-    socket.on('error', closed);
+      return;
+    }
+    const entry: Entry = { peer, claimId: hello.claimId, socket, frames, alive: new AbortController(), used: false };
+    state.registered = { dispatchId: hello.dispatchId, entry };
     entries.set(hello.dispatchId, entry);
     notify(hello.dispatchId);
   }
@@ -182,7 +202,7 @@ export function createControlRegistry(now: () => number) {
   async function lookup(dispatchId: string, signal: AbortSignal) {
     const present = entries.get(dispatchId);
     if (present !== undefined || signal.aborted) return present;
-    return new Promise<Entry | 'ambiguous' | undefined>(resolve => {
+    return new Promise<Entry | 'ambiguous' | 'closed' | undefined>(resolve => {
       const set = watchers.get(dispatchId) ?? new Set<() => void>();
       watchers.set(dispatchId, set);
       const done = () => {
@@ -208,7 +228,7 @@ export function createControlRegistry(now: () => number) {
     if (signal.aborted) return { outcome: 'aborted' };
     if (found === undefined) return { outcome: 'missing' };
     if (found === 'ambiguous') return { outcome: 'ambiguous' };
-    if (found.alive.signal.aborted) return { outcome: 'closed' };
+    if (found === 'closed' || found.alive.signal.aborted) return { outcome: 'closed' };
     if (found.used || found.peer !== input.peer || found.claimId !== input.claimId) {
       found.socket.destroy();
       return { outcome: 'mismatch' };
@@ -240,7 +260,7 @@ export function createControlRegistry(now: () => number) {
   }
 
   return { accept, prove, close: () => {
-    for (const value of entries.values()) if (value !== 'ambiguous') value.socket.destroy();
+    for (const value of entries.values()) if (typeof value !== 'string') value.socket.destroy();
     entries.clear();
   } };
 }

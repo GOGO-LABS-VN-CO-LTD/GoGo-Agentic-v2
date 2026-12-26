@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:https';
@@ -362,6 +362,71 @@ void test('B1 receiver: a live control channel forwards exactly once', async t =
   await f.settled(frame.dispatchId);
   assert.deepEqual([f.calls.reserved, f.calls.mints, f.calls.backend], [1, 1, 1], 'one mint, one backend request');
   assert.deepEqual(f.observed, [{ dispatchId: frame.dispatchId, outcome: 'proved' }]);
+});
+
+// #576 B1 F-07: the listener allows half-open sockets, so a control peer that only ends its write side must still have
+// its socket closed by the receiver; otherwise ended controls hold the 64-connection budget until the lifetime timer.
+void test('B1 receiver: completed and cancelled calls return connection occupancy to baseline', async t => {
+  const directory = await mkdtemp('/tmp/v2-receiver-occupancy-');
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const pki = brokerFixtureCertificates(directory);
+  const backend = createServer({ ...pki.upstream, ca: pki.trust.ca, requestCert: true, rejectUnauthorized: true }, (_req, res) => {
+    res.writeHead(500).end();
+  });
+  backend.listen(0, '127.0.0.1');
+  await once(backend, 'listening');
+  t.after(() => { backend.closeAllConnections(); return new Promise<void>(resolve => backend.close(() => resolve())); });
+  const origin = 'https://127.0.0.1:' + (backend.address() as AddressInfo).port;
+  const scope = { environmentId: 'env', callerScopeId: 'tenant/workspace/product', brainScopeId: 'brain-scope',
+    brainId: 'brain', datasetId: dataset, action: 'search' as const, actorId: 'actor', principalId: 'principal',
+    role: 'service' as const, scopeEpoch: 1, grantId: 'grant', grantRevision: 1, grantEpoch: 1, credentialEpoch: 1,
+    registryIncarnation: 1, searchMode: 'CHUNKS' as const, topK: 1 };
+  const authority: ReceiverAuthority = {
+    reserve: input => Promise.resolve({ reservationId: randomUUID(), deadline: input.deadline,
+      tokenExpiresAt: Math.floor(input.deadline / 1_000) * 1_000, scopeDigest: '0'.repeat(64), endpointId: 'endpoint-a', scope }),
+    mintWindow: () => Promise.resolve({ timely: true, upper: Date.now() }),
+    ledger: () => assert.fail('a 500 reply reads no receipt'),
+  };
+  const outcomes: string[] = [];
+  const receiver = await listenBrainReceiver({ authority, issuer, observe: event => outcomes.push(event.outcome), pin: {
+    ...pki.trust, ...pki.broker, host: '127.0.0.1', port: 0, ingressPeers: ['urn:gogo:worker'],
+    backend: { ...pki.trust, endpointId: 'endpoint-a', origin, serverIdentity: '127.0.0.1', audience },
+    backendClient: pki.worker,
+  } });
+  t.after(() => receiver.close());
+  const port = (receiver.address() as AddressInfo).port;
+  const forwardPin = { ...pki.trust, ...pki.worker, receiverUri: 'urn:gogo:broker', host: '127.0.0.1', port, origins: [origin],
+    dispatchClock: clock };
+  const baseline = receiver.occupancy();
+  const closed = (socket: TLSSocket) => new Promise<boolean>(resolve => {
+    if (socket.destroyed) { resolve(true); return; }
+    const timer = setTimeout(() => resolve(false), 3_000);
+    socket.once('close', () => { clearTimeout(timer); resolve(true); });
+  });
+  for (let round = 0; round < 3; round++) {
+    // Completed: the production sender, answered challenge, backend status relayed.
+    const prepared = await createPreparedBrainForward(forwardPin)(origin, '/api/v1/search', t.signal, sender);
+    const now = clock.nowMs();
+    const { response } = await prepared.handoff({ ...receiverFrame(), dispatchId: randomUUID() }, t.signal, Date.now() + 30_000,
+      { domain: clock.domain, beforeMs: now, afterMs: now, remainingMicros: 30_000_000 });
+    assert.equal((await response).status, 500);
+    prepared.close();
+    // Cancelled: the control peer half-closes after its hello and keeps its socket; the data peer half-closes too.
+    const frame = { ...receiverFrame(), dispatchId: randomUUID() };
+    const control = connect({ host: '127.0.0.1', port, ca: pki.trust.ca, ...pki.worker, checkServerIdentity: () => undefined,
+      minVersion: 'TLSv1.3', ALPNProtocols: [controlAlpn] });
+    control.on('error', () => undefined);
+    control.on('data', () => undefined);
+    await once(control, 'secureConnect');
+    control.end(encodeControlHello(frame.dispatchId, frame.claimId));
+    const data = await rawData(pki, port, frame);
+    data.on('data', () => undefined);
+    assert.equal(await closed(control), true, `round ${round}: the receiver closed the ended control socket`);
+    assert.equal(await closed(data), true, `round ${round}: the data socket closed after the reply`);
+  }
+  for (let tries = 0; tries < 40 && receiver.occupancy() !== baseline; tries++) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(receiver.occupancy(), baseline, 'occupancy is back to baseline');
+  assert.deepEqual(outcomes, ['proved', 'closed', 'proved', 'closed', 'proved', 'closed']);
 });
 
 async function rawControl(pki: ReturnType<typeof brokerFixtureCertificates>, port: number, dispatchId: string, claimId: string,

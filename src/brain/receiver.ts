@@ -238,6 +238,8 @@ export async function listenBrainReceiver(config: {
   }
   return {
     address: () => server.address(),
+    /** Open connections on the listener (search and control), against `maxConnections`. */
+    occupancy: () => connections.size,
     close: () => new Promise<void>((resolve, reject) => {
       ready = false;
       controls.close();

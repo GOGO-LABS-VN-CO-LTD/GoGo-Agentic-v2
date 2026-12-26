@@ -22,6 +22,7 @@ import { buildClaimedTurn, TelegramPlanningTurns } from '../../src/persistence/t
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { provision } from './pg-fixture.ts';
+import { telegramPlanningFenceCases } from './telegram-planning-fence.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
 const denied = (code: string) => (error: unknown) => error instanceof Error && error.message === code;
@@ -302,6 +303,11 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   await assert.rejects(start(loser), (error: unknown) => error instanceof ClaimedTurnInProgress);
   const dispatchState = async (live: { turn: ClaimedTurn }) => z.string().parse((await withConnection(admin, sql => sql.query(
     'SELECT dispatch_state FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2', [scope, live.turn.turnId]))).rows[0]?.dispatch_state);
+
+  // tgp1b-3c.md Q3 on the winner's committed pending start (every transaction rolled back): the adapter CAS writes no
+  // worker session setting, and the private fence helper agrees with the worker wrapper.
+  await telegramPlanningFenceCases({ admin, worker: { run: asWorker }, turn: winner.turn, leaseId: started.leaseId, environmentId });
+  assert.deepEqual(await ledger(), both);
 
   // Dispatch through the provider adapter (tgp1b-adapter.md): its compare-and-set pending -> dispatched, one POST, the
   // provider's request ID bound before it answers. The provider here is a counting fake (the worker holds no key).

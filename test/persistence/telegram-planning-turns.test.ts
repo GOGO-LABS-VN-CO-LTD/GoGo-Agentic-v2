@@ -142,3 +142,41 @@ void test('snapshot artifact: file origin at the pinned commit in the signed Bra
   { path: target.paths[0]!, bytes }, 'key-1');
   assert.notEqual(moved.evidence.ref.evidenceId, artifact.evidence.ref.evidenceId);
 });
+
+// tgp1b-3c.md Q3: the adapter CAS evaluates the attempt fence from explicit context and writes no session setting; the
+// fence body lives in private STABLE helpers no runtime role can call; the worker wrappers keep the session identity.
+void test('#574 the adapter dispatch CAS writes no session setting and the fence helpers stay private', async () => {
+  const { migrations } = await import('../../src/persistence/postgres.ts');
+  const sources = migrations.map(name => readFileSync(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')
+    .split('\n').filter(line => !line.trim().startsWith('--')).join('\n'));
+  // The definition in force is the last one the registry applies.
+  const latest = (name: string) => {
+    const pattern = new RegExp(String.raw`CREATE (?:OR REPLACE )?FUNCTION v2\.${name}\(`, 'gu');
+    let found: string | undefined;
+    for (const sql of sources) {
+      for (const match of sql.matchAll(pattern)) found = sql.slice(match.index, sql.indexOf('END $$;', match.index));
+    }
+    assert.ok(found, name);
+    return found;
+  };
+  const cas = latest('dispatch_claimed_turn');
+  assert.doesNotMatch(cas, /set_config|SET LOCAL|v2\.setting\('(?:channel|role|actor|principal|policy)'\)/);
+  assert.match(cas, /v2\.telegram_planning_fence_state\(s, env, a, [^;]*st\.actor_id, st\.principal_id, pol\)/);
+  assert.match(cas, /IF fence IS DISTINCT FROM 'live'/);
+  for (const helper of ['telegram_planning_live_state', 'telegram_planning_fence_state']) {
+    const body = latest(helper);
+    assert.match(body, /LANGUAGE plpgsql STABLE SET search_path/, helper);
+    assert.doesNotMatch(body, /SECURITY DEFINER|set_config|v2\.setting\(/, helper);
+    const all = sources.join('\n');
+    assert.match(all, new RegExp(String.raw`REVOKE ALL ON FUNCTION v2\.${helper}\([^)]*\) FROM PUBLIC;`), helper);
+    const grants = [...all.matchAll(new RegExp(String.raw`GRANT EXECUTE ON FUNCTION v2\.${helper}\([^)]*\) TO ([a-z0-9_, ]+);`, 'gu'))]
+      .map(match => match[1]);
+    assert.deepEqual(grants, ['v2_policy'], helper);
+  }
+  for (const wrapper of ['telegram_planning_live', 'telegram_planning_fence']) {
+    const body = latest(wrapper);
+    assert.match(body, /v2\.setting\('channel'\) IS DISTINCT FROM 'worker' OR v2\.setting\('role'\) IS DISTINCT FROM 'service'/, wrapper);
+    assert.match(body, /v2\.setting\('actor'\), v2\.setting\('principal'\), v2\.setting\('policy'\)\)/, wrapper);
+    assert.doesNotMatch(body, /set_config/, wrapper);
+  }
+});

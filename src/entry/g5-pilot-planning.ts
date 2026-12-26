@@ -321,9 +321,10 @@ export function composePilotPlanning(host: PilotPlanningHost,
       budgetPolicyDigest: budgetDigest(window),
     } };
   };
+  // Renewal revalidates the pinned inputs of a committed decision. It starts no planner or critic, so it does not need
+  // the planning gate; every later model start and publish still checks the gate itself.
   const resolveRenewalDigests: NonNullable<PilotPlanningServices['authority']['resolveRenewalDigests']> = async (context, requested) => {
     requirePilot(samePlan(requested, path) && context.channel === 'cli' && sameSubject(context.principal.subject, brief.owner), 'pilot_plan_binding');
-    requirePilot(await options.enabled(), 'pilot_planning_disabled');
     return host.principal(context).broker.run(context, ownerRead, async sql => {
       const { digests } = await resolveDigests(context, sql, 'renewal');
       return digests;

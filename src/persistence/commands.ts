@@ -1345,8 +1345,9 @@ export class Commands {
         if (approval.approvalId !== c.approvalId || approval.planDigest !== c.planDigest
             || plan.scopeEpoch !== c.scopeEpoch || plan.budgetPolicyDigest !== c.budgetLimitRef
             || canonicalDigest(plan.tasks.map(task => task.allowedActions)) !== c.allowedActionsDigest) return deny('renewal_binding');
+        // Never fall back to the planning resolver: it carries planning authority that a committed renewal does not need.
         const current = await resolvePlanBindings(context, plan.path,
-          this.authority?.resolveRenewalDigests ?? this.authority?.resolvePlanDigests ?? deny('candidate_authority_unavailable'));
+          this.authority?.resolveRenewalDigests ?? deny('renewal_authority_unavailable'));
         if (current.digests.effectiveConfigDigest !== plan.effectiveConfigDigest
             || current.digests.grantSnapshotDigest !== plan.grantSnapshotDigest
             || current.digests.budgetPolicyDigest !== plan.budgetPolicyDigest) return deny('stale_plan_binding');

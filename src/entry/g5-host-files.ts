@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, lstat, open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
@@ -40,6 +41,18 @@ export async function readHostCredential(path: string, forbiddenRoots: readonly 
 export async function hostOwnerGateOpen(
   path: string, forbiddenRoots: readonly string[], code: string, expectedState: 'open' | 'closed' = 'open',
 ) {
+  const { state } = await readHostOwnerGate(path, forbiddenRoots, code);
+  return state === expectedState;
+}
+
+// The same custody checks as hostOwnerGateOpen, plus an identity of the exact file read (device, inode, link count,
+// size, mtime, ctime and a digest of the bytes), so two reads can prove the gate did not change in between.
+export async function hostOwnerGateIdentity(path: string, forbiddenRoots: readonly string[], code: string) {
+  const { state, identity } = await readHostOwnerGate(path, forbiddenRoots, code);
+  return { state, identity: createHash('sha256').update(JSON.stringify(identity)).digest('hex') };
+}
+
+async function readHostOwnerGate(path: string, forbiddenRoots: readonly string[], code: string) {
   const uid = process.getuid?.();
   requirePilot(uid !== undefined && uid !== 0 && isAbsolute(path) && resolve(path) === path
     && await realpath(path) === path && forbiddenRoots.every(root => !inside(root, path)), code);
@@ -68,7 +81,11 @@ export async function hostOwnerGateOpen(
     const bytes = Buffer.alloc(17);
     const { bytesRead } = await fd.read(bytes, 0, bytes.length, 0);
     const current = await lstat(path);
-    return current.dev === actual.dev && current.ino === actual.ino && bytesRead === actual.size
-      && bytes.subarray(0, bytesRead).toString('utf8').trim() === expectedState;
+    const content = bytes.subarray(0, bytesRead);
+    const consistent = current.dev === actual.dev && current.ino === actual.ino && bytesRead === actual.size;
+    return { state: consistent ? content.toString('utf8').trim() : undefined, identity: [
+      actual.dev, actual.ino, actual.nlink, actual.size, actual.mtimeMs, actual.ctimeMs,
+      current.mtimeMs, current.ctimeMs, createHash('sha256').update(content).digest('hex'),
+    ] };
   } finally { await fd.close(); }
 }

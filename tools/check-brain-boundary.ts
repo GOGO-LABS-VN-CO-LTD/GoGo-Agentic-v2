@@ -369,7 +369,11 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
           const prepared = helper && ts.isFunctionDeclaration(helper) && helper.name?.text === 'preparedStatement'
             && helper.getSourceFile() === sources.get('src/brain/dispatch-recovery.ts')
             && ['src/brain/dispatch-recovery.ts', 'src/brain/prepared-dispatch.ts'].includes(path);
-          if (!forwarding && !prepared) report(node, 'SQL statement cannot be resolved statically');
+          // SET TRANSACTION SNAPSHOT also takes no bind parameter; this helper forms it only from a validated
+          // pg_export_snapshot id (#584).
+          const snapshot = helper && ts.isFunctionDeclaration(helper) && helper.name?.text === 'snapshotStatement'
+            && helper.getSourceFile() === sources.get('src/persistence/postgres.ts') && path === 'src/persistence/postgres.ts';
+          if (!forwarding && !prepared && !snapshot) report(node, 'SQL statement cannot be resolved statically');
         }
       }
       if (!adapter && (ts.isIdentifier(node) || ts.isStringLiteralLike(node))

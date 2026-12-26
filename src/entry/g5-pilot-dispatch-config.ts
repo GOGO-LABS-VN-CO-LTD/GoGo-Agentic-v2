@@ -36,13 +36,16 @@ export type PilotAttemptPorts = {
   readRemote?: ReturnType<typeof sandboxGitHubReadback>;
 };
 
+// A read of the root-owned planning gate: `closed` only on a positive read; `identity` names the exact file and bytes.
+export type PlanningGateRead = { closed: boolean; identity: string };
+
 type PilotAuthorities = {
   grant: IngressPolicy['grant'];
   intake: GoalArtifactIntake;
   authority: Required<Pick<CommandAuthority, 'resolvePlanDigests' | 'reviewExecution'>>
     & Pick<CommandAuthority, 'reviewExecutionAtDecision' | 'resolveRenewalDigests'> & {
     approvalGrant: (path: PlanPath) => Promise<DirectGrant | undefined>;
-    planningGateClosed?: () => Promise<boolean>;
+    planningGate?: () => Promise<PlanningGateRead>;
   } & Partial<Pick<CommandAuthority, 'resolveReplan' | 'readReplanEvidence' | 'validateReplanEvidence'
     | 'readReplanCompletions' | 'readReplanCompletionProof' | 'reconcileAdmission'>>;
   planCandidate: (context: TenantContext, request: PilotPlanRequest) => Promise<PlanCandidate>;

@@ -112,7 +112,7 @@ export type PilotIdentity = {
 };
 type Identity = PilotIdentity;
 export type Host = {
-  resolve(role: 'owner' | 'worker'): Promise<Identity>;
+  resolve(role: 'owner' | 'worker', options?: { readOnly?: true }): Promise<Identity>;
   control(): Promise<ConnectionPool>;
   readRemote?: ControlReadback;
   recovery(): Promise<ConnectionPool>;
@@ -357,19 +357,22 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
   const workerOnly = attemptVerb || verb === 'await-claim' || verb === 'resume-claim' || (replan && verb !== 'replan-owner-evidence');
   // For resume, this identifies the predecessor. The scheduler picks the successor.
   const claimRequestId = workerOnly && !replan ? id.parse(args[4]) : undefined;
-  const owner = workerOnly ? undefined : await host.resolve('owner');
+  // The renewal probe resolves and checks both principals in read-only snapshots, without lock_open_gate.
+  const readOnly = verb === 'renew-probe' ? { readOnly: true } as const : undefined;
+  const owner = workerOnly ? undefined : await host.resolve('owner', readOnly);
   const finalize = verb === 'finalize' || verb === 'abandon';
   const quarantineVerb = verb === 'quarantines' || verb === 'quarantine-reject' || verb === 'quarantine-adopt';
   const reason = verb === 'abandon' ? z.string().trim().min(1).max(512).parse(args[4]) : undefined;
   let worker = workerOnly || verb === 'prepare' || verb === 'renew' || verb === 'renew-probe' || finalize
-    ? await host.resolve('worker') : undefined;
+    ? await host.resolve('worker', readOnly) : undefined;
   const principal = (owner ?? worker)!;
   const db = principal.broker.transactions;
   let controlTransactions: Promise<ConnectionBroker> | undefined;
   const controlBroker = () => controlTransactions ??= host.control()
     .then(pool => new ConnectionBroker(pool, host.journal, true, config));
   const membership = async (identity: Identity, purposes: string[], privileges: string[]) =>
-    identity.broker.transactions.run(identity.context, { purpose: 'g5-readiness', action: 'read' }, async sql => {
+    identity.broker.transactions.run(identity.context, readOnly ? { purpose: 'command', action: 'read', readOnly: true }
+      : { purpose: 'g5-readiness', action: 'read' }, async sql => {
       const facts = await identity.broker.authority(sql, identity.context, await identity.broker.head());
       const missing = [
         ...purposes.filter(value => !facts.membership.purposes.includes(value)).map(value => 'purpose=' + value),
@@ -1492,13 +1495,18 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
     }
     if (verb === 'renew-probe') {
       // Read-only: the logins, runtime and renewal resolver `renew` uses, plus the planning service's own gate reader.
-      // No Goal lock, no write, no Temporal and no model start. A digest or gate mismatch is reported, then exits nonzero.
-      const gateClosed = runtime.authority.planningGateClosed;
-      requirePilot(gateClosed, 'planning_gate_reader');
+      // No Goal lock, no row lock, no write, no Temporal and no model start. Every database read is one read-only
+      // snapshot. The gate is read before and after it and must be the same closed file both times.
+      const readGate = runtime.authority.planningGate;
+      requirePilot(readGate, 'planning_gate_reader');
+      const before = await permitted('planning_gate_reader', () => readGate());
       const observed = await renewalResult(() => commands.probeRunRenewal(owner!.context, goalPath, config.environmentId));
-      const closed = await permitted('planning_gate_reader', () => gateClosed());
-      const reasons = [...observed.stale.map(key => 'stale_plan_binding:' + key), ...closed ? [] : ['planning_gate_not_closed']];
-      const record = { probe: 'renewal-resolver', ...observed, gateClosed: closed, status: reasons.length ? 'denied' : 'ok', reasons };
+      const after = await permitted('planning_gate_reader', () => readGate());
+      const gateClosed = before.closed && after.closed;
+      const reasons = [...observed.stale.map(key => 'stale_plan_binding:' + key), ...gateClosed ? [] : ['planning_gate_not_closed'],
+        ...before.identity === after.identity ? [] : ['planning_gate_changed']];
+      const record = { probe: 'renewal-resolver', ...observed, gateClosed, gate: { before, after },
+        status: reasons.length ? 'denied' : 'ok', reasons };
       // Same values, keys sorted at every level, so the printed record is canonical JSON.
       return JSON.parse(canonicalize(1, record)) as typeof record;
     }

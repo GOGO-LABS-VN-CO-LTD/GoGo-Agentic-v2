@@ -647,7 +647,7 @@ async function readyCustody(config: PilotConfig, app: ConnectionPool, observer: 
 
 export function identityResolver(config: PilotConfig, app: ConnectionPool, journal: FileDenialJournal, observer: ConnectionPool,
   useDoctorKeyFile = false, legacyPreplanClose = false) {
-  return async (role: 'owner' | 'worker') => check(role + '_principal', async () => {
+  return async (role: 'owner' | 'worker', options?: { readOnly?: true }) => check(role + '_principal', async () => {
     const verifyDoctorKeyFile = role === 'owner' && useDoctorKeyFile && config.identities.owner.publicKeyFile !== undefined;
     const key = role === 'owner' && !verifyDoctorKeyFile ? await check('owner_key_pin', () =>
       withConnection(observer, sql => readG5OwnerKey(sql, config.environmentId))) : undefined;
@@ -657,7 +657,7 @@ export function identityResolver(config: PilotConfig, app: ConnectionPool, journ
     const broker = new PrincipalBroker(app, journal, {
       ...config, ...(legacyPreplanClose && { legacyPreplanClose: true }),
     }, auth.verify);
-    const context = await broker.resolve(auth.proof, config.scope);
+    const context = await broker.resolve(auth.proof, config.scope, options);
     const binding = config.identities[role];
     requirePrincipalOrigin(context, { environmentId: config.environmentId, policyDigest: config.policyDigest });
     requireCheck(context.principal.role === (role === 'owner' ? 'owner' : 'service')

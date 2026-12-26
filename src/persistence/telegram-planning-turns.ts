@@ -114,6 +114,11 @@ export type ClaimedPrepareOutcome = { kind: 'prepared'; turnId: string; turnDige
 const reasonRequest = { purpose: 'reason', action: 'read', recoveryShared: true } as const;
 export const claimedHandoffCodes = ['unclaimable', 'snapshot_missing', 'planner_unauthored', 'create_fence_moved', 'manifest_changed',
   'manifest_unpinned', 'manifest_mismatch', 'grant_expired', 'grant_revoked', 'grant_set_mismatch'] as const;
+export const claimedPublishCodes = ['unclaimable', 'handoff_missing', 'create_fence_moved', 'manifest_changed', 'manifest_unpinned',
+  'manifest_mismatch', 'grant_expired', 'grant_revoked', 'grant_set_mismatch'] as const;
+const PublishBinding = z.union([z.strictObject({ commandId: id, expectedRevision: revision }), z.enum(claimedPublishCodes)]);
+export type ClaimedPublishBinding = { kind: 'bound'; commandId: string; expectedRevision: number }
+  | { kind: 'parked'; code: typeof claimedPublishCodes[number] };
 const Handoff = z.union([z.strictObject({ candidateRevision: revision.min(2), candidateDigest: digest }), z.enum(claimedHandoffCodes)]);
 export type ClaimedHandoffOutcome = { kind: 'recorded'; candidateRevision: number; candidateDigest: string }
   | { kind: 'parked'; code: (typeof claimedHandoffCodes)[number] };
@@ -197,6 +202,25 @@ export class TelegramPlanningTurns {
         return deny('claimed_handoff_binding');
       }
       return { kind: 'recorded', ...stored } as const;
+    }, signal);
+  }
+
+  // tgp1b-storage.md §4 row 2: bind the exact publish command (ID, canonical request hash) and its expectedRevision to
+  // the sealed handoff before submitting it (0126). Commands then admits a publish of the attempt's plan ID only with
+  // these exact values, whoever submits it. Same values again replay; other values raise 23505.
+  bindPublish(claim: PlanningClaimRef, command: Readonly<{ commandId: string; requestHash: string; expectedRevision: number }>,
+    signal?: AbortSignal): Promise<ClaimedPublishBinding> {
+    return this.broker.run(this.worker, reasonRequest, async sql => {
+      await shareFence(sql, this.binding());
+      const { rows } = await sql.query('SELECT v2.bind_telegram_planning_publish($1,$2,$3,$4,$5,$6,$7) AS bound',
+        [id.parse(claim.attemptId), id.parse(claim.planId), id.parse(claim.grantId), digest.parse(claim.grantSetDigest),
+          id.parse(command.commandId), digest.parse(command.requestHash), revision.parse(command.expectedRevision)]);
+      const bound = PublishBinding.parse(rows[0]?.bound);
+      if (typeof bound === 'string') return { kind: 'parked', code: bound } as const;
+      if (bound.commandId !== command.commandId || bound.expectedRevision !== command.expectedRevision) {
+        return deny('claimed_publish_binding');
+      }
+      return { kind: 'bound', ...bound } as const;
     }, signal);
   }
 

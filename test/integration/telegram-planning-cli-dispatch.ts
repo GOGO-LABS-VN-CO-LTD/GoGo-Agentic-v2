@@ -110,6 +110,30 @@ export async function telegramPlanningCliDispatchCases(input: {
   const turns = new TelegramPlanningTurns(workerBroker.transactions, worker, () => binding);
   const facts = await turns.facts(live.claimRef);
   assert.ok(facts);
+  // Step 4 publish binding (0126): Commands looks the attempt up by plan ID alone and admits a publish of it only with
+  // the bound command ID, request hash and expectedRevision, the sealed candidate's digest and a live attempt fence.
+  const publishGate = (commandId: string, requestHash: string, expected: number, planHash: string) =>
+    workerBroker.transactions.run(worker, { purpose: 'planning', action: 'read' }, async sql =>
+      (await sql.query('SELECT v2.telegram_planning_publish_gate($1,$2,$3,$4,$5) AS g',
+        [live.claimRef.planId, commandId, requestHash, expected, planHash])).rows[0]?.g);
+  const publishHash = sha256('tgp-publish-command');
+  assert.equal(await publishGate('tgp-publish-1', publishHash, headRevision, canonicalDigest(candidate)), 'publish_unbound');
+  await assert.rejects(turns.bindPublish(live.claimRef, { commandId: 'tgp-publish-1', requestHash: publishHash, expectedRevision: headRevision + 1 }),
+    (error: unknown) => sqlState(error) === '22023');
+  const bound = { kind: 'bound', commandId: 'tgp-publish-1', expectedRevision: headRevision };
+  assert.deepEqual(await turns.bindPublish(live.claimRef, { commandId: 'tgp-publish-1', requestHash: publishHash, expectedRevision: headRevision }), bound);
+  assert.deepEqual(await turns.bindPublish(live.claimRef, { commandId: 'tgp-publish-1', requestHash: publishHash, expectedRevision: headRevision }), bound);
+  await assert.rejects(turns.bindPublish(live.claimRef, { commandId: 'tgp-publish-1', requestHash: sha256('other'), expectedRevision: headRevision }),
+    (error: unknown) => sqlState(error) === '23505');
+  assert.equal(await publishGate('tgp-publish-1', publishHash, headRevision, canonicalDigest(candidate)), 'live');
+  for (const [commandId, requestHash, expected, planHash] of [['tgp-publish-2', publishHash, headRevision, canonicalDigest(candidate)],
+    ['tgp-publish-1', sha256('other'), headRevision, canonicalDigest(candidate)], ['tgp-publish-1', publishHash, headRevision + 1, canonicalDigest(candidate)],
+    ['tgp-publish-1', publishHash, headRevision, 'd'.repeat(64)]] as const) {
+    assert.equal(await publishGate(commandId, requestHash, expected, planHash), 'publish_binding_mismatch');
+  }
+  await setExportExpiry("issued_at + interval '1 millisecond'");
+  assert.equal(await publishGate('tgp-publish-1', publishHash, headRevision, canonicalDigest(candidate)), 'grant_expired');
+  await setExportExpiry(`'${exportGrant.expiresAt}'::timestamptz`);
   const critics = requests.map(requestDigest => buildClaimedTurn({ receipt: live.receipt, claims, facts, slot: `critique-${requestDigest}`,
     requestDigest, route: productionCriticRoute }));
   for (const critic of critics) {

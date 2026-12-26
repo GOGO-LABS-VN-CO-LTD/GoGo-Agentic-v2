@@ -127,11 +127,12 @@ export async function telegramPlanningCliDispatchCases(input: {
   await assert.rejects(workerBroker.transactions.run(worker, { action: 'export', purpose: 'verify' }, sql =>
     filePolicy.gate.authorizeIn(sql, worker, intakeRequest, { kind: 'read' }, { recheck: () => Promise.resolve(true) })),
   (error: unknown) => error instanceof PolicyDenied && error.code === 'grant_invalid_or_expired');
-  await provision(admin, async sql => {
-    for (const [table, column] of [['source_acl', 'source_id'], ['document_acl', 'document_id']] as const) {
-      await sql.query(`DELETE FROM v2.${table} WHERE (scope_id,brain_id,${column},principal_id)=($1,$2,$3,$4)`, [...intakeKey, workerAcl[1]]);
-    }
-  });
+  // No runtime role deletes an ACL row (v2_provision appends; heads move by revision), so the probe's own pair is removed
+  // by the superuser.
+  for (const [table, column] of [['source_acl', 'source_id'], ['document_acl', 'document_id']] as const) {
+    assert.equal(await superuser(`DELETE FROM v2.${table} WHERE (scope_id,brain_id,${column},principal_id)=($1,$2,$3,$4)`,
+      [...intakeKey, workerAcl[1]]), 1, table);
+  }
   const files = await collect(live.turn.evidence);
   assert.deepEqual(files.map(item => [item.kind, canonicalDigest(item.ref)]), live.turn.evidence.map(item => ['file', canonicalDigest(item.ref)]));
 

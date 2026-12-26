@@ -114,6 +114,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   telegram_outbox: rule(none),
   // 0112: the commission (v2_provision) installs planning manifests; v2_app reads the pin only through a definer.
   telegram_planning_manifests: rule(none),
+  // 0128: the installer appends and the Owner revokes direct-input authorizations; v2_app reaches them only through a definer.
+  telegram_planning_input_authorizations: rule(none),
   // 0114: the worker reads only its own planning claims; only the claim definer (v2_policy) writes them.
   telegram_planning_attempts: rule(rows(['command'], { actor: true })),
   telegram_planning_attempt_grants: rule(rows(['command'], { actor: true })),

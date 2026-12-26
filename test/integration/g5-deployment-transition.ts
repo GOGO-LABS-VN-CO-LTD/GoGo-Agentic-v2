@@ -14,7 +14,7 @@ import { rolePolicyDigest, type RolePolicy } from '../../src/contracts/policy.ts
 import { id, digest, revision } from '../../src/contracts/scope.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema } from '../../src/entry/g5-attempt-contracts.ts';
 import { runRenewalRoots, workflowKey } from '../../src/persistence/commands.ts';
-import { migrate, postgresPool, scopeKey, withConnection, type ConnectionPool } from '../../src/persistence/postgres.ts';
+import { migrate, postgresPool, scopeKey, withConnection, type ConnectionPool, type Sql } from '../../src/persistence/postgres.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { BuilderUsageBindingSchema } from '../../src/execution/adapter.ts';
 import { GrantSchema } from '../../src/contracts/expansion.ts';
@@ -33,6 +33,24 @@ export function transitionSource(target: RolePolicy): RolePolicy {
     row.operationId === 'grant.issue_root' ? { ...row, resourceKinds: ['agent', 'repository'] } : row) };
 }
 
+// The restore custodian's database admission: every commissioned G5 login, and each planner service login that has been
+// commissioned (tgp1b-step3-review F-07: a planner login keeps its admission across a restore).
+export async function admitTransitionLogins(sql: Sql, database: 'transition_clone' | 'current') {
+  await sql.query(database === 'current' ? admitCurrent : admitClone);
+}
+const admission = (target: string) => `DO $$ DECLARE db text := ${target}; login text; BEGIN
+  EXECUTE format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', db);
+  EXECUTE format('GRANT CREATE ON DATABASE %I TO v2_owner', db);
+  EXECUTE format('GRANT CONNECT ON DATABASE %I TO g5_migrate,g5_provision,g5_control,g5_exec_app,g5_recovery,'
+    || 'g5_inventory_verifier,g5_doctor,g5_check_ingest', db);
+  FOR login IN SELECT rolname FROM pg_roles WHERE rolcanlogin
+      AND rolname IN ('g5_planner_verifier','g5_planner_adapter','g5_planner_supervisor') ORDER BY rolname LOOP
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', db, login);
+  END LOOP;
+END $$`;
+const admitClone = admission("'transition_clone'");
+const admitCurrent = admission('current_database()');
+
 export async function restoreTransitionDatabase(admin: ConnectionPool, source: PilotConfig, file: File) {
   await withConnection(admin, async sql => {
     const { rows: [row] } = await sql.query('SELECT quote_ident(current_database()) AS name');
@@ -40,10 +58,7 @@ export async function restoreTransitionDatabase(admin: ConnectionPool, source: P
     await sql.query('CREATE DATABASE transition_snapshot TEMPLATE ' + template);
     await sql.query('CREATE DATABASE transition_clone TEMPLATE transition_snapshot');
     // PostgreSQL template copies preserve object ACLs, while database ACLs belong to the restore custodian.
-    await sql.query(`REVOKE CONNECT, TEMPORARY ON DATABASE transition_clone FROM PUBLIC;
-      GRANT CREATE ON DATABASE transition_clone TO v2_owner;
-      GRANT CONNECT ON DATABASE transition_clone TO
-        g5_migrate,g5_provision,g5_control,g5_exec_app,g5_recovery,g5_inventory_verifier,g5_doctor,g5_check_ingest`);
+    await admitTransitionLogins(sql, 'transition_clone');
   });
   const database: PilotConfig['database'] = { app: '', doctor: '' };
   for (const [use, path] of Object.entries(source.database) as [keyof PilotConfig['database'], string][]) {

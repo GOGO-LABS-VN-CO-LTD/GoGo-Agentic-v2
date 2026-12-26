@@ -537,24 +537,27 @@ export class ClaimedCliDispatch {
     });
   }
 
-  // The facts of one exited session, idempotent: its accepted receipt, then the end of exactly this session.
+  // The facts of one exited session, idempotent: its accepted receipt, then the end of exactly this session. A receipt
+  // the database no longer admits (the start was reconciled from this same end, or the worker sealed other bytes) does not
+  // block the end: the end is first-hand, deterministic from the record, and replays as the stored proof.
   async #finish(record: CliExitRecord) {
     const { turn, leaseId: lease, sessionId } = record;
     const accepted = acceptCliRun(turn, sessionId, record.run);
     const sealed = accepted ? cliObservation(accepted.receipt, accepted.output) : undefined;
-    await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => {
+    const admitted = await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => {
+      let receipt = false;
       if (accepted && sealed) {
         const facts = settlement(turn.invocation, accepted.receipt, accepted.output !== null);
-        const ok: unknown = (await sql.query('SELECT v2.record_telegram_planning_cli_receipt($1,$2,$3,$4::jsonb) AS ok',
-          [turn.turnId, sessionId, sealed.envelope, JSON.stringify(facts)])).rows[0]?.ok;
-        if (ok !== true) return deny('claimed_planning_stop_unverified');
+        receipt = (await sql.query('SELECT v2.record_telegram_planning_cli_receipt($1,$2,$3,$4::jsonb) AS ok',
+          [turn.turnId, sessionId, sealed.envelope, JSON.stringify(facts)])).rows[0]?.ok === true;
       }
       const evidence = { evidenceId: sessionId, revision: 1,
         digest: sealed?.envelope ?? canonicalDigest(['tgp-session-exited-v1', sessionId, record.exitedAt]) };
       const ended: unknown = (await sql.query('SELECT v2.record_telegram_planning_session_end($1,$2,$3,$4::jsonb) AS ok',
         [turn.turnId, this.#proofId(turn, lease, sessionId), sessionId, JSON.stringify(evidence)])).rows[0]?.ok;
       if (ended !== true) return deny('claimed_planning_stop_unverified');
+      return receipt;
     });
-    return accepted && sealed ? { ...accepted, envelope: sealed.envelope } : undefined;
+    return admitted && accepted && sealed ? { ...accepted, envelope: sealed.envelope } : undefined;
   }
 }

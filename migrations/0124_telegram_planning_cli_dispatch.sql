@@ -187,16 +187,20 @@ DECLARE
   s text := v2.selected_scope();
   st v2.telegram_planning_starts;
   t v2.telegram_planning_turns;
+  c v2.telegram_planning_cli_sessions;
   saved v2.telegram_planning_stop_proofs;
 BEGIN
   SELECT * INTO st FROM v2.telegram_planning_starts x WHERE (x.scope_id, x.turn_id) = (s, target_turn) FOR UPDATE;
   IF NOT FOUND OR st.dispatch_state <> 'dispatched' THEN RETURN false; END IF;
   SELECT * INTO t FROM v2.telegram_planning_turns x WHERE (x.scope_id, x.turn_id) = (s, target_turn);
+  SELECT * INTO c FROM v2.telegram_planning_cli_sessions x
+    WHERE (x.scope_id, x.turn_id, x.invocation_id, x.lease_id) = (s, target_turn, st.invocation_id, st.lease_id) AND x.session_id::text = session;
+  -- F-05: under the start lock, the end's kind matches the launch record: a never-launched end only for a session whose
+  -- launch never committed (the launch can then no longer commit), an exit end only for a launched one.
   IF t.body#>>'{invocation,route}' IS DISTINCT FROM 'claude_cli' OR NOT v2.claimed_evidence_valid(evidence_ref)
-      OR NOT COALESCE(proof ~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$', false)
-      OR NOT EXISTS (SELECT 1 FROM v2.telegram_planning_cli_sessions c
-        WHERE (c.scope_id, c.turn_id, c.invocation_id, c.lease_id) = (s, target_turn, st.invocation_id, st.lease_id)
-          AND c.session_id::text = session) THEN
+      OR NOT COALESCE(proof ~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$', false) OR c.session_id IS NULL
+      OR (c.launched_at IS NULL) IS DISTINCT FROM (evidence_ref->>'digest'
+        = v2.g5_canonical_digest(jsonb_build_array('tgp-session-never-launched-v1', session))) THEN
     RAISE EXCEPTION 'telegram_planning_stop_proof_invalid' USING ERRCODE = '22023';
   END IF;
   SELECT * INTO saved FROM v2.telegram_planning_stop_proofs x WHERE x.superseded_by IS NULL AND (x.scope_id, x.turn_id) = (s, target_turn);

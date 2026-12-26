@@ -36,9 +36,10 @@
 // `activityDefaults.reasoning`; success x4, receiver/gate/worker deaths, use/spend/final-use revokes on three more native
 // readers, and Temporal cancellation before forward and before final use.
 //
+// The protected read itself after D (F-04, a real late read, not only a late receipt) holds C after its predicate at
+// its foreign-key check into brain_admission_spends, so C commits, and the first read starts, only after D.
+//
 // Not yet in this suite, with the reason and where each runs:
-// - C->E with the protected read itself after D (a real late read, not only a late receipt): no PG lock separates C
-//   from the Kuzu/LanceDB read; needs an oracle-only pause overlay on a derived image; candidate overlay lane.
 // - Equality at D / token expiry tick, clock step, suspend/resume, deployed-topology route inventory: mini lane
 //   (brain-real) on the isolated deployment; CI only checks fail-closed on missing evidence.
 import assert from 'node:assert/strict';
@@ -688,6 +689,67 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     assert.equal(cell.window.complete, true, 'collector window complete');
     t.diagnostic(`f05 C->E R/A/E/U=1/1/1/0 discard: receipt late caller ${describe(result)} reads=${cell.reads}`);
   });
+
+  // F-04: held before the first protected read. C's INSERT samples its time predicate, writes the row, then checks
+  // its foreign key into brain_admission_spends (FOR KEY SHARE, ROW SHARE on the table) before the statement ends.
+  // An oracle EXCLUSIVE lock on spends, taken while C waits on a receipts SHARE hold, parks C exactly there: past its
+  // predicate (checked_at < exp), before C commits, so before the gate may run the first protected read. Released
+  // after D, C commits, the read starts after D, and E is late: the result is discarded (U = 0). The C->E cell above
+  // stays as the late-receipt regression (read before D, receipt sample after D).
+  await t.test('B1 F-05 pre-read: held after C\'s predicate, before the first protected read, the read starts after D and is discarded, R/A/E/U = 1/1/1/0',
+    async () => {
+      assert.ok(chain, 'chain built by the control step');
+      const built = chain;
+      const deadline = deadlineIn(15_000, false);
+      const holds: LockHold[] = [];
+      const cell = await measured(built, () => withHolds(holds, async () => {
+        const first = await LockHold.begin(barrierPool, 'pre-read/C');
+        holds.push(first);
+        await first.lock('brain_execution_receipts', 'SHARE');
+        const pending = built.dispatch('pre-read', { mode: 'CHUNKS', topK: 1, query }, deadline);
+        const atC = await first.arrived({ application: gateApplication, statement: 'check_brain_execution' });
+        assert.equal(atC.waitingOn, 'v2.brain_execution_receipts');
+        t.diagnostic(arrivedLine('pre-read/C', atC));
+        const second = await LockHold.begin(admin, 'pre-read/FK');
+        holds.push(second);
+        await second.lock('brain_admission_spends', 'EXCLUSIVE');
+        const predicateFrom = await first.release();
+        const atFk = await second.arrived({ application: gateApplication, statement: 'check_brain_execution' });
+        assert.equal(atFk.waitingOn, 'v2.brain_admission_spends', 'C parked at its foreign-key check, past the predicate');
+        t.diagnostic(arrivedLine('pre-read/FK', atFk));
+        await second.holdUntil(deadline.getTime() + 500);
+        // Acknowledged boundary while C is still parked: every read of this cell must come after it.
+        const parked = await collectorBoundary(stack);
+        const released = await second.release();
+        const result = await pending;
+        const dispatchId = result.frame?.dispatchId;
+        const settled = await waitFor('E receipt settled', async () => {
+          const row = await ledgerRow(built, dispatchId);
+          return row?.execution && row.execution !== 'checked' ? row : undefined;
+        });
+        return { predicateFrom, atFk, parked, released, result, settled };
+      }));
+      const { predicateFrom, atFk, parked, released, result, settled } = cell.value;
+      const expiry = tokenExpiry(deadline);
+      assert.ok(predicateFrom < expiry && atFk.observedAt < expiry, 'C passed its predicate before token expiry');
+      assert.ok(settled.checked_at && settled.checked_at.getTime() < expiry, 'checked_at < exp');
+      assert.ok(released > deadline.getTime(), 'released only after D');
+      assert.equal(settled.spend, 'admitted', 'A = 1');
+      assert.equal(settled.execution, 'late', 'E late');
+      assert.ok(settled.executed_upper && settled.executed_upper >= settled.deadline, 'upper(E) >= D');
+      assert.deepEqual([cell.R, cell.A, cell.E, cell.searches], [1, 1, 1, 1], 'R/A/E = 1/1/1, one search');
+      // The read started only after the release: none before the parked boundary, and the first one after D.
+      assert.equal(collectorWindow(stack, parked).reads.length, cell.reads, 'no protected read before the release');
+      const firstRead = Math.min(...cell.window.reads.map(event => (event.t_wall_ns ?? 0) / 1e6));
+      assert.ok(firstRead > deadline.getTime(), `first protected read at ${new Date(firstRead).toISOString()} is after D`);
+      assert.equal(observedReads(cell.window, settled.dispatch_id, 'CHUNKS', 'pre-read'), settled.backend_operation,
+        'E names the observed operation');
+      assert.equal(used(built, result), 0, 'U = 0: discarded, nothing released');
+      assert.equal(cell.sends, 1, 'one send, zero resend');
+      assert.equal(cell.window.complete, true, 'collector window complete');
+      t.diagnostic(`f05 pre-read R/A/E/U=1/1/1/0 discard: read after D, receipt late caller ${describe(result)} `
+        + `reads=${cell.reads} first_read=${new Date(firstRead).toISOString()} D=${deadline.toISOString()}`);
+    });
 
   // Replicas, restart and replay. Receiver B is a second, independent replica on the same ledger (own receiver-login
   // pool, own backend leaf receiver-b). The oracle tees the one handed-off frame to B at the same moment the ingress

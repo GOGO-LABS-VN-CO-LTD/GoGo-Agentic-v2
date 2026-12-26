@@ -55,12 +55,12 @@ export function parseSearchBody(raw: Uint8Array): SearchBody {
   }
 }
 
-function uuidBytes(value: string): Buffer {
+export function uuidBytes(value: string): Buffer {
   if (!uuidPattern.test(value)) throw deny();
   return Buffer.from(value.replaceAll('-', ''), 'hex');
 }
 
-function uuidText(bytes: Uint8Array): string {
+export function uuidText(bytes: Uint8Array): string {
   const hex = Buffer.from(bytes).toString('hex');
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
 }

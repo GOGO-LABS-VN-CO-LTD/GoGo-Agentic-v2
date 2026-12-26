@@ -192,6 +192,10 @@ sealed as `GBR1` + u16 length + receipt JSON + body; the Cognee adapter opens th
 binding before it parses, and the gateway reauthorizes immediately before use and reports `used`/`discarded`.
 No table stores a query, handle, bearer, token or response. The 0035–0037 bytes stay pinned. The factory stays
 `refuse-to-arm`; no deployment serves search on this ledger before B3.
+After a timely mint window the receiver mints and forwards only once the still-live ingress answers one fresh
+challenge on the dispatch's control channel (second pinned mTLS connection, ALPN `gogo-brain-control/1`, fixed-size
+hello/challenge/answer frames bound to peer, dispatch, claim and reservation; Astra case 8a). A cancelled, closed,
+dead, missing, mismatched or duplicated control channel abandons the burned R with no mint and no forward.
 
 **0112 · Revoke proof for a vanished Brain projection (#576 B1, Astra case 7).** Adds
 `v2.brain_credential_revoke_proved(brain_scope, brain, generation, credential_epoch, grant_id, grant_revision,

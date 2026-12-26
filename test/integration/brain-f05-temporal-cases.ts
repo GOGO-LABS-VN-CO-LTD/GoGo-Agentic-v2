@@ -67,6 +67,15 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
   const ledgerSince = async (built: F05Chain, before: ReadonlySet<string>) => (await built.ledger())
     .filter(row => !before.has(row.dispatch_id)).map(row => [row.dispatch_id, row.spend, row.execution]);
   const ledgerIds = async (built: F05Chain) => new Set((await built.ledger()).map(row => row.dispatch_id));
+  /** The receiver's control outcome for one dispatch (it waits at most a few seconds for the hello and the answer). */
+  const controlOutcome = async (built: F05Chain, dispatchId: string, label: string) => {
+    for (let tries = 0; tries < 100; tries++) {
+      const outcomes = built.controlOutcomes(dispatchId);
+      if (outcomes.length > 0) return outcomes;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.fail(`${label}: the receiver reported no control outcome for dispatch ${dispatchId}`);
+  };
   /**
    * Drain to the dispatch deadline: after D no gate admits the frame (exp <= D), so a forward that outlived the caller's
    * abort or the receiver restart lands inside this case's window instead of the next one's.
@@ -224,17 +233,26 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
           const hopAborted = await waitIngress(execution, 'abort');
           await second.release();
           await statementGone(admin, { user: receiverLogin, statement: 'brain_receiver_mint_window' });
+          // Astra case 8a: the receiver's own dispatch-correlated control outcome drains its operation (a refused
+          // control exchange ends it before any mint), and the ledger is read before D can explain the result.
+          const control = await controlOutcome(built, frame.dispatchId, label);
+          const drainedAt = Date.now();
+          const ledgerAtDrain = await ledgerSince(built, before);
           const settled = await execution.settled();
           await execution.waitEvent('the Activity settled in the worker', event => event.ev === 'activity-end');
-          await drainPastDeadline(frame);
-          return { heartbeat, requestedAt, requested, acknowledged, hopAborted, settled, frame };
+          return { heartbeat, requestedAt, requested, acknowledged, hopAborted, settled, frame, control, drainedAt, ledgerAtDrain };
         }));
         assert.ok(execution);
-        const { heartbeat, requested, acknowledged, settled, frame } = cell.value;
+        const { heartbeat, requested, acknowledged, settled, frame, control, drainedAt, ledgerAtDrain } = cell.value;
         const history = await trace(execution, settled);
         t.diagnostic(`f05 temporal ${label} terminal=${history.kinds.at(-1) ?? ''} signal=${String(acknowledged.reason)} `
           + `requested=${requested.kinds.includes('EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED')} dispatch=${frame.dispatchId} `
-          + `ledger=${JSON.stringify(await ledgerSince(built, before))}`);
+          + `control=${JSON.stringify(control)} drained_before_deadline_ms=${frame.deadline - drainedAt} `
+          + `ledger=${JSON.stringify(ledgerAtDrain)} ledger_now=${JSON.stringify(await ledgerSince(built, before))}`);
+        assert.ok(control.length === 1 && control[0] !== 'proved',
+          `${label}: the receiver observed the control exchange fail or close for this dispatch (${JSON.stringify(control)})`);
+        assert.ok(drainedAt < frame.deadline, `${label}: drained before D, so expiry cannot explain the result`);
+        assert.deepEqual(ledgerAtDrain, [[frame.dispatchId, null, null]], `${label}: at the drain only this dispatch's R, no A, no E`);
         assert.equal(heartbeat.first.attempt, 1);
         assert.ok(acknowledged.at >= cell.value.requestedAt, `${label}: the SDK signal followed the server request`);
         assert.deepEqual([cell.R, cell.A, cell.E, cell.searches, cell.reads], [1, 0, 0, 0, 0], `${label}: R/A/E = 1/0/0, zero forwarding`);

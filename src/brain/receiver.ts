@@ -17,6 +17,8 @@ import { BrainIssuanceFailure, filterIssuanceFailure } from './issuance-outcome.
 import type { ReceiverAuthority, Reservation } from './receiver-authority.ts';
 import { jtiDigest, mintAdmissionToken, newJti } from './receiver-token.ts';
 import type { AdmissionIssuer } from './receiver-token.ts';
+import { controlAlpn, createControlRegistry } from './receiver-control.ts';
+import type { ControlObservation } from './receiver-control.ts';
 import { decodeReceiverFrame, encodeReceiverReply, parseSearchBody, receiverFrameCap, receiverFrameFixedBytes,
   sealedPayloadCap, sealResult } from './receiver-wire.ts';
 import type { ExecutionReceipt, ReceiverFrame, SearchBody } from './receiver-wire.ts';
@@ -111,9 +113,15 @@ async function executionReceipt(authority: ReceiverAuthority, frame: ReceiverFra
 
 export async function listenBrainReceiver(config: {
   pin: ReceiverListenerPin | null; authority: ReceiverAuthority; issuer: AdmissionIssuer; now?: () => number;
+  /** Dispatch-correlated control outcome (no secret, no bytes); for operators and the F-05 oracle. */
+  observe?: (event: ControlObservation) => void;
 }) {
   const { pin, authority, issuer } = config;
   const now = config.now ?? Date.now;
+  const controls = createControlRegistry(now);
+  const observe = (event: ControlObservation) => {
+    try { config.observe?.(event); } catch { /* an observer never changes the outcome */ }
+  };
   if (!pin || !Number.isInteger(pin.port) || pin.port < 0 || pin.port > 65_535 || pin.ingressPeers.length === 0) {
     throw new BrainIssuanceFailure('denied');
   }
@@ -133,11 +141,16 @@ export async function listenBrainReceiver(config: {
   const connections = new Set<Socket>();
   const server = createServer({
     ca, cert: pin.cert, key: pin.key, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', requestCert: true,
-    rejectUnauthorized: true, handshakeTimeout: 5_000, allowHalfOpen: true,
+    rejectUnauthorized: true, handshakeTimeout: 5_000, allowHalfOpen: true, ALPNProtocols: [controlAlpn],
   }, socket => {
     const uri = pinnedPeerUri(socket, 'client');
     if (!ready || !uri || !ingressPeers.has(uri)) {
       socket.destroy();
+      return;
+    }
+    // The control channel is never routed to the search path, and the search path never reads a control frame.
+    if (socket.alpnProtocol === controlAlpn) {
+      void controls.accept(socket, uri).catch(() => socket.destroy());
       return;
     }
     void serve(socket, uri, halfClosedCall(socket)).catch(() => socket.destroy());
@@ -171,13 +184,22 @@ export async function listenBrainReceiver(config: {
       // R committed. Only a timely post-commit sample lets the winner mint; otherwise the reservation is abandoned.
       const window = await authority.mintWindow(reservation.reservationId, jtiDigest(jti), signal);
       if (!window?.timely) throw new BrainIssuanceFailure('timeout');
+      // Astra case 8a: the request socket half-closed at handoff, so only the control channel can show that the ingress
+      // call is still live. A fresh challenge for this peer, dispatch and reservation must be answered first.
+      const control = await controls.prove({ dispatchId: frame.dispatchId, claimId: frame.claimId, peer: ingressPeer,
+        reservationId: reservation.reservationId, deadline: reservation.deadline, signal });
+      observe({ dispatchId: frame.dispatchId, outcome: control.outcome });
+      if (control.outcome !== 'proved' || !control.alive) throw new BrainIssuanceFailure('unavailable');
+      const live = AbortSignal.any([signal, control.alive]);
+      live.throwIfAborted();
       const minted = mintAdmissionToken(issuer, {
         audience: backend.audience, reservationId: reservation.reservationId, dispatchId: frame.dispatchId,
         requestDigest: sha256(frame.body), peerDigest: tokenPeerDigest, deadline: reservation.deadline, scope: reservation.scope,
       }, now(), jti);
       if (minted.expiresAt !== reservation.tokenExpiresAt) throw new BrainIssuanceFailure('unavailable');
       const timeout = AbortSignal.timeout(Math.min(forwardTimeoutMs, Math.max(1, reservation.deadline - now())));
-      const forwarded = AbortSignal.any([signal, timeout]);
+      const forwarded = AbortSignal.any([live, timeout]);
+      forwarded.throwIfAborted();
       let result;
       try {
         result = await forward(backend, backendClient, frame.bearer, minted.token, frame.body, forwarded);
@@ -218,6 +240,7 @@ export async function listenBrainReceiver(config: {
     address: () => server.address(),
     close: () => new Promise<void>((resolve, reject) => {
       ready = false;
+      controls.close();
       for (const socket of connections) socket.destroy();
       server.close(error => error ? reject(new BrainIssuanceFailure('unavailable')) : resolve());
     }),

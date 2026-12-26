@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { createPreparedBrainForward } from '../../src/brain/prepared-brain-forward.ts';
 import { decodeReceiverFrame, encodeReceiverReply, searchBodyBytes } from '../../src/brain/receiver-wire.ts';
+import { controlAlpn, controlHelloBytes, encodeControlHello } from '../../src/brain/receiver-control.ts';
 import { brokerFixtureCertificates } from '../integration/broker-ipc-fixture.ts';
 
 const sender = { senderId: '5d6f2a10-3c4b-4e5f-8a9b-0c1d2e3f4a5b', cgroup: '/gogo/ingress' };
@@ -29,16 +30,25 @@ async function receiverFixture(t: TestContext) {
   const directory = await mkdtemp('/tmp/v2-forward-');
   t.after(() => rm(directory, { recursive: true, force: true }));
   const pki = brokerFixtureCertificates(directory);
-  const seen = { connections: 0, bytes: 0, frames: [] as Buffer[], ended: 0 };
+  // Search connections (one frame, then FIN) and control connections (#576 case 8a) are counted apart.
+  const seen = { connections: 0, bytes: 0, frames: [] as Buffer[], ended: 0, controls: 0, controlBytes: [] as Buffer[] };
   let reply: Reply = 'ok';
   const server = createServer({ ...pki.broker, ca: pki.trust.ca, requestCert: true, rejectUnauthorized: true,
-    minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3' }, (socket: TLSSocket) => {
+    minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ALPNProtocols: [controlAlpn] }, (socket: TLSSocket) => {
+    if (socket.alpnProtocol === controlAlpn) {
+      seen.controls++;
+      socket.on('data', (chunk: Buffer) => { seen.controlBytes.push(Buffer.from(chunk)); });
+      socket.on('error', () => undefined);
+      return;
+    }
     seen.connections++;
     const chunks: Buffer[] = [];
     socket.on('data', (chunk: Buffer) => { seen.bytes += chunk.length; chunks.push(Buffer.from(chunk)); });
     socket.on('end', () => {
-      seen.ended++;
       const received = Buffer.concat(chunks);
+      // A peer that closes before writing (a refused handoff, timing-dependent FIN vs RST) sent no frame.
+      if (received.length === 0) return;
+      seen.ended++;
       seen.frames.push(received);
       if (reply === 'drop') { socket.destroy(); return; }
       socket.end(encodeReceiverReply('ok', 200, Buffer.from('[{"seed":1}]')));
@@ -58,7 +68,8 @@ void test('B1 prepared forward sends no request bytes before handoff and exactly
   const prepare = createPreparedBrainForward({ ...pin, dispatchClock: clock });
   const prepared = await prepare(origin, '/api/v1/search', t.signal, sender);
   await new Promise(resolve => setTimeout(resolve, 50));
-  assert.deepEqual([seen.connections, seen.bytes], [1, 0]);
+  assert.deepEqual([seen.connections, seen.bytes, seen.controls, Buffer.concat(seen.controlBytes).length], [1, 0, 1, 0],
+    'one search and one control connection, no byte on either before handoff');
   const frame = handoffFrame();
   const { response } = await prepared.handoff(frame, t.signal, Date.now() + 30_000, sample());
   const upstream = await response;
@@ -69,6 +80,9 @@ void test('B1 prepared forward sends no request bytes before handoff and exactly
   const decoded = decodeReceiverFrame(seen.frames[0]!.subarray(5));
   assert.equal(decoded.dispatchId, frame.dispatchId);
   assert.deepEqual(Buffer.from(decoded.body), Buffer.from(frame.body));
+  assert.deepEqual(Buffer.concat(seen.controlBytes), encodeControlHello(frame.dispatchId, frame.claimId),
+    'the control channel carried only the dispatch hello');
+  assert.equal(Buffer.concat(seen.controlBytes).length, controlHelloBytes);
   await assert.rejects(prepared.handoff(handoffFrame(), t.signal, Date.now() + 30_000, sample()), { message: 'brain_read_denied' });
   prepared.close();
   prepared.close();
@@ -96,6 +110,7 @@ void test('B1 prepared forward certifies zero bytes on every refusal before the 
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(seen.bytes, 0);
   assert.equal(seen.frames.length, 0);
+  assert.equal(Buffer.concat(seen.controlBytes).length, 0, 'no control byte either');
 });
 
 void test('B1 prepared forward refuses an unpinned origin or receiver identity', async t => {

@@ -19,6 +19,7 @@ import type { ReceiverAuthority } from '../../src/brain/receiver-authority.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { postgresPool } from '../../src/persistence/postgres.ts';
 import { decodeReceiverReply, encodeReceiverFrame, searchBodyBytes } from '../../src/brain/receiver-wire.ts';
+import { controlAlpn, controlChallengeBytes, encodeControlHello } from '../../src/brain/receiver-control.ts';
 import { brokerFixtureCertificates, f05GateIdentity } from '../integration/broker-ipc-fixture.ts';
 
 const dataset = '40970bfd-337f-45e5-9844-5df537179e54';
@@ -199,3 +200,190 @@ void test('B1 dialers announce the pinned DNS identity as SNI when the origin di
     { message: 'brain_read_denied' }, 'a DNS origin must still name the pinned identity');
   assert.deepEqual(seen, []);
 });
+
+// #576 B1 (Astra case 8a): after R and a timely mint window, the receiver mints and forwards only once the still-live
+// ingress answers a fresh control challenge bound to the peer, dispatch and reservation. Real mTLS, real sender; the
+// authority is a stub that parks the mint window until the test releases it (the real authority is the PG-A case).
+async function controlFixture(t: TestContext) {
+  const directory = await mkdtemp('/tmp/v2-receiver-control-');
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const pki = brokerFixtureCertificates(directory);
+  const calls = { backend: 0, mints: 0, reserved: 0 };
+  const backend = createServer({ ...pki.upstream, ca: pki.trust.ca, requestCert: true, rejectUnauthorized: true }, (_req, res) => {
+    calls.backend++;
+    res.writeHead(500).end();
+  });
+  backend.listen(0, '127.0.0.1');
+  await once(backend, 'listening');
+  t.after(() => { backend.closeAllConnections(); return new Promise<void>(resolve => backend.close(() => resolve())); });
+  const origin = 'https://127.0.0.1:' + (backend.address() as AddressInfo).port;
+  const reservationId = '3f1b2c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
+  const scope = { environmentId: 'env', callerScopeId: 'tenant/workspace/product', brainScopeId: 'brain-scope',
+    brainId: 'brain', datasetId: dataset, action: 'search' as const, actorId: 'actor', principalId: 'principal',
+    role: 'service' as const, scopeEpoch: 1, grantId: 'grant', grantRevision: 1, grantEpoch: 1, credentialEpoch: 1,
+    registryIncarnation: 1, searchMode: 'CHUNKS' as const, topK: 1 };
+  let reserved!: () => void;
+  const parked = new Promise<void>(resolve => { reserved = resolve; });
+  let release!: () => void;
+  const released = new Promise<void>(resolve => { release = resolve; });
+  const authority: ReceiverAuthority = {
+    reserve: input => {
+      calls.reserved++;
+      reserved();
+      return Promise.resolve({ reservationId, deadline: input.deadline, tokenExpiresAt: Math.floor(input.deadline / 1_000) * 1_000,
+        scopeDigest: '0'.repeat(64), endpointId: 'endpoint-a', scope });
+    },
+    // Parked after R; the window is still timely when released (the authority's clock is not the cause).
+    mintWindow: async () => {
+      await released;
+      return { timely: true, upper: Date.now() };
+    },
+    ledger: () => assert.fail('a 500 reply reads no receipt'),
+  };
+  const counting = { ...issuer, get kid() { calls.mints++; return issuer.kid; } };
+  const observed: { dispatchId: string; outcome: string }[] = [];
+  const receiver = await listenBrainReceiver({ authority, issuer: counting, observe: event => observed.push({ ...event }), pin: {
+    ...pki.trust, ...pki.broker, host: '127.0.0.1', port: 0, ingressPeers: ['urn:gogo:worker'],
+    backend: { ...pki.trust, endpointId: 'endpoint-a', origin, serverIdentity: '127.0.0.1', audience },
+    backendClient: pki.worker,
+  } });
+  t.after(() => receiver.close());
+  const port = (receiver.address() as AddressInfo).port;
+  const forwardPin = { ...pki.trust, ...pki.worker, receiverUri: 'urn:gogo:broker', host: '127.0.0.1', port, origins: [origin],
+    dispatchClock: clock };
+  // Settles when the receiver either reports a control outcome for the dispatch or answers the caller.
+  const settled = async (dispatchId: string) => {
+    for (let tries = 0; tries < 100 && !observed.some(event => event.dispatchId === dispatchId); tries++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    // Any forward would have started synchronously after the outcome; give the backend a moment to see it.
+    await new Promise(resolve => setTimeout(resolve, 200));
+  };
+  return { pki, calls, origin, port, forwardPin, parked, release, observed, settled, reservationId };
+}
+
+async function handoff(pin: Parameters<typeof createPreparedBrainForward>[0], origin: string, signal: AbortSignal) {
+  const prepared = await createPreparedBrainForward(pin)(origin, '/api/v1/search', signal, sender);
+  const now = clock.nowMs();
+  const frame = receiverFrame();
+  const { response } = await prepared.handoff(frame, signal, Date.now() + 30_000,
+    { domain: clock.domain, beforeMs: now, afterMs: now, remainingMicros: 30_000_000 });
+  void response.catch(() => undefined);
+  return { prepared, response, frame };
+}
+
+void test('B1 receiver: an ingress cancel after R, released while still timely, mints nothing and forwards nothing', async t => {
+  const f = await controlFixture(t);
+  const ingress = new AbortController();
+  const { frame } = await handoff(f.forwardPin, f.origin, ingress.signal);
+  await f.parked;
+  ingress.abort();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  f.release();
+  await f.settled(frame.dispatchId);
+  assert.deepEqual([f.calls.reserved, f.calls.mints, f.calls.backend], [1, 0, 0], 'R = 1, zero mints, zero backend requests');
+  assert.equal(f.observed.length, 1);
+  assert.equal(f.observed[0]?.dispatchId, frame.dispatchId);
+  assert.notEqual(f.observed[0]?.outcome, 'proved', 'the control exchange failed or closed');
+});
+
+void test('B1 receiver: ingress death after R abandons the burned reservation', async t => {
+  const f = await controlFixture(t);
+  const { prepared, frame } = await handoff(f.forwardPin, f.origin, t.signal);
+  await f.parked;
+  prepared.close();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  f.release();
+  await f.settled(frame.dispatchId);
+  assert.deepEqual([f.calls.reserved, f.calls.mints, f.calls.backend], [1, 0, 0]);
+  assert.deepEqual(f.observed.map(event => event.outcome), ['closed']);
+});
+
+void test('B1 receiver: a stale, cross-dispatch or ambiguous control reply never mints', async t => {
+  const answers: [string, (challenge: Buffer) => Buffer, string][] = [
+    ['cross-dispatch reply', challenge => {
+      const answer = Buffer.from(challenge);
+      answer[1] = 0x13;
+      answer.fill(7, 2, 18);
+      return answer;
+    }, 'mismatch'],
+    ['other reservation', challenge => {
+      const answer = Buffer.from(challenge);
+      answer[1] = 0x13;
+      answer.fill(7, 18, 34);
+      return answer;
+    }, 'mismatch'],
+    ['stale nonce', challenge => {
+      const answer = Buffer.from(challenge);
+      answer[1] = 0x13;
+      answer.fill(0, 34);
+      return answer;
+    }, 'mismatch'],
+    ['echoed challenge opcode', challenge => Buffer.from(challenge), 'mismatch'],
+  ];
+  for (const [label, answer, outcome] of answers) {
+    await t.test(label, async t => {
+      const f = await controlFixture(t);
+      const frame = receiverFrame();
+      const control = await rawControl(f.pki, f.port, frame.dispatchId, frame.claimId, answer);
+      const data = await rawData(f.pki, f.port, frame);
+      await f.parked;
+      f.release();
+      await f.settled(frame.dispatchId);
+      control.destroy();
+      data.destroy();
+      assert.deepEqual([f.calls.reserved, f.calls.mints, f.calls.backend], [1, 0, 0], label);
+      assert.deepEqual(f.observed.map(event => event.outcome), [outcome], label);
+    });
+  }
+  await t.test('two control channels for one dispatch', async t => {
+    const f = await controlFixture(t);
+    const frame = receiverFrame();
+    const echo = (challenge: Buffer) => { const reply = Buffer.from(challenge); reply[1] = 0x13; return reply; };
+    const first = await rawControl(f.pki, f.port, frame.dispatchId, frame.claimId, echo);
+    const second = await rawControl(f.pki, f.port, frame.dispatchId, frame.claimId, echo);
+    const data = await rawData(f.pki, f.port, frame);
+    await f.parked;
+    f.release();
+    await f.settled(frame.dispatchId);
+    for (const socket of [first, second, data]) socket.destroy();
+    assert.deepEqual([f.calls.reserved, f.calls.mints, f.calls.backend], [1, 0, 0]);
+    assert.deepEqual(f.observed.map(event => event.outcome), ['ambiguous']);
+  });
+});
+
+void test('B1 receiver: a live control channel forwards exactly once', async t => {
+  const f = await controlFixture(t);
+  const { prepared, response, frame } = await handoff(f.forwardPin, f.origin, t.signal);
+  await f.parked;
+  f.release();
+  assert.equal((await response).status, 500, 'the backend status is relayed without a body');
+  prepared.close();
+  await f.settled(frame.dispatchId);
+  assert.deepEqual([f.calls.reserved, f.calls.mints, f.calls.backend], [1, 1, 1], 'one mint, one backend request');
+  assert.deepEqual(f.observed, [{ dispatchId: frame.dispatchId, outcome: 'proved' }]);
+});
+
+async function rawControl(pki: ReturnType<typeof brokerFixtureCertificates>, port: number, dispatchId: string, claimId: string,
+  answer: (challenge: Buffer) => Buffer) {
+  const socket = connect({ host: '127.0.0.1', port, ca: pki.trust.ca, ...pki.worker, checkServerIdentity: () => undefined,
+    minVersion: 'TLSv1.3', ALPNProtocols: [controlAlpn] });
+  socket.on('error', () => undefined);
+  await once(socket, 'secureConnect');
+  socket.write(encodeControlHello(dispatchId, claimId));
+  let buffered = Buffer.alloc(0);
+  socket.on('data', (chunk: Buffer) => {
+    buffered = Buffer.concat([buffered, chunk]);
+    if (buffered.length === controlChallengeBytes) socket.write(answer(buffered));
+  });
+  return socket;
+}
+
+async function rawData(pki: ReturnType<typeof brokerFixtureCertificates>, port: number, input: ReturnType<typeof receiverFrame>) {
+  const socket = connect({ host: '127.0.0.1', port, ca: pki.trust.ca, ...pki.worker, checkServerIdentity: () => undefined,
+    minVersion: 'TLSv1.3' });
+  socket.on('error', () => undefined);
+  await once(socket, 'secureConnect');
+  socket.end(encodeReceiverFrame(input));
+  return socket;
+}

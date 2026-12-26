@@ -20,6 +20,7 @@ import type { DispatchClock } from '../../src/brain/ingress.ts';
 import { createPreparedBrainForward } from '../../src/brain/prepared-brain-forward.ts';
 import type { PreparedBrainForward } from '../../src/brain/ingress.ts';
 import { admissionHeader, listenBrainReceiver } from '../../src/brain/receiver.ts';
+import type { ControlObservation } from '../../src/brain/receiver-control.ts';
 import { createReceiverAuthority } from '../../src/brain/receiver-authority.ts';
 import type { ReceiverAuthority } from '../../src/brain/receiver-authority.ts';
 import { cogneeSearchResponse, openSealedSearch } from '../../src/brain/adapters/cognee.ts';
@@ -213,9 +214,12 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
   const pki = brokerFixtureCertificates(directory);
   const authority = createReceiverAuthority({ pool: open('brain_receiver', 1), denials: journal, inventoryDigest: inventory });
   const receivers = new Set<Awaited<ReturnType<typeof listenBrainReceiver>>>();
+  // #576 case 8a: every receiver's dispatch-correlated control outcome (proved, closed, missing, mismatch, ...).
+  const controlEvents: ControlObservation[] = [];
   t.after(() => Promise.all([...receivers].map(running => running.close().catch(() => undefined))));
   async function startReceiver(options: { authority?: ReceiverAuthority; backendClient?: { cert: Buffer; key: Buffer } } = {}) {
-    const running = await listenBrainReceiver({ authority: options.authority ?? authority, issuer: { issuer: stack.issuer,
+    const running = await listenBrainReceiver({ observe: event => { controlEvents.push(event); },
+      authority: options.authority ?? authority, issuer: { issuer: stack.issuer,
       kid: stack.kid, privateKey: createPrivateKey(stack.admissionKey) }, pin: {
       ...pki.trust, ...pki.broker, host: '127.0.0.1', port: 0, ingressPeers: ['urn:gogo:worker'],
       backend: { ca: stack.gateCa, caFingerprint: stack.gateCaFingerprint, endpointId, origin: stack.frontOrigin,
@@ -387,5 +391,7 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
       receiver = await startReceiver();
       return receiver;
     },
+    /** The receivers' control outcomes for one dispatch, in order. */
+    controlOutcomes: (dispatchId: string) => controlEvents.filter(event => event.dispatchId === dispatchId).map(event => event.outcome),
     startReceiver, startReplica, sendFrame, preparedTo, copyFrame, setTee(next: ((frame: ReceiverFrame) => void) | undefined) { tee = next; } };
 }

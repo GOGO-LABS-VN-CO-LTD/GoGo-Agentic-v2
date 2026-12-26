@@ -416,6 +416,17 @@ async function insertGoal(sql: Sql, goal: Goal, epoch: number) {
     VALUES ($1,$2,$3,$4) ON CONFLICT (scope_id,goal_id) DO NOTHING`, [...keys, epoch, workflowKey(goal.environmentId, goal.path)]);
 }
 
+// The claimed Telegram planning gate (0126), on the publishing transaction right before the plan row: a plan ID that
+// belongs to a claimed attempt publishes only through that attempt's bound command, the sealed candidate's digest and a
+// live attempt fence for the calling worker. Any other plan ID answers 'none' and takes the generic path unchanged.
+async function claimedPublishGate(sql: Sql, command: Extract<InternalCommand, { kind: 'publish_plan' }>) {
+  const { rows } = await sql.query('SELECT v2.telegram_planning_publish_gate($1,$2,$3,$4,$5) AS gate',
+    [command.plan.path.planId, command.commandId, canonicalDigest(command), command.expectedRevision, planDigest(command.plan)]);
+  const gate = z.string().parse(rows[0]?.gate);
+  if (gate !== 'none' && gate !== 'live') return deny(gate === 'publish_unbound' || gate === 'publish_binding_mismatch'
+    ? 'claimed_publish_binding' : 'claimed_publish_fenced');
+}
+
 async function insertPlan(sql: Sql, plan: PlanVersion) {
   const keys = [...goalKey(plan.path), plan.path.planId];
   const bytes = planBytes(plan);
@@ -973,8 +984,9 @@ export class Commands {
     const purpose = operationRegistry.get(operation ?? '')?.purposes[0] ?? 'access-control';
     const preplanCloseIssuance = command.kind === 'goal_control' && command.control.kind === 'cancel'
       && Boolean(this.authority?.resolvePreplanCloseGrant);
+    // A publish may target a claimed Telegram planning attempt (0126): its fence keys follow the shared recovery lock.
     return this.#commandBroker(context, command).run(context, { purpose, action: 'read', ...(proof && { order: proof }),
-      ...(preplanCloseIssuance && { preplanCloseIssuance: true }) },
+      ...(preplanCloseIssuance && { preplanCloseIssuance: true }), ...(command.kind === 'publish_plan' && { recoveryShared: true as const }) },
       sql => this.#execute(sql, context, command, proof, false, purpose, environmentId, stageIntake, telegramUpdate));
   }
 
@@ -1225,6 +1237,11 @@ export class Commands {
       // There is no Goal head to lock on the first create. Serialize an exact command retry before recording its receipt.
       await sql.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [canonicalDigest({ scope: keys[0], commandId: command.commandId })]);
     }
+    // Any publish of a claimed attempt's plan ID shares that attempt's fence keys before the Goal head lock (0126), whether
+    // or not the caller names the claim; the gate before insertPlan then reads a fence that cannot move under it.
+    if (sameTenant && command.kind === 'publish_plan') {
+      await sql.query('SELECT v2.telegram_planning_publish_lock($1) AS claimed', [command.plan.path.planId]);
+    }
     let head = sameTenant && command.kind !== 'create_goal'
       ? await findGoalHead(sql, command.path, command.kind === 'workflow_block' ? 'metadata' : 'projection') : undefined;
     const existing = sameTenant ? await sql.query(`SELECT request_hash, body, actor_id, principal_id FROM v2.inbox
@@ -1424,6 +1441,7 @@ export class Commands {
             || command.plan.planning.replan
             || !sameSubject(command.plan.requestedBy, context.principal.subject)) return deny('invalid_plan_binding');
         await checkPlanReview(sql, context, command.plan, this.authority?.resolvePlanDigests ?? deny('candidate_authority_unavailable'), true);
+        await claimedPublishGate(sql, command);
         await insertPlan(sql, command.plan);
         return { ...state, ...this.#reviewNotice(command.path), planId: command.plan.path.planId, admissionOpen: false, kind: 'goal_phase',
           control: await planControl(sql, command.plan, head.sequence + 1, 'plan'), reference: reference(command.plan.path.planId, command.plan) };

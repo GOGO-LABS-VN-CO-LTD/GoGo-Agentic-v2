@@ -22,7 +22,7 @@ import type { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import { provision } from './pg-fixture.ts';
 import { claimedPromptOf } from './fixtures/claimed-prompts.ts';
-import { blockedBy, holdInTransaction } from './fixtures/lock-barrier.ts';
+import { blockedBy, holderPid, holdInTransaction, pending } from './fixtures/lock-barrier.ts';
 import { planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
 import { claimedEvidenceReader, prepareClaimedSynthesis as prepareClaimedTurn } from '../../src/reasoning/claimed-evidence.ts';
 import { directInputExpiryRead, directInputExpiryRestore, directInputSwaps } from './fixtures/direct-input-swaps.ts';
@@ -62,7 +62,8 @@ const denied = (code: string) => (error: unknown) => error instanceof Error && e
 // The worker, the planner adapter and the verifier cannot reach the CLI entry; the API-only writers refuse a CLI turn.
 // Commits three critic starts (window calls +3); the held start keeps its reservation.
 export async function telegramPlanningCliDispatchCases(input: {
-  admin: ConnectionPool; claims: TelegramPlanningClaims; worker: TenantContext; workerBroker: PrincipalBroker<unknown>;
+  admin: ConnectionPool; race?: ConnectionPool | undefined; claims: TelegramPlanningClaims; worker: TenantContext;
+  workerBroker: PrincipalBroker<unknown>;
   binding: PlanningClaimsBinding; policy: ClaimedStart['policy']; planning: ClaimedStart['planning'];
   live: { goal: GoalPath; receipt: PlanningClaimReceipt; claimRef: PlanningClaimRef; turn: ClaimedTurn };
   decrypt?: ArtifactDecryptor | undefined;
@@ -451,11 +452,15 @@ export async function telegramPlanningCliDispatchCases(input: {
       FROM v2.telegram_planning_cli_sessions WHERE scope_id = $1 AND turn_id = $2`, [scope, turn.turnId]))?.n);
     const startState = async (turn: ClaimedTurn) => (await one(`SELECT dispatch_state FROM v2.telegram_planning_starts
       WHERE scope_id = $1 AND turn_id = $2`, [scope, turn.turnId]))?.dispatch_state;
-    const revokeHeld = holdInTransaction();
-    const revoking = revokeTelegramPlanningDirectInput(admin, binding, 'direct-input-1', revokeHeld.hook);
-    const revokePid = await revokeHeld.pid;
-    const blockedCli = supervisor.dispatch(lostTurn, lostStart.leaseId, 'Critique');
-    assert.equal((await blockedBy(admin, revokePid)).length, 1);
+    // Every racer runs on `race`; the one-connection `admin` pool only observes.
+    const { race } = input;
+    assert.ok(race, 'the revoke-vs-dispatch races need their own pool');
+    const raceSupervisor = new ClaimedCliDispatch(race, environmentId, lostTurn.tool.manifestId, spawn, journal);
+    const revokeHeld = holdInTransaction('CLI revoke-first');
+    const revoking = pending(revokeTelegramPlanningDirectInput(race, binding, 'direct-input-1', revokeHeld.hook));
+    const revokePid = await holderPid(revokeHeld, [revoking]);
+    const blockedCli = pending(raceSupervisor.dispatch(lostTurn, lostStart.leaseId, 'Critique'));
+    assert.equal((await blockedBy(admin, revokeHeld, revokePid, [revoking, blockedCli], 'CLI dispatch waits on revoke')).length, 1);
     revokeHeld.release();
     assert.equal(await revoking, true);
     assert.deepEqual(await blockedCli, { kind: 'refused' });
@@ -512,13 +517,13 @@ export async function telegramPlanningCliDispatchCases(input: {
     // revoke waits on it. The CAS commits and exactly one session launches, though the revoke commits before the launch;
     // a replay launches nothing; a fresh pending critic start under the revoked authorization refuses.
     const failingJournal: CliJournal = { ...journal, write: () => Promise.reject(new Error('journal_disk')) };
-    const casHeld = holdInTransaction();
-    const heldRun = new ClaimedCliDispatch(admin, environmentId, heldTurn.tool.manifestId,
+    const casHeld = holdInTransaction('CLI CAS-first');
+    const heldRun = pending(new ClaimedCliDispatch(race, environmentId, heldTurn.tool.manifestId,
       ({ sessionId }) => spawn({ sessionId }), failingJournal, randomUUID, () => undefined, { afterCas: casHeld.hook })
-      .dispatch(heldTurn, heldStart.leaseId, 'Critique');
-    const casPid = await casHeld.pid;
-    const revokeAfter = revokeTelegramPlanningDirectInput(admin, binding, 'direct-input-1');
-    assert.equal((await blockedBy(admin, casPid)).length, 1);
+      .dispatch(heldTurn, heldStart.leaseId, 'Critique'));
+    const casPid = await holderPid(casHeld, [heldRun]);
+    const revokeAfter = pending(revokeTelegramPlanningDirectInput(race, binding, 'direct-input-1'));
+    assert.equal((await blockedBy(admin, casHeld, casPid, [heldRun, revokeAfter], 'revoke waits on CLI CAS')).length, 1);
     casHeld.release();
     await assert.rejects(heldRun, /journal_disk/u);
     assert.equal(await revokeAfter, true);

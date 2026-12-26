@@ -36,8 +36,10 @@ const DirectInputFacts = z.strictObject({
 
 // The session each use runs under: disclosure to a signed destination is an export (purpose verify); citation is a read
 // (purpose reason). The definer refuses any other pairing.
-export const directInputRequest = (use: DirectInputUse) =>
-  use === 'citation' ? { action: 'read', purpose: 'reason' } as const : { action: 'export', purpose: 'verify' } as const;
+// The shared recovery lock (171,2) first, as every claimed planning read: the lock order the fence keys continue.
+export const directInputRequest = (use: DirectInputUse) => use === 'citation'
+  ? { action: 'read', purpose: 'reason', recoveryShared: true } as const
+  : { action: 'export', purpose: 'verify', recoveryShared: true } as const;
 
 // On the caller's transaction, which must run under `directInputRequest(use)` as the attempt's worker.
 export async function readClaimedDirectInput(sql: Sql, worker: TenantContext, binding: PlanningClaimsBinding,

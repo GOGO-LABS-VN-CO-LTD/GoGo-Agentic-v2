@@ -155,4 +155,17 @@ ALTER FUNCTION v2.telegram_planning_direct_input(text,text,text,text) OWNER TO v
 REVOKE ALL ON FUNCTION v2.telegram_planning_direct_input(text,text,text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.telegram_planning_direct_input(text,text,text,text) TO v2_app;
 
+-- tgp1b-intake-design.md §1: the stored synthesis turn's digest and bound context (evidence manifest and prompt digests),
+-- read by the provider adapter in its compare-and-set transaction before any dispatch. NULL for an unknown turn or one
+-- without a bound context.
+CREATE FUNCTION v2.claimed_turn_prompt_binding(target_turn text) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+  SELECT jsonb_build_object('turnDigest', t.turn_digest, 'context', t.body->'context')
+  FROM v2.telegram_planning_turns t
+  WHERE t.scope_id = v2.selected_scope() AND t.turn_id = target_turn AND jsonb_typeof(t.body->'context') = 'object'
+$$;
+ALTER FUNCTION v2.claimed_turn_prompt_binding(text) OWNER TO v2_policy;
+REVOKE ALL ON FUNCTION v2.claimed_turn_prompt_binding(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.claimed_turn_prompt_binding(text) TO v2_planner_adapter;
+
 REVOKE CREATE ON SCHEMA v2 FROM v2_policy;

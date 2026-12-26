@@ -57,7 +57,10 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
     capMicros: 851_968, worker: { actorId: 'planning-worker', principalId: 'planning-worker' }, grantor: owner.principal.subject,
     policyVersion: fixtureDeployment.rolePolicy.policyId,
     // tgp1b-intake-design.md §1, test qualification only: the harness Owner key signs the direct-input authorization.
-    directInput: true });
+    directInput: true,
+    // tgp1b-intake-design.md §4: signed acceptance requirements park before spend until an acceptance register is
+    // collected (Owner item); the lane commissions none so the claimed synthesis positive path can run.
+    acceptance: [] });
   const claimsFor = (draft: TelegramPlanningClaims) => signPlanningManifest(draft, key.privateKey);
   const edit = (change: (draft: TelegramPlanningClaims) => void, signer = key.privateKey) => {
     const draft = structuredClone(claims);

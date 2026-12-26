@@ -19,7 +19,7 @@ import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import { gogo } from '../contracts/fixtures.ts';
 import { fakeOpenRouter } from '../fixtures/fake-openrouter.ts';
 import { brokerFixtureCertificates } from '../integration/broker-ipc-fixture.ts';
-import { planningTestClaims, planningTestKey } from '../fixtures/telegram-planning-manifest.ts';
+import { planningTestClaims, planningTestKey, planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
 
 // tgp1b-adapter.md over a real mTLS Unix socket. The adapter's dispatcher here is a fake standing in for the 0118
 // compare-and-set (exactly one caller per start wins); the database side is the PG-A case's job.
@@ -47,7 +47,8 @@ const facts = { goalId: 'tg-' + 'a'.repeat(64), createCursor: { lineage: '000000
   token: 'c'.repeat(64) }, snapshot: { repositoryId: claims.repositories[0]!.repositoryId, commit: 'f'.repeat(40),
   files: files.map(({ path, digest }) => ({ path, digest })) }, files,
 input: { scope: gogo, brain: 'telegram-intake', ref: { evidenceId: 'tg-' + 'a'.repeat(64), revision: 1, digest: '9'.repeat(64) } } };
-const turn: ClaimedTurn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute });
+const turn: ClaimedTurn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute,
+  context: planningTestTurnContext() });
 const leaseId = 'tgp-lease-' + '7'.repeat(64);
 const adapterUri = 'urn:gogo:broker';
 const workerUri = 'urn:gogo:worker';
@@ -130,6 +131,9 @@ void test('#574 planner adapter: a reply without a provider request ID parks and
   const pool = { end: () => Promise.resolve(), connect: () => Promise.resolve({ release: () => undefined,
     query: (statement: string) => {
       statements.push(statement.replace(/\s+/gu, ' ').trim().slice(0, 60));
+      if (statement.includes('claimed_turn_prompt_binding')) {
+        return Promise.resolve({ rows: [{ bound: { turnDigest: canonicalDigest(turn), context: turn.context } }], rowCount: 1 });
+      }
       if (statement.includes('dispatch_claimed_turn')) {
         return Promise.resolve({ rows: [{ dispatched: { turnId: turn.turnId, invocation: turn.invocation, leaseId, remainingMs: 60_000 } }], rowCount: 1 });
       }
@@ -154,6 +158,39 @@ void test('#574 planner adapter: a reply without a provider request ID parks and
     /'tgp-correlation-' \|\| v2\.g5_canonical_digest\(jsonb_build_array\('tgp-dispatch-correlation-v1', invocation, lease\)\)/u);
 });
 
+// tgp1b-intake-design.md §1 at the adapter: the stored turn's bound context is read in the compare-and-set transaction.
+// Another prompt, a stored turn with another digest or context, or no stored context refuses before the CAS: no
+// dispatch, no provider POST.
+void test('#574 planner adapter: only the prompt the stored turn binds reaches the CAS and the provider', async () => {
+  const { ClaimedPlannerDispatch } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const run = async (bound: unknown, prompt: string) => {
+    const statements: string[] = [];
+    let posts = 0;
+    const pool = { end: () => Promise.resolve(), connect: () => Promise.resolve({ release: () => undefined,
+      query: (statement: string) => {
+        statements.push(statement);
+        if (statement.includes('claimed_turn_prompt_binding')) return Promise.resolve({ rows: [{ bound }], rowCount: 1 });
+        if (statement.includes('dispatch_claimed_turn')) {
+          return Promise.resolve({ rows: [{ dispatched: { turnId: turn.turnId, invocation: turn.invocation, leaseId, remainingMs: 60_000 } }], rowCount: 1 });
+        }
+        return Promise.resolve({ rows: [{ ok: true }], rowCount: 1 });
+      } }) };
+    const outcome = await new ClaimedPlannerDispatch(pool, environmentId, () => {
+      posts += 1;
+      return Promise.resolve({ ok: true, receipt: { ...lost, providerRequestId: 'gen-1' }, proposal: {}, billedMicros: 0 } as PlannerResult);
+    }).dispatch(turn, leaseId, prompt);
+    return { outcome, posts, cas: statements.some(statement => statement.includes('dispatch_claimed_turn')) };
+  };
+  const stored = { turnDigest: canonicalDigest(turn), context: turn.context };
+  assert.deepEqual(await run(stored, 'Plan this objective, then spend'), { outcome: { kind: 'refused' }, posts: 0, cas: false });
+  assert.deepEqual(await run({ ...stored, turnDigest: 'e'.repeat(64) }, 'Plan this objective'), { outcome: { kind: 'refused' }, posts: 0, cas: false });
+  assert.deepEqual(await run({ ...stored, context: { ...turn.context!, manifestDigest: 'e'.repeat(64) } }, 'Plan this objective'),
+    { outcome: { kind: 'refused' }, posts: 0, cas: false });
+  assert.deepEqual(await run(null, 'Plan this objective'), { outcome: { kind: 'refused' }, posts: 0, cas: false });
+  assert.deepEqual(await run(stored, 'Plan this objective'), { outcome: { kind: 'answered', result: { ok: true,
+    receipt: { ...lost, providerRequestId: 'gen-1' }, proposal: {}, billedMicros: 0 } }, posts: 1, cas: true });
+});
+
 void test('#574 planner adapter IPC wire carries the parked outcome', async () => {
   const { PlannerDispatchReply } = await import('../../src/reasoning/planner-ipc-wire.ts');
   assert.deepEqual(PlannerDispatchReply.parse({ kind: 'parked' }), { kind: 'parked' });
@@ -166,6 +203,9 @@ function recordingPool() {
   const binds: unknown[][] = [];
   const pool = { end: () => Promise.resolve(), connect: () => Promise.resolve({ release: () => undefined,
     query: (statement: string, values: unknown[] = []) => {
+      if (statement.includes('claimed_turn_prompt_binding')) {
+        return Promise.resolve({ rows: [{ bound: { turnDigest: canonicalDigest(turn), context: turn.context } }], rowCount: 1 });
+      }
       if (statement.includes('dispatch_claimed_turn')) {
         return Promise.resolve({ rows: [{ dispatched: { turnId: turn.turnId, invocation: turn.invocation, leaseId, remainingMs: 60_000 } }], rowCount: 1 });
       }
@@ -243,12 +283,12 @@ void test('#574 session_id is sent only when set; a non-2xx reply keeps a valida
   const rejected = fakeOpenRouter({ status: 502, rejectedBody: { id: 'gen-rejected-1', error: { message: 'upstream' } } });
   const withId = recordingPool();
   assert.deepEqual(await new ClaimedPlannerDispatch(withId.pool, environmentId,
-    verifiedPlannerTurn(openRouterTurn('planner-key', rejected.fetcher), productionPlannerRoute, 300_000)).dispatch(turn, leaseId, 'Plan'), { kind: 'parked' });
+    verifiedPlannerTurn(openRouterTurn('planner-key', rejected.fetcher), productionPlannerRoute, 300_000)).dispatch(turn, leaseId, 'Plan this objective'), { kind: 'parked' });
   assert.deepEqual(withId.binds.map(values => values[2]), ['gen-rejected-1']);
   for (const body of [{ error: { message: 'no id' } }, { id: 'not-a-generation; drop' }, { id: null }]) {
     const none = recordingPool();
     assert.deepEqual(await new ClaimedPlannerDispatch(none.pool, environmentId, verifiedPlannerTurn(openRouterTurn('planner-key',
-      fakeOpenRouter({ status: 500, rejectedBody: body }).fetcher), productionPlannerRoute, 300_000)).dispatch(turn, leaseId, 'Plan'), { kind: 'parked' });
+      fakeOpenRouter({ status: 500, rejectedBody: body }).fetcher), productionPlannerRoute, 300_000)).dispatch(turn, leaseId, 'Plan this objective'), { kind: 'parked' });
     assert.deepEqual(none.binds, [], JSON.stringify(body));
   }
 });

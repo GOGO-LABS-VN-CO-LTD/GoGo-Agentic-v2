@@ -1,5 +1,5 @@
 import { providerVerifiedModel } from '../contracts/cli.ts';
-import { canonicalDigest } from '../contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import { deny } from '../contracts/scope.ts';
 import { ClaimedPlanningStore, startClaimedPlanningTurn } from '../persistence/telegram-planning-start.ts';
 import type { ClaimedStart } from '../persistence/telegram-planning-start.ts';
@@ -25,6 +25,10 @@ export type ClaimedSynthesisPorts = {
 
 export async function runClaimedSynthesis(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string) {
   if (input.turn.role !== 'synthesis' || input.turn.slot !== 'synthesis') return deny('claimed_turn_binding');
+  // tgp1b-intake-design.md §1: only the prompt whose digest the stored turn binds is ever sent.
+  if (!input.turn.context || sha256(Buffer.from(prompt, 'utf8')) !== input.turn.context.promptDigest) {
+    return deny('claimed_turn_prompt_binding');
+  }
   return runClaimedTurn(input, ports, prompt, seal);
 }
 

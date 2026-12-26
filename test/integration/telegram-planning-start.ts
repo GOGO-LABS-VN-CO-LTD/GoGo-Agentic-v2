@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import { snapshotTarget, telegramSnapshotWriter } from '../../src/context/telegram-snapshot.ts';
@@ -22,11 +22,14 @@ import type { ProviderRequestReadback } from '../../src/persistence/telegram-pla
 import { buildClaimedTurn, TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
+import { planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
+import { prepareClaimedSynthesis as prepareClaimedTurn } from '../../src/reasoning/claimed-evidence.ts';
 import { provision } from './pg-fixture.ts';
 import { telegramPlanningFenceCases } from './telegram-planning-fence.ts';
 import { telegramPlanningCliDispatchCases } from './telegram-planning-cli-dispatch.ts';
 import { telegramSnapshotTestKey } from './telegram-planning-turns.ts';
 import { telegramPlanningLostRequestCases } from './telegram-planning-lost-request.ts';
+import { bindClaimedPrompt, claimedPromptOf } from './fixtures/claimed-prompts.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
 const denied = (code: string) => (error: unknown) => error instanceof Error && error.message === code;
@@ -52,12 +55,39 @@ export async function prepareClaimedSynthesis({ admin, claims, worker, workerBro
     collectorPrincipalId: 'telegram-snapshot-reader', observedAt: live.receipt.issuedAt }, claims, target,
   { commit, files: target.paths.map(path => ({ path, bytes: new TextEncoder().encode(`${commit}:${path}`) })) });
   const turns = new TelegramPlanningTurns(workerBroker.transactions, worker, () => binding);
+  // tgp1b-intake-design.md §1, I2 GREEN on real roles: the claimed path exports the Owner-authorized direct input (0128
+  // definer, synthesis use) and the snapshot files (the worker's goal-artifact collector, export/verify grant port), in
+  // turn order; builds the prompt from those exact values; binds the evidence manifest and prompt digests into the turn
+  // and stores it before any start. Only the snapshot key opens: an intake-key lookup throws.
+  const snapshots = new ArtifactEncryption(() => Promise.resolve(telegramSnapshotTestKey));
+  const opened: string[] = [];
+  const open: ArtifactDecryptor = (keyId, ciphertext, sealed) => {
+    opened.push(keyId);
+    if (keyId !== keyIdSnapshot) return Promise.reject(new Error('claimed_evidence_key'));
+    return snapshots.open(keyId, ciphertext, sealed);
+  };
+  const keyIdSnapshot = keyId;
+  const planning = new TelegramPlanningAttempts(workerBroker.transactions, worker, () => binding);
+  const denials: unknown[] = [];
+  const prepare = () => prepareClaimedTurn({ broker: workerBroker, worker, binding: () => binding, claims, planning, goal: live.goal,
+    open, turns, receipt: live.receipt, route: productionPlannerRoute, signal: new AbortController().signal,
+    denials: denial => denials.push(denial) });
+  const ready = await prepare();
+  assert.equal(ready.kind, 'ready', JSON.stringify({ ready, denials }));
+  if (ready.kind !== 'ready') throw new Error('unreachable');
+  assert.deepEqual(denials, []);
+  assert.ok(opened.length > 0 && opened.every(id => id === keyId));
   const facts = await turns.facts(live.claimRef);
   assert.ok(facts);
-  const turn = buildClaimedTurn({ receipt: live.receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute });
-  const prepared = await turns.prepare(turn);
-  assert.equal(prepared.kind, 'prepared');
-  return { turn, turnDigest: canonicalDigest(turn) };
+  // The stored turn is the canonical turn of those facts with the bound context; the prompt is the one it binds.
+  assert.equal(canonicalDigest(ready.turn), canonicalDigest(buildClaimedTurn({ receipt: live.receipt, claims, facts, slot: 'synthesis',
+    route: productionPlannerRoute, context: ready.turn.context ?? planningTestTurnContext('missing') })));
+  assert.equal(ready.turn.context?.promptDigest, sha256(Buffer.from(ready.prompt, 'utf8')));
+  assert.ok(ready.prompt.includes(JSON.stringify(live.goal.goalId)) || ready.prompt.includes(live.goal.goalId));
+  // Restart: the same export again returns the stored turn and the same prompt (re-export equality).
+  assert.deepEqual(await prepare(), ready);
+  bindClaimedPrompt(ready.turn, ready.prompt);
+  return { turn: ready.turn, turnDigest: ready.turnDigest };
 }
 
 // TGP-P1b budget (#574, tgp1b-budget.md §1, tgp1b-cap.md) against real roles, on two live claimed attempts of one route:
@@ -337,13 +367,13 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   };
   const dispatcher = new ClaimedPlannerDispatch(admin, environmentId, planner);
   // A lease that is not the start's never dispatches.
-  assert.deepEqual(await dispatcher.dispatch(winner.turn, 'tgp-lease-' + '0'.repeat(64), 'Plan'), { kind: 'refused' });
+  assert.deepEqual(await dispatcher.dispatch(winner.turn, 'tgp-lease-' + '0'.repeat(64), claimedPromptOf(winner.turn)), { kind: 'refused' });
   assert.equal(await dispatchState(winner), 'pending');
   // Row 6: two concurrent IPC requests for the same start, then a replay (a lost ACK retried): exactly one POST.
-  const dispatched = await Promise.all([dispatcher.dispatch(winner.turn, started.leaseId, 'Plan'),
-    dispatcher.dispatch(winner.turn, started.leaseId, 'Plan')]);
+  const dispatched = await Promise.all([dispatcher.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn)),
+    dispatcher.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn))]);
   assert.deepEqual(dispatched.map(outcome => outcome.kind).sort(), ['answered', 'refused']);
-  assert.deepEqual(await dispatcher.dispatch(winner.turn, started.leaseId, 'Plan'), { kind: 'refused' });
+  assert.deepEqual(await dispatcher.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn)), { kind: 'refused' });
   assert.equal(posts, 1);
   assert.equal(await dispatchState(winner), 'dispatched');
   // The worker has no dispatch of its own any more, and cannot run the adapter's compare-and-set.
@@ -411,7 +441,7 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   // superuser's write). Its settlement (failed, cost unknown, not reported) still runs while the grant is expired.
   const loserExpiry = await exportGrant(loser);
   await setGrantExpiry(loser, "issued_at + interval '1 millisecond'");
-  assert.deepEqual(await dispatcher.dispatch(loser.turn, loserStarted.leaseId, 'Plan'), { kind: 'refused' });
+  assert.deepEqual(await dispatcher.dispatch(loser.turn, loserStarted.leaseId, claimedPromptOf(loser.turn)), { kind: 'refused' });
   assert.equal(posts, 1);
   assert.equal(await dispatchState(loser), 'pending');
   await assert.rejects(reconciler.recordStop(loser.turn, { terminal: 'provider_terminal', proofId: proof(loser, 'pending'),

@@ -10,9 +10,10 @@ import { runClaimedSynthesis } from '../../src/reasoning/claimed-planning.ts';
 import type { ClaimedSynthesisPorts } from '../../src/reasoning/claimed-planning.ts';
 import { lost } from '../../src/reasoning/receipt.ts';
 import { gogo } from '../contracts/fixtures.ts';
+import { planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
 
 // The ports are fakes: PostgreSQL's start-once, fence and settlement checks are the PG-A case's job (NOT RUN here).
-const turn = { role: 'synthesis', slot: 'synthesis' } as ClaimedStart['turn'];
+const turn = { role: 'synthesis', slot: 'synthesis', context: planningTestTurnContext() } as ClaimedStart['turn'];
 const input = { turn, route: productionPlannerRoute, signal: AbortSignal.timeout(5_000) } as ClaimedStart;
 type Settled = NonNullable<Awaited<ReturnType<ClaimedPlanningStore['settle']>>>;
 const settledAs = (outcome: 'succeeded' | 'failed', output: unknown) =>
@@ -132,7 +133,21 @@ void test('#574 claimed synthesis: only the synthesis slot, and the prompt bound
   const { value, log } = ports({});
   await assert.rejects(runClaimedSynthesis({ ...input, turn: { ...turn, role: 'challenger' } }, value, 'x'),
     /claimed_turn_binding/u);
-  await assert.rejects(runClaimedSynthesis(input, value, 'x'.repeat(24 * 1024 + 1)), /context_prompt_too_large/u);
+  const oversize = 'x'.repeat(24 * 1024 + 1);
+  await assert.rejects(runClaimedSynthesis({ ...input, turn: { ...turn, context: planningTestTurnContext(oversize) } }, value, oversize),
+    /context_prompt_too_large/u);
+  assert.deepEqual(log, []);
+});
+
+// tgp1b-intake-design.md §1: the prompt sent is the one whose digest the stored turn binds. Another prompt, or a synthesis
+// turn without a bound context, is refused before the start: no lease, no dispatch, no observation.
+void test('#574 claimed synthesis: a prompt other than the bound one is refused before any start', async () => {
+  const { value, log } = ports({});
+  await assert.rejects(runClaimedSynthesis(input, value, 'Plan this objective, and also spend more'), /claimed_turn_prompt_binding/u);
+  const unbound: ClaimedStart['turn'] = { ...turn };
+  delete unbound.context;
+  await assert.rejects(runClaimedSynthesis({ ...input, turn: unbound }, value, 'Plan this objective'),
+    /claimed_turn_prompt_binding/u);
   assert.deepEqual(log, []);
 });
 

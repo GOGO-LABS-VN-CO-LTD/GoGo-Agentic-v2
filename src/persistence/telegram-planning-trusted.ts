@@ -75,6 +75,7 @@ export class ClaimedProviderRequests {
 export type ClaimedDispatchOutcome = { kind: 'answered'; result: PlannerResult } | { kind: 'refused' } | { kind: 'parked' };
 export type ClaimedDispatch = (turn: ClaimedTurn, leaseId: string, prompt: string, signal: AbortSignal) => Promise<ClaimedDispatchOutcome>;
 const Dispatched = z.strictObject({ turnId: id, invocation: z.unknown(), leaseId: id, remainingMs: z.number().nonnegative() });
+const StoredPromptBinding = z.strictObject({ turnDigest: digest, context: z.strictObject({ manifestDigest: digest, promptDigest: digest }) });
 
 export class ClaimedPlannerDispatch {
   readonly #requests: ClaimedProviderRequests;
@@ -88,8 +89,16 @@ export class ClaimedPlannerDispatch {
     // Refused before the compare-and-set: a start is never marked dispatched for a request that cannot be sent.
     if (turn.role !== 'synthesis' || turn.invocation.route !== 'api') return deny('claimed_turn_binding');
     if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
-    const claimed: unknown = await provision(this.pool, 'v2_planner_adapter', turn, this.environmentId, async sql => (await sql.query(
-      'SELECT v2.dispatch_claimed_turn($1,$2) AS dispatched', [turn.turnId, lease])).rows[0]?.dispatched);
+    // tgp1b-intake-design.md §1: the prompt is the one bound into the stored turn before its start. The stored turn's
+    // digest and context are read in the compare-and-set's own transaction; any other prompt or turn is refused first.
+    const promptDigest = sha256(Buffer.from(prompt, 'utf8'));
+    const claimed: unknown = await provision(this.pool, 'v2_planner_adapter', turn, this.environmentId, async sql => {
+      const bound = StoredPromptBinding.safeParse((await sql.query('SELECT v2.claimed_turn_prompt_binding($1) AS bound',
+        [turn.turnId])).rows[0]?.bound).data;
+      if (!bound || !turn.context || bound.turnDigest !== canonicalDigest(turn)
+          || canonicalDigest(bound.context) !== canonicalDigest(turn.context) || turn.context.promptDigest !== promptDigest) return null;
+      return (await sql.query('SELECT v2.dispatch_claimed_turn($1,$2) AS dispatched', [turn.turnId, lease])).rows[0]?.dispatched;
+    });
     if (claimed == null) return { kind: 'refused' };
     const won = Dispatched.parse(claimed);
     if (won.turnId !== turn.turnId || won.leaseId !== lease || canonicalDigest(won.invocation) !== canonicalDigest(turn.invocation)) {

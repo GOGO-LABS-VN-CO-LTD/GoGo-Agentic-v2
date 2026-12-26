@@ -16,7 +16,7 @@ import type { ClaimedAuthorityInput } from '../../src/planning/telegram-claimed-
 import type { TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { modelIdentity } from '../../src/reasoning/routes.ts';
 import { LegacyContextCollectorFixture as ContextCollector } from '../fixtures/legacy-ingress.ts';
-import { planningTestClaims, planningTestKey, planningTestNow } from '../fixtures/telegram-planning-manifest.ts';
+import { planningTestClaims, planningTestKey, planningTestNow, planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
 import { authenticate, end, epoch, gogo, hash, now, start, worker } from '../contracts/fixtures.ts';
 
 // TGP-P1b slice B §1 (#574, tgp1b-sliceb-design.md): the claimed PlanningAuthority binds manifest, receipt, request,
@@ -78,7 +78,8 @@ const facts = { goalId, createCursor: { lineage: '00000000-0000-4000-8000-000000
   files: repo.snapshotPaths.map((path, index) => ({ path, digest: fileSources[index]!.evidence.ref.digest,
     evidence: fileSources[index]!.evidence })),
   input: intake.evidence };
-const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute });
+const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute,
+  context: planningTestTurnContext() });
 const providerReceipt = { raw: { source: 'provider', eventId: 'gen-1', sourceVersion: 'openrouter-chat-v1',
   usage: { input_tokens: 10, output_tokens: 5 } }, served: turn.invocation.requested, servedSource: 'provider_reported',
   providerRequestId: 'gen-1' } as const;
@@ -135,7 +136,8 @@ void test('#574 claimed authority: receipt revision 1, head revision 1 -> sealed
 
 void test('#574 claimed authority: every swapped input refuses before assembly', () => {
   const otherReceipt = { ...receipt, attemptId: 'tgp-attempt-' + '7'.repeat(64) };
-  const otherTurn = buildClaimedTurn({ receipt: otherReceipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute });
+  const otherTurn = buildClaimedTurn({ receipt: otherReceipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute,
+  context: planningTestTurnContext() });
   const swappedInput = { ...facts, input: { ...facts.input, ref: { ...facts.input.ref, digest: '8'.repeat(64) } } };
   const otherCommit = { ...facts, snapshot: { ...facts.snapshot, commit: 'e'.repeat(40) } };
   const otherLineage = { ...facts, createCursor: { ...facts.createCursor, lineage: '00000000-0000-4000-8000-000000000002' } };
@@ -152,7 +154,8 @@ void test('#574 claimed authority: every swapped input refuses before assembly',
     ['scope epoch', { scopeEpoch: epoch + 1 }, /claimed_authority_binding/u],
     ['planner route', { route: productionCriticRoute }, /claimed_authority_turn/u],
     ['turn and route both off the planner pin', { route: productionCriticRoute,
-      turn: buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionCriticRoute }) }, /claimed_authority_turn/u],
+      turn: buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionCriticRoute,
+  context: planningTestTurnContext() }) }, /claimed_authority_turn/u],
     ['direct input', { facts: swappedInput }, /claimed_authority_turn/u],
     ['snapshot commit', { facts: otherCommit }, /claimed_authority_turn/u],
     ['create lineage', { facts: otherLineage }, /claimed_authority_turn/u],

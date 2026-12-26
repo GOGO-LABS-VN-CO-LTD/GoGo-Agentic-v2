@@ -10,7 +10,7 @@ import { listenPlannerAdapter } from '../../deploy/g5/host/g5-planner-adapter.ts
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
-import { productionCriticRoute } from '../../src/entry/production-planning.ts';
+import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
 import { deny } from '../../src/contracts/scope.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { ArtifactDecryptor } from '../../src/persistence/brain.ts';
@@ -21,6 +21,9 @@ import { PolicyDenied, PolicyGate } from '../../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import { provision } from './pg-fixture.ts';
+import { claimedPromptOf } from './fixtures/claimed-prompts.ts';
+import { planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
+import { claimedEvidenceReader, prepareClaimedSynthesis as prepareClaimedTurn } from '../../src/reasoning/claimed-evidence.ts';
 import { directInputExpiryRead, directInputExpiryRestore, directInputSwaps } from './fixtures/direct-input-swaps.ts';
 import { ClaimedDirectInput, readClaimedDirectInput } from '../../src/persistence/telegram-planning-input.ts';
 import { revokeTelegramPlanningDirectInput } from '../../src/persistence/telegram-planning-manifest.ts';
@@ -197,6 +200,61 @@ export async function telegramPlanningCliDispatchCases(input: {
     await assert.rejects(asWorker(statement), (error: unknown) => sqlState(error) === '42501', statement);
   }
   assert.deepEqual(exportedManifest.map(item => item.kind), ['input', ...live.turn.evidence.map(() => 'file')]);
+
+  // I2 (tgp1b-intake-design.md §1, §3): the per-attempt claimed reader the reasoning root composes, on real roles. One
+  // `use` surface for export, assembly and citation: the stored turn's input through the 0128 definer, its files through
+  // the worker's collector with the operation/purpose-restricted grant port; no recovery pool; only the snapshot key
+  // opens. Any subset in any order comes back in request order; a ref outside the stored turn, another caller or Goal,
+  // or a checkpoint is refused before any read.
+  const snapshotOnly: ArtifactDecryptor = (keyId, ciphertext, sealed) => keyId === 'telegram-snapshot-key' && input.decrypt
+    ? input.decrypt(keyId, ciphertext, sealed) : Promise.reject(new Error('claimed_evidence_key'));
+  const readerDenials: DenialReceipt[] = [];
+  const reader = claimedEvidenceReader({ broker: workerBroker, worker, binding: () => binding, claims, planning: input.planning,
+    claim: live.claimRef, goal: live.goal, turn: live.turn, exportUse: 'challenger', open: snapshotOnly,
+    denials: denial => readerDenials.push(denial) });
+  const read = (items: readonly (typeof live.turn.input)[], stage: 'export' | 'assembly' | 'citation') =>
+    reader.use(worker, live.goal, items, stage, new AbortController().signal, provenanceManifest);
+  const ordered = [live.turn.input, ...live.turn.evidence];
+  for (const stage of ['export', 'assembly', 'citation'] as const) {
+    assert.equal(canonicalDigest(await read(ordered, stage)), canonicalDigest(exportedManifest), stage);
+  }
+  assert.equal(canonicalDigest(await read([...ordered].reverse(), 'citation')), canonicalDigest([...exportedManifest].reverse()));
+  assert.equal(canonicalDigest(await read(live.turn.evidence, 'citation')), canonicalDigest(files));
+  assert.equal(canonicalDigest(await read([live.turn.input], 'citation')), canonicalDigest([disclosed]));
+  const foreign = { ...live.turn.evidence[0]!, ref: { ...live.turn.evidence[0]!.ref, digest: sha256('foreign') } };
+  for (const [name, call] of [
+    ['foreign ref', () => read([foreign], 'citation')],
+    ['duplicate ref', () => read([live.turn.input, live.turn.input], 'citation')],
+    ['other Goal', () => reader.use(worker, { ...live.goal, goalId: 'tg-' + 'f'.repeat(64) }, ordered, 'citation',
+      new AbortController().signal, provenanceManifest)],
+    ['other caller', () => reader.use({ ...worker }, live.goal, ordered, 'citation', new AbortController().signal, provenanceManifest)],
+  ] as const) await assert.rejects(call(), (error: unknown) => error instanceof Error && error.message === 'claimed_evidence_binding', name);
+  assert.deepEqual(readerDenials, []);
+
+  // I2 pre-spend on the live attempt (tgp1b-intake-design.md §1, §4). Non-empty signed acceptance parks after the export
+  // and before the turn is stored: no turn, start, handoff or usage row. A restart re-exports and must equal the stored
+  // turn: a turn the lane stored with the fixed test context parks on `turn_context_changed`; one the claimed path
+  // stored returns unchanged with the same prompt.
+  const writes = async () => one(`SELECT (SELECT count(*) FROM v2.telegram_planning_turns WHERE scope_id = $1)::int AS turns,
+    (SELECT count(*) FROM v2.telegram_planning_starts WHERE scope_id = $1)::int AS starts,
+    (SELECT count(*) FROM v2.telegram_planning_handoffs WHERE scope_id = $1)::int AS handoffs,
+    (SELECT count(*) FROM v2.usage_ledger)::int AS usage`, [scope]);
+  const writesBefore = await writes();
+  const turnStore = new TelegramPlanningTurns(workerBroker.transactions, worker, () => binding);
+  const restart = (signedClaims: TelegramPlanningClaims) => prepareClaimedTurn({ broker: workerBroker, worker, binding: () => binding,
+    claims: signedClaims, planning: input.planning, goal: live.goal, open: snapshotOnly, turns: turnStore, receipt: live.receipt,
+    route: productionPlannerRoute, signal: new AbortController().signal });
+  assert.deepEqual(await restart({ ...claims, requirements: { acceptance: ['AC-1'], contracts: [] } }),
+    { kind: 'parked', code: 'unresolved_planning_context' });
+  assert.deepEqual(await writes(), writesBefore);
+  const again = await restart(claims);
+  if (live.turn.context?.promptDigest === planningTestTurnContext('Plan').promptDigest) {
+    assert.deepEqual(again, { kind: 'parked', code: 'turn_context_changed' });
+  } else {
+    assert.equal(again.kind, 'ready');
+    assert.ok(again.kind === 'ready' && canonicalDigest(again.turn) === canonicalDigest(live.turn) && again.prompt === claimedPromptOf(live.turn));
+  }
+  assert.deepEqual(await writes(), writesBefore);
 
   // The sealed handoff carrying exactly these critique requests, recorded by the worker through the 0125 writer (the
   // planner turn was authored by the start cases). Its candidate revision is the fenced create head's + 1.

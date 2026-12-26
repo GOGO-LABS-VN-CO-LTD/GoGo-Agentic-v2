@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { z } from 'zod';
+import { claimedPromptOf } from './fixtures/claimed-prompts.ts';
 import { openRouterCorrelationReadback, openRouterGenerationReadback } from '../../deploy/g5/host/g5-planner-verifier.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
@@ -80,15 +81,15 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
       };
       const counted: PlannerTurn = () => Promise.reject(new Error('unexpected_post'));
       const reconciler = new ClaimedReconciler(pool, environmentId);
-      await assert.rejects(new ClaimedPlannerDispatch(pool, environmentId, crashed).dispatch(first.turn, first.leaseId, 'Plan'),
+      await assert.rejects(new ClaimedPlannerDispatch(pool, environmentId, crashed).dispatch(first.turn, first.leaseId, claimedPromptOf(first.turn)),
         { message: 'adapter_died_after_post' });
-      assert.deepEqual(await new ClaimedPlannerDispatch(pool, environmentId, noRequestId).dispatch(second.turn, second.leaseId, 'Plan'),
+      assert.deepEqual(await new ClaimedPlannerDispatch(pool, environmentId, noRequestId).dispatch(second.turn, second.leaseId, claimedPromptOf(second.turn)),
         { kind: 'parked' });
       const firstKey = claimedDispatchCorrelation(first.turn.invocation.invocationId, first.leaseId);
       const secondKey = claimedDispatchCorrelation(second.turn.invocation.invocationId, second.leaseId);
       assert.deepEqual(provider.sessions, [firstKey, secondKey]);
       const restarted = new ClaimedPlannerDispatch(pool, environmentId, counted);
-      for (const started of [first, second]) assert.deepEqual(await restarted.dispatch(started.turn, started.leaseId, 'Plan'), { kind: 'refused' });
+      for (const started of [first, second]) assert.deepEqual(await restarted.dispatch(started.turn, started.leaseId, claimedPromptOf(started.turn)), { kind: 'refused' });
       assert.equal(posts(), 2);
       assert.deepEqual(await reconciler.holdAlerts(scope), []);
       assert.equal(await reconciler.reconcile(first.turn, 'tgp-proof-lost-live'), 'in_progress');
@@ -98,7 +99,7 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
       assert.equal((await client.query(`UPDATE v2.telegram_planning_starts SET lease_expires_at = clock_timestamp()
         WHERE scope_id = $1 AND turn_id = ANY($2)`, [key, [first.turn.turnId, second.turn.turnId]])).rowCount, 2);
       await client.query('SET LOCAL session_replication_role = origin');
-      for (const started of [first, second]) assert.deepEqual(await restarted.dispatch(started.turn, started.leaseId, 'Plan'), { kind: 'refused' });
+      for (const started of [first, second]) assert.deepEqual(await restarted.dispatch(started.turn, started.leaseId, claimedPromptOf(started.turn)), { kind: 'refused' });
       assert.equal(posts(), 2);
       assert.deepEqual(await facts(), { ...reserved, states: ['dispatched', 'dispatched'] });
       assert.equal(await reconciler.reconcile(first.turn, 'tgp-proof-lost-unbound'), 'unproven');
@@ -217,7 +218,7 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
         WHERE scope_id = $1 AND proof_id = 'tgp-proof-legacy'`, [key]), { superseded_by: proofId, evidence });
       assert.equal(await reconciler.reconcile(first.turn, proofId), 'reconciled');
       await assert.rejects(reconciler.reconcile(first.turn, 'tgp-proof-lost-unbound'), (error: unknown) => sqlState(error) === '23505');
-      assert.deepEqual(await restarted.dispatch(first.turn, first.leaseId, 'Plan'), { kind: 'refused' });
+      assert.deepEqual(await restarted.dispatch(first.turn, first.leaseId, claimedPromptOf(first.turn)), { kind: 'refused' });
       assert.equal(posts(), 2);
 
       // The worker settles each start once: lost_response, cost unknown.

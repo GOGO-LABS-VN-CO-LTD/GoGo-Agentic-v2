@@ -48,6 +48,10 @@ export const ClaimedTurnSchema = z.strictObject({
   // The direct intake input and the snapshot files; nothing comes from a Brain search.
   input: ScopedEvidence, evidence: z.array(ScopedEvidence).min(1).max(32),
   requestDigest: digest.optional(),
+  // tgp1b-intake-design.md §1: the synthesis turn's bound context, stored with the turn before its start: the canonical
+  // digest of the ordered evidence manifest and the SHA-256 of the exact prompt built from it. The provider adapter
+  // refuses any other prompt before its compare-and-set. A synthesis turn without it is never built.
+  context: z.strictObject({ manifestDigest: digest, promptDigest: digest }).optional(),
 }).superRefine((turn, ctx) => {
   const synthesis = turn.slot === 'synthesis';
   const { work } = turn.invocation;
@@ -58,7 +62,7 @@ export const ClaimedTurnSchema = z.strictObject({
       || turn.role !== (synthesis ? 'synthesis' : 'challenger') || turn.invocation.agentRole !== turn.role
       || turn.invocation.phase !== (synthesis ? 'plan' : 'critique')
       || turn.tool.destination !== planningLauncherSlots[turn.role]
-      || synthesis !== (turn.requestDigest === undefined)
+      || synthesis !== (turn.requestDigest === undefined) || synthesis !== (turn.context !== undefined)
       || (!synthesis && turn.slot !== `critique-${turn.requestDigest}`)
       || turn.evidence.length !== files.length
       || !files.every((file, index) => turn.evidence[index]?.ref.digest === file.digest)
@@ -77,7 +81,7 @@ export const ClaimedTurnFactsSchema = z.strictObject({
 export type ClaimedTurnFacts = z.infer<typeof ClaimedTurnFactsSchema>;
 
 export function buildClaimedTurn(input: { receipt: PlanningClaimReceipt; claims: TelegramPlanningClaims; facts: ClaimedTurnFacts;
-  slot: ClaimedSlot; route: RouteSelection; requestDigest?: string }): ClaimedTurn {
+  slot: ClaimedSlot; route: RouteSelection; requestDigest?: string; context?: { manifestDigest: string; promptDigest: string } }): ClaimedTurn {
   const { receipt, claims, facts, slot, route } = input;
   const role = slot === 'synthesis' ? 'synthesis' : 'challenger';
   const businessBinding = role === 'synthesis' ? 'business_synthesis' : 'business_challenger';
@@ -102,6 +106,7 @@ export function buildClaimedTurn(input: { receipt: PlanningClaimReceipt; claims:
     businessGrant: { grantId: business.grantId, revision: business.revision, revokeEpoch: business.revokeEpoch },
     invocation, input: facts.input, evidence: facts.files.map(file => file.evidence),
     ...(input.requestDigest === undefined ? {} : { requestDigest: input.requestDigest }),
+    ...(input.context === undefined ? {} : { context: { manifestDigest: input.context.manifestDigest, promptDigest: input.context.promptDigest } }),
   });
 }
 
@@ -109,7 +114,7 @@ export const claimedPrepareCodes = ['unclaimable', 'snapshot_missing', 'handoff_
   'manifest_unpinned', 'manifest_mismatch', 'grant_expired', 'grant_revoked', 'grant_set_mismatch'] as const;
 const Prepared = z.union([z.strictObject({ turnId: id, turnDigest: digest }), z.enum(claimedPrepareCodes)]);
 export type ClaimedPrepareOutcome = { kind: 'prepared'; turnId: string; turnDigest: string; turn: ClaimedTurn }
-  | { kind: 'parked'; code: (typeof claimedPrepareCodes)[number] };
+  | { kind: 'parked'; code: (typeof claimedPrepareCodes)[number] | 'turn_context_changed' };
 
 const reasonRequest = { purpose: 'reason', action: 'read', recoveryShared: true } as const;
 export const claimedHandoffCodes = ['unclaimable', 'snapshot_missing', 'planner_unauthored', 'create_fence_moved', 'manifest_changed',
@@ -167,6 +172,8 @@ export class TelegramPlanningTurns {
     const { work } = turn.invocation;
     if (work.kind !== 'planning' || work.goalId === null) return deny('claimed_turn_binding');
     const goal = { scope: ProductSchema.parse(turn.invocation.scope), goalId: work.goalId };
+    // A restart that rebuilt other bytes for a stored slot (another evidence manifest or prompt) parks; it never replaces
+    // the stored turn (tgp1b-intake-design.md §1: re-export on restart must equal the recorded evidence).
     return this.broker.run(this.worker, reasonRequest, async sql => {
       await shareFence(sql, this.binding());
       await lockGoal(sql, goal, 'metadata');
@@ -177,7 +184,12 @@ export class TelegramPlanningTurns {
       if (typeof prepared === 'string') return { kind: 'parked', code: prepared } as const;
       if (prepared.turnId !== turn.turnId || prepared.turnDigest !== canonicalDigest(turn)) return deny('claimed_turn_binding');
       return { kind: 'prepared', turnId: prepared.turnId, turnDigest: prepared.turnDigest, turn } as const;
-    }, signal);
+    }, signal).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === '23505' && error.message === 'telegram_planning_turn_conflict') {
+        return { kind: 'parked', code: 'turn_context_changed' } as const;
+      }
+      throw error;
+    });
   }
 
   // tgp1b-storage.md commit 2: the sealed candidate of the attempt and its exact critique requests, recorded once after

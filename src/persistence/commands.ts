@@ -416,10 +416,24 @@ async function insertGoal(sql: Sql, goal: Goal, epoch: number) {
     VALUES ($1,$2,$3,$4) ON CONFLICT (scope_id,goal_id) DO NOTHING`, [...keys, epoch, workflowKey(goal.environmentId, goal.path)]);
 }
 
+// Which claimed-planning publish objects this database has. A database before 0114 has no claimed attempt table, so no
+// plan ID can belong to a claimed attempt and the generic publish path is complete there (historical upgrade cuts run
+// current Commands on such a schema). A database with attempts but without the 0126 gate could hold a claimed plan the
+// gate must see: publishing there fails closed instead of skipping the gate.
+async function claimedPublishSchema(sql: Sql): Promise<'absent' | 'ready'> {
+  const { rows: [schema] } = await sql.query(`SELECT to_regclass('v2.telegram_planning_attempts') IS NOT NULL AS attempts,
+    to_regprocedure('v2.telegram_planning_publish_lock(text)') IS NOT NULL
+      AND to_regprocedure('v2.telegram_planning_publish_gate(text,text,text,bigint,text)') IS NOT NULL AS gate`);
+  if (schema?.gate === true) return 'ready';
+  if (schema?.attempts === false) return 'absent';
+  return deny('claimed_publish_unavailable');
+}
+
 // The claimed Telegram planning gate (0126), on the publishing transaction right before the plan row: a plan ID that
 // belongs to a claimed attempt publishes only through that attempt's bound command, the sealed candidate's digest and a
 // live attempt fence for the calling worker. Any other plan ID answers 'none' and takes the generic path unchanged.
 async function claimedPublishGate(sql: Sql, command: Extract<InternalCommand, { kind: 'publish_plan' }>) {
+  if (await claimedPublishSchema(sql) === 'absent') return;
   const { rows } = await sql.query('SELECT v2.telegram_planning_publish_gate($1,$2,$3,$4,$5) AS gate',
     [command.plan.path.planId, command.commandId, canonicalDigest(command), command.expectedRevision, planDigest(command.plan)]);
   const gate = z.string().parse(rows[0]?.gate);
@@ -1239,7 +1253,7 @@ export class Commands {
     }
     // Any publish of a claimed attempt's plan ID shares that attempt's fence keys before the Goal head lock (0126), whether
     // or not the caller names the claim; the gate before insertPlan then reads a fence that cannot move under it.
-    if (sameTenant && command.kind === 'publish_plan') {
+    if (sameTenant && command.kind === 'publish_plan' && await claimedPublishSchema(sql) === 'ready') {
       await sql.query('SELECT v2.telegram_planning_publish_lock($1) AS claimed', [command.plan.path.planId]);
     }
     let head = sameTenant && command.kind !== 'create_goal'

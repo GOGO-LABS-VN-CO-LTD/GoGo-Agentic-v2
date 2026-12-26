@@ -55,11 +55,31 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
   };
   const uses = (execution: F05Execution) => execution.events().filter(event => event.ev === 'use')
     .map(event => ({ outcome: event.outcome, candidates: event.candidates }));
+  /** The collector's denial code of an `evidence-denial` observation (the receipt as the worker appended it). */
+  const receiptCode = (event: Readonly<Record<string, unknown>>) => {
+    const receipt = event.receipt;
+    return receipt && typeof receipt === 'object' && 'code' in receipt && typeof receipt.code === 'string' ? receipt.code : undefined;
+  };
+  /** Worker-side Activity deliveries of one execution: the worker appends `activity-start` before the Activity runs. */
+  const deliveries = (execution: F05Execution) => execution.events().filter(event => event.ev === 'activity-start')
+    .map(event => [event.identity, event.attempt ?? null]);
+  /** The ledger rows of this case, by dispatch (which dispatch an R/A/E delta belongs to), for the diagnostic line. */
+  const ledgerSince = async (built: F05Chain, before: ReadonlySet<string>) => (await built.ledger())
+    .filter(row => !before.has(row.dispatch_id)).map(row => [row.dispatch_id, row.spend, row.execution]);
+  const ledgerIds = async (built: F05Chain) => new Set((await built.ledger()).map(row => row.dispatch_id));
+  /**
+   * Drain to the dispatch deadline: after D no gate admits the frame (exp <= D), so a forward that outlived the caller's
+   * abort or the receiver restart lands inside this case's window instead of the next one's.
+   */
+  const drainPastDeadline = async (frame: Readonly<{ deadline: number }>) => {
+    const wait = frame.deadline + 1_000 - Date.now();
+    if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+  };
   /** What one execution produced, for the diagnostic line the first CI run reads. */
   const trace = async (execution: F05Execution, settled: { value?: string; error?: unknown }) => {
     const history = await execution.history();
     const observed = execution.events().map(event => [event.ev, event.identity, event.attempt ?? null,
-      event.outcome ?? event.code ?? event.error ?? event.failure ?? event.result ?? null]);
+      event.outcome ?? event.code ?? event.error ?? event.failure ?? event.result ?? receiptCode(event) ?? null]);
     t.diagnostic(`f05 temporal ${execution.label}: result=${settled.value ?? 'error:' + describeError(settled.error)} `
       + `history=${history.kinds.join(',')} started=${JSON.stringify(history.started)} worker=${JSON.stringify(observed)} `
       + `ingress=${JSON.stringify(execution.ingress.map(event => [event.kind, event.status ?? event.error ?? null]))}`);
@@ -123,7 +143,7 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
           execution = await run.execution(label, { reader: deps.readers.r5, mode, deadlineMs: deadlineFor(source), hold: true });
           await execution.start();
           // Bounded barrier: parked before the final reauthorization; attempt 1 heartbeats on the server meanwhile.
-          await execution.waitEvent('parked before the final reauthorization', event => event.ev === 'hold-arrived');
+          await execution.waitEvent('parked before the final reauthorization', event => event.ev === 'hold-arrived', undefined, true);
           const heartbeat = await execution.heartbeatAdvances(execution.a.identity);
           execution.release();
           return { heartbeat, settled: await execution.settled() };
@@ -190,27 +210,31 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
       let execution: F05Execution | undefined;
       const holds: LockHold[] = [];
       try {
+        const before = await ledgerIds(built);
         const cell = await measured(built, () => withHolds(holds, async () => {
           execution = await run.execution(label, { reader: deps.readers.r5, mode: 'CHUNKS', deadlineMs: 25_000 });
           const hold = await atMintWindow(holds, label, built);
           await execution.start();
-          const { second } = await hold.arrived();
+          const { second, frame } = await hold.arrived();
           const heartbeat = await execution.heartbeatAdvances(execution.a.identity);
           const requestedAt = Date.now();
           await execution.handle.cancel();
           const requested = await cancelRequested(execution);
-          const acknowledged = await execution.waitEvent('SDK cancellation signal', event => event.ev === 'sdk-abort', 30_000);
+          const acknowledged = await execution.waitEvent('SDK cancellation signal', event => event.ev === 'sdk-abort', 30_000, true);
           const hopAborted = await waitIngress(execution, 'abort');
           await second.release();
           await statementGone(admin, { user: receiverLogin, statement: 'brain_receiver_mint_window' });
           const settled = await execution.settled();
-          return { heartbeat, requestedAt, requested, acknowledged, hopAborted, settled };
+          await execution.waitEvent('the Activity settled in the worker', event => event.ev === 'activity-end');
+          await drainPastDeadline(frame);
+          return { heartbeat, requestedAt, requested, acknowledged, hopAborted, settled, frame };
         }));
         assert.ok(execution);
-        const { heartbeat, requested, acknowledged, settled } = cell.value;
+        const { heartbeat, requested, acknowledged, settled, frame } = cell.value;
         const history = await trace(execution, settled);
         t.diagnostic(`f05 temporal ${label} terminal=${history.kinds.at(-1) ?? ''} signal=${String(acknowledged.reason)} `
-          + `requested=${requested.kinds.includes('EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED')}`);
+          + `requested=${requested.kinds.includes('EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED')} dispatch=${frame.dispatchId} `
+          + `ledger=${JSON.stringify(await ledgerSince(built, before))}`);
         assert.equal(heartbeat.first.attempt, 1);
         assert.ok(acknowledged.at >= cell.value.requestedAt, `${label}: the SDK signal followed the server request`);
         assert.deepEqual([cell.R, cell.A, cell.E, cell.searches, cell.reads], [1, 0, 0, 0, 0], `${label}: R/A/E = 1/0/0, zero forwarding`);
@@ -218,7 +242,11 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
         assert.deepEqual(uses(execution).filter(use => use.outcome === 'used'), [], `${label}: zero used events`);
         assert.deepEqual(await execution.records(), [], `${label}: no BrainRecord at the pre-audit barrier`);
         assert.equal(await execution.checkpoint(), undefined, `${label}: no reasoning checkpoint`);
-        assert.equal(history.started.length, 1, `${label}: no redelivery`);
+        // The server writes ACTIVITY_TASK_STARTED only when an attempt closes; a Workflow cancelled under TRY_CANCEL
+        // closes first, so history alone cannot show the delivery. Deliveries are the worker's own Activity starts.
+        assert.deepEqual(deliveries(execution), [[execution.a.identity, 1]], `${label}: one delivery, no redelivery`);
+        assert.ok(history.started.every(entry => entry.attempt === 1 && entry.identity === execution?.a.identity),
+          `${label}: no later attempt in history`);
         assert.ok(history.kinds.includes('EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED'), `${label}: the Workflow closed as cancelled`);
       } finally {
         await execution?.close();
@@ -232,12 +260,12 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
         const cell = await measured(built, async () => {
           execution = await run.execution(label, { reader: deps.readers.r5, mode: 'CHUNKS', deadlineMs: 110_000, hold: true });
           await execution.start();
-          await execution.waitEvent('parked before the final reauthorization', event => event.ev === 'hold-arrived');
+          await execution.waitEvent('parked before the final reauthorization', event => event.ev === 'hold-arrived', undefined, true);
           const heartbeat = await execution.heartbeatAdvances(execution.a.identity);
           const requestedAt = Date.now();
           await execution.handle.cancel();
           const requested = await cancelRequested(execution);
-          const acknowledged = await execution.waitEvent('SDK cancellation signal', event => event.ev === 'sdk-abort', 30_000);
+          const acknowledged = await execution.waitEvent('SDK cancellation signal', event => event.ev === 'sdk-abort', 30_000, true);
           execution.release();
           await execution.waitEvent('the parked call drained', event => event.ev === 'hold-released');
           const settled = await execution.settled();
@@ -256,7 +284,11 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
         assert.deepEqual(uses(execution).filter(use => use.outcome === 'used'), [], `${label}: U = 0, zero used events`);
         assert.deepEqual(await execution.records(), [], `${label}: no BrainRecord at the pre-audit barrier`);
         assert.equal(await execution.checkpoint(), undefined, `${label}: no successful checkpoint`);
-        assert.equal(history.started.length, 1, `${label}: no redelivery`);
+        // The server writes ACTIVITY_TASK_STARTED only when an attempt closes; a Workflow cancelled under TRY_CANCEL
+        // closes first, so history alone cannot show the delivery. Deliveries are the worker's own Activity starts.
+        assert.deepEqual(deliveries(execution), [[execution.a.identity, 1]], `${label}: one delivery, no redelivery`);
+        assert.ok(history.started.every(entry => entry.attempt === 1 && entry.identity === execution?.a.identity),
+          `${label}: no later attempt in history`);
         assert.ok(history.kinds.includes('EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED'), `${label}: the Workflow closed as cancelled`);
         const frame = built.lastFrame();
         const row = await ledgerRow(built, frame?.dispatchId);
@@ -275,18 +307,22 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
     let execution: F05Execution | undefined;
     const holds: LockHold[] = [];
     try {
+      const before = await ledgerIds(built);
       const cell = await measured(built, () => withHolds(holds, async () => {
         execution = await run.execution(label, { reader: deps.readers.r5, mode: 'CHUNKS', deadlineMs: 25_000 });
         const hold = await atMintWindow(holds, label, built);
         await execution.start();
-        const { second } = await hold.arrived();
+        const { second, frame } = await hold.arrived();
         await built.restartReceiver();
         await second.release();
-        return { settled: await execution.settled() };
+        const settled = await execution.settled();
+        await drainPastDeadline(frame);
+        return { settled, frame };
       }));
       assert.ok(execution);
-      const { settled } = cell.value;
+      const { settled, frame } = cell.value;
       const history = await trace(execution, settled);
+      t.diagnostic(`f05 temporal ${label} dispatch=${frame.dispatchId} ledger=${JSON.stringify(await ledgerSince(built, before))}`);
       assert.equal(settled.value, reconciliation, `${label}: attempt 1 fails with non-retryable reconciliation`);
       const records = await execution.records();
       assert.deepEqual(records.map(record => [record.attempt, record.body.kind]), [[1, 'context_recovery_required']],
@@ -506,7 +542,7 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
       const cell = await measured(built, async () => {
         execution = await run.execution(label, { reader: deps.readers.r7, mode: 'CHUNKS', deadlineMs: 110_000, hold: true });
         await execution.start();
-        const parked = await execution.waitEvent('parked before the final reauthorization', event => event.ev === 'hold-arrived');
+        const parked = await execution.waitEvent('parked before the final reauthorization', event => event.ev === 'hold-arrived', undefined, true);
         const row = await ledgerRow(built, built.lastFrame()?.dispatchId);
         assert.deepEqual([row?.spend, row?.execution], ['admitted', 'timely'], `${label}: a timely E before the revoke`);
         revokedAt = await built.revokeReaderCredential('f05-t-revoke-r7', deps.readers.r7);

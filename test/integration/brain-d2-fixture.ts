@@ -225,12 +225,15 @@ export async function provisionD2Logins(inspect: D2Registry['inspect']) {
 /** A specialist worker with a live Company Brain grant and a D1 credential mapping to `nativeId`. */
 export function d2Readers(db: D2FixtureDb, registry: D2Registry, generation = 3) {
   const { inspect, mutate } = registry;
-  return async (suffix: string, nativeId: string) => {
+  // `privileges` defaults to the direct cases' read-only specialist. A reader that cites through the production Goal
+  // artifact collector also needs `goal_read` on the Goal's scope: goal_evidence_read (0038) shows the Goal's evidence
+  // binding only to a member owning goal_read, command or dispatch there.
+  return async (suffix: string, nativeId: string, privileges: readonly ('read' | 'goal_read')[] = ['read']) => {
     const subject = { actorId: 'd2-worker' + suffix, principalId: 'd2-specialist' + suffix };
     const externalId = workerExternalId(environmentId, subject.principalId);
     await inspect(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-      VALUES ($1,$2,$3,'specialist',1,ARRAY['reason']::v2.id[],ARRAY['read'])`,
-    [callerScopeId, subject.principalId, subject.actorId]);
+      VALUES ($1,$2,$3,'specialist',1,ARRAY['reason']::v2.id[],$4::text[])`,
+    [callerScopeId, subject.principalId, subject.actorId, [...privileges]]);
     await inspect(`INSERT INTO v2.identity_bindings (channel,external_digest,actor_id,scope_id,principal_id,epoch,active)
       VALUES ('worker',$1,$2,$3,$4,1,true)`, [sha256(externalId), subject.actorId, callerScopeId, subject.principalId]);
     await inspect(`INSERT INTO v2.source_acl VALUES ($1,$2,'source',$3,$4,$5,1,true)`,

@@ -176,7 +176,8 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
   const reader = await newReader('', seed.nativeId);
   const extraReaders: (F05Reader & { reader: Awaited<ReturnType<typeof newReader>>; credentialRef: string })[] = [];
   for (const extra of config.readers ?? []) {
-    extraReaders.push({ ...extra, reader: await newReader('-' + extra.label, extra.nativeId),
+    // The 4b readers cite through the production Goal artifact collector, as the assigned investigator of the Goal.
+    extraReaders.push({ ...extra, reader: await newReader('-' + extra.label, extra.nativeId, ['read', 'goal_read']),
       credentialRef: 'credref:d2-fixture-' + extra.label });
   }
   const signed = await signD2Inventory(t, db, d2, { datasetId: seed.datasetId,

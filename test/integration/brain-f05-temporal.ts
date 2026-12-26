@@ -341,10 +341,17 @@ export async function startF05Temporal(t: TestContext, stack: F05Stack, chain: F
     const sealedBody = searchBodyBytes({ datasetIds: [seed.datasetId], searchType: options.mode, queryText: query, topK: 1 });
 
     const events = () => readObservations(observations);
-    const waitEvent = (what: string, match: (event: F05Observation) => boolean, ms = settleMs) =>
+    // `beforeEnd`: the event can only occur while the Activity runs. Once the worker reports the Activity settled
+    // without it, the barrier was missed: fail now with the worker timeline instead of waiting out the bound.
+    const waitEvent = (what: string, match: (event: F05Observation) => boolean, ms = settleMs, beforeEnd = false) =>
       waitLabel(`${label}: ${what}`, ms, () => {
-        const found = events().find(match);
+        const observed = events();
+        const found = observed.find(match);
         if (found) return Promise.resolve(found);
+        if (beforeEnd && observed.some(event => event.ev === 'activity-end')) {
+          assert.fail(`${label}: ${what} not reached before the Activity settled; worker=${JSON.stringify(observed.map(event =>
+            [event.ev, event.attempt ?? null, event.outcome ?? event.error ?? event.failure ?? event.result ?? event.receipt ?? null]))}`);
+        }
         for (const running of workers) if (!running.alive() && !running.killedByCase) assert.fail(`${label}: ${running.identity} exited. ${running.stderr()}`);
         return Promise.resolve(undefined);
       });

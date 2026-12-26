@@ -74,11 +74,11 @@ export async function telegramPlanningCliDispatchCases(input: {
   const headRevision = z.coerce.number().parse((await one('SELECT revision FROM v2.goal_heads WHERE scope_id = $1 AND goal_id = $2',
     [scope, live.goal.goalId]))?.revision);
   const candidate = { revision: headRevision + 1, path: { scope: live.goal.scope, goalId: live.goal.goalId, planId: live.claimRef.planId } };
-  const recordHandoff = (revisionValue: number, requestList: string[]) => workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read' },
+  const recordHandoff = (revisionValue: number, requestList: string[], body: object = { ...candidate, revision: revisionValue },
+    hash = canonicalDigest(body)) => workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read' },
     async sql => (await sql.query('SELECT v2.record_telegram_planning_handoff($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb) AS h',
       [live.claimRef.attemptId, live.claimRef.planId, live.claimRef.grantId, live.claimRef.grantSetDigest, revisionValue,
-        canonicalDigest(candidate), JSON.stringify({ ...candidate, revision: revisionValue }),
-        JSON.stringify(requestList.map(requestDigest => ({ requestDigest })))])).rows[0]?.h);
+        hash, JSON.stringify(body), JSON.stringify(requestList.map(requestDigest => ({ requestDigest })))])).rows[0]?.h);
   // Row 5, slot after blocked: with the attempt's export grant expired, the handoff parks and writes nothing.
   const exportGrant = await input.planning.grantOf({ attemptId: live.receipt.attemptId }, 'caller_evidence_export');
   assert.ok(exportGrant?.expiresAt);
@@ -93,6 +93,12 @@ export async function telegramPlanningCliDispatchCases(input: {
   assert.equal(await one('SELECT count(*)::int AS n FROM v2.telegram_planning_handoffs WHERE scope_id = $1 AND attempt_id = $2',
     [scope, live.receipt.attemptId]).then(row => row?.n), 0);
   await assert.rejects(recordHandoff(headRevision + 2, requests), (error: unknown) => sqlState(error) === '22023');
+  // F-03: a digest that is not the canonical digest of the bytes sent, or another scope under the same Goal and plan
+  // IDs, is refused before anything is sealed, so the corrected call below still records.
+  await assert.rejects(recordHandoff(headRevision + 1, requests, candidate, 'e'.repeat(64)), (error: unknown) => sqlState(error) === '22023');
+  await assert.rejects(recordHandoff(headRevision + 1, requests,
+    { ...candidate, path: { ...candidate.path, scope: { ...live.goal.scope, productId: 'tgp-foreign-product' } } }),
+    (error: unknown) => sqlState(error) === '22023');
   assert.deepEqual(await recordHandoff(headRevision + 1, requests), { candidateRevision: headRevision + 1, candidateDigest: canonicalDigest(candidate) });
   assert.deepEqual(await recordHandoff(headRevision + 1, requests), { candidateRevision: headRevision + 1, candidateDigest: canonicalDigest(candidate) });
   await assert.rejects(recordHandoff(headRevision + 1, requests.slice(0, 1)), (error: unknown) => sqlState(error) === '23505');

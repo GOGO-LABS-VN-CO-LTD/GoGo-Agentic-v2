@@ -1,6 +1,7 @@
 import { createHash, sign } from 'node:crypto';
 import { once } from 'node:events';
-import { chmod, lstat, readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { chmod, open } from 'node:fs/promises';
 import type { Socket } from 'node:net';
 import { createServer } from 'node:tls';
 import type { TLSSocket } from 'node:tls';
@@ -106,56 +107,116 @@ export type GitHubFetch = (url: string, init: { method: 'GET' | 'POST'; headers:
   signal: AbortSignal }) => Promise<{ status: number; json(): Promise<unknown> }>;
 
 // The network reader. Token per read, scoped to the one repository ID with `contents: read`; every request names the
-// repository by ID (renames and transfers cannot redirect it) and each file is read at the resolved commit, never at the
-// branch, so a branch moving between the ref and file reads cannot mix commits.
+// repository by ID (renames and transfers cannot redirect it) and every object is read from the resolved commit, never
+// from the branch, so a branch moving between reads cannot mix commits. Each path is walked through the commit's own
+// trees: every ancestor must be a directory entry (mode 040000) and the leaf a regular file (100644 or 100755), whose
+// blob is then read by ID under the size cap, so an in-repository symlink, a submodule or a directory never yields bytes.
+const sha1 = /^[0-9a-f]{40}$/u;
+const regularModes = new Set(['100644', '100755']);
 export function githubSnapshotReader(input: Readonly<{ appId: string; privateKeyPem: string; api?: string; fetch: GitHubFetch;
   now?: () => Date }>): Read {
   const api = input.api ?? 'https://api.github.com';
   const now = input.now ?? (() => new Date());
   return async (target, signal) => {
+    const fail = (): never => { throw new Error('unavailable'); };
+    // `return fail()` where narrowing must follow: a call alone does not narrow without an annotated declaration.
     const call = async (url: string, token: string, method: 'GET' | 'POST' = 'GET', body?: unknown) => {
       const response = await input.fetch(url, { method, signal, headers: { accept: 'application/vnd.github+json',
         authorization: `Bearer ${token}`, 'x-github-api-version': '2022-11-28', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-      if (response.status < 200 || response.status > 299) throw new Error('unavailable');
-      return response.json() as Promise<Record<string, unknown>>;
+      if (response.status < 200 || response.status > 299) fail();
+      const value = await response.json();
+      return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : fail();
     };
+    // The wire allows up to 20 digits; only an ID that survives the JSON number round trip unchanged is minted for.
+    const repositoryId = Number(target.repositoryId);
+    if (!Number.isSafeInteger(repositoryId) || String(repositoryId) !== target.repositoryId) fail();
     const minted = await call(`${api}/app/installations/${target.installationId}/access_tokens`,
       githubAppJwt(input.appId, input.privateKeyPem, now()), 'POST',
-      { repository_ids: [Number(target.repositoryId)], permissions: { contents: 'read' } });
+      { repository_ids: [repositoryId], permissions: { contents: 'read' } });
     const token = minted.token;
     const permissions = minted.permissions as Record<string, unknown> | undefined;
-    if (typeof token !== 'string' || !permissions || Object.keys(permissions).join() !== 'contents' || permissions.contents !== 'read') {
-      throw new Error('unavailable');
+    const repositories = minted.repositories;
+    if (typeof token !== 'string' || !permissions || Object.keys(permissions).join() !== 'contents' || permissions.contents !== 'read'
+        || minted.repository_selection !== 'selected' || !Array.isArray(repositories) || repositories.length !== 1
+        || (repositories[0] as Record<string, unknown> | null)?.id !== repositoryId) {
+      return fail();
     }
     const repo = `${api}/repositories/${target.repositoryId}`;
     const ref = await call(`${repo}/git/ref/heads/${target.baseRef.split('/').map(encodeURIComponent).join('/')}`, token);
     const object = ref.object as Record<string, unknown> | undefined;
     const commit = object?.sha;
-    if (ref.ref !== `refs/heads/${target.baseRef}` || object?.type !== 'commit' || typeof commit !== 'string' || !/^[0-9a-f]{40}$/u.test(commit)) {
-      throw new Error('unavailable');
+    if (ref.ref !== `refs/heads/${target.baseRef}` || object?.type !== 'commit' || typeof commit !== 'string' || !sha1.test(commit)) {
+      return fail();
     }
+    const pinned = await call(`${repo}/git/commits/${commit}`, token);
+    const root = (pinned.tree as Record<string, unknown> | undefined)?.sha;
+    if (pinned.sha !== commit || typeof root !== 'string' || !sha1.test(root)) return fail();
+    const trees = new Map<string, Record<string, unknown>[]>();
+    const entries = async (tree: string) => {
+      const cached = trees.get(tree);
+      if (cached) return cached;
+      const listed = await call(`${repo}/git/trees/${tree}`, token);
+      // A truncated listing cannot prove an entry's type; the tree must be read whole.
+      if (listed.sha !== tree || listed.truncated !== false || !Array.isArray(listed.tree)) fail();
+      const items = (listed.tree as unknown[]).map(item => item !== null && typeof item === 'object' ? item as Record<string, unknown> : fail());
+      trees.set(tree, items);
+      return items;
+    };
     const files: { path: string; bytes: Uint8Array }[] = [];
     for (const path of target.paths) {
-      const file = await call(`${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${commit}`, token);
-      if (file.type !== 'file' || file.path !== path || file.encoding !== 'base64' || typeof file.content !== 'string'
-          || typeof file.sha !== 'string' || typeof file.size !== 'number' || file.size > snapshotFileBytesLimit) {
-        throw new Error('unavailable');
+      const parts = path.split('/');
+      let tree = root;
+      let leaf: Record<string, unknown> | undefined;
+      for (const [index, part] of parts.entries()) {
+        const found = (await entries(tree)).filter(item => item.path === part);
+        const entry = found.length === 1 ? found[0]! : fail();
+        if (typeof entry.sha !== 'string' || !sha1.test(entry.sha)) fail();
+        if (index < parts.length - 1) {
+          if (entry.type !== 'tree' || entry.mode !== '040000') fail();
+          tree = entry.sha as string;
+        } else {
+          if (entry.type !== 'blob' || typeof entry.mode !== 'string' || !regularModes.has(entry.mode)
+              || typeof entry.size !== 'number' || entry.size > snapshotFileBytesLimit) {
+            fail();
+          }
+          leaf = entry;
+        }
       }
-      const bytes = Buffer.from(file.content.replace(/\n/gu, ''), 'base64');
-      const blob = createHash('sha1').update(`blob ${bytes.byteLength}\0`).update(bytes).digest('hex');
-      if (bytes.byteLength !== file.size || blob !== file.sha) throw new Error('unavailable');
+      const blobId = leaf?.sha as string;
+      const blob = await call(`${repo}/git/blobs/${blobId}`, token);
+      if (blob.sha !== blobId || blob.encoding !== 'base64' || typeof blob.content !== 'string' || typeof blob.size !== 'number'
+          || blob.size > snapshotFileBytesLimit || blob.size !== leaf?.size) {
+        fail();
+      }
+      const bytes = Buffer.from((blob.content as string).replace(/\n/gu, ''), 'base64');
+      const id = createHash('sha1').update(`blob ${bytes.byteLength}\0`).update(bytes).digest('hex');
+      if (bytes.byteLength !== blob.size || id !== blobId) fail();
       files.push({ path, bytes: new Uint8Array(bytes) });
     }
     return { commit, files };
   };
 }
 
-// The App key file: a regular file (no symlink) of the reader UID, mode 0600 or 0400; anything else fails closed.
+// The App key file: opened once without following a final symlink (and without blocking on a FIFO); that descriptor
+// must be a regular file of the reader UID with mode exactly 0600 or 0400, and the key is read from the same descriptor,
+// so a pathname swapped after the check cannot supply other bytes.
 export async function readGitHubAppKey(path: string, uid = process.getuid?.()) {
-  const info = await lstat(path);
-  if (!info.isFile() || (uid !== undefined && info.uid !== uid) || (info.mode & 0o077) !== 0) throw new Error('snapshot_reader_key_custody');
-  return await readFile(path, 'utf8');
+  const custody = () => new Error('snapshot_reader_key_custody');
+  let handle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    throw custody();
+  }
+  try {
+    const info = await handle.stat();
+    const mode = info.mode & 0o7777;
+    if (!info.isFile() || (uid !== undefined && info.uid !== uid) || (mode !== 0o600 && mode !== 0o400)) throw custody();
+    return await handle.readFile('utf8');
+  } finally {
+    await handle.close();
+  }
 }
 
 // The production reader: the custody-checked App key, global fetch (this process only), the commissioned scope, the socket.

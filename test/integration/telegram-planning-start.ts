@@ -396,6 +396,8 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   assert.equal(canonicalDigest((await store.settle())?.usage), canonicalDigest(settled.usage));
   // Row 6: the author is sealed only for a verified served model equal to the pinned route.
   await assert.rejects(store.author('d'.repeat(64), settled, productionCriticRoute), denied('claimed_planning_author_unavailable'));
+  // tgp1b-storage.md commit 2: on the pinned planner route the authorship is sealed (the handoff writer requires it).
+  assert.equal((await store.author('d'.repeat(64), settled, productionPlannerRoute)).replyDigest, 'd'.repeat(64));
   const winnerSettled = { ...both, settled: 1 };
   assert.deepEqual(await ledger(), winnerSettled);
   // Settled: a retry of the start is refused and starts nothing.

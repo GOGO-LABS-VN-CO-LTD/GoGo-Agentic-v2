@@ -68,12 +68,34 @@ export async function telegramPlanningCliDispatchCases(input: {
     return (await sql.query(statement, values)).rowCount ?? 0;
   }));
 
-  // The sealed handoff carrying exactly these critique requests (commit 2's writer is not wired yet: superuser).
+  // The sealed handoff carrying exactly these critique requests, recorded by the worker through the 0125 writer (the
+  // planner turn was authored by the start cases). Its candidate revision is the fenced create head's + 1.
   const requests = ['lost-ack', 'held', 'answered'].map(tag => sha256(`tgp-critique-request-${tag}`));
-  await withConnection(admin, sql => sql.query(`INSERT INTO v2.telegram_planning_handoffs (scope_id, attempt_id, candidate_revision,
-      planner_turn_id, candidate_digest, candidate, critique_requests, recorded_at)
-    VALUES ($1, $2, 2, $3, $4, '{}'::jsonb, $5::jsonb, clock_timestamp())`,
-  [scope, live.receipt.attemptId, live.turn.turnId, canonicalDigest({}), JSON.stringify(requests.map(requestDigest => ({ requestDigest })))]));
+  const headRevision = z.coerce.number().parse((await one('SELECT revision FROM v2.goal_heads WHERE scope_id = $1 AND goal_id = $2',
+    [scope, live.goal.goalId]))?.revision);
+  const candidate = { revision: headRevision + 1, path: { scope: live.goal.scope, goalId: live.goal.goalId, planId: live.claimRef.planId } };
+  const recordHandoff = (revisionValue: number, requestList: string[]) => workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read' },
+    async sql => (await sql.query('SELECT v2.record_telegram_planning_handoff($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb) AS h',
+      [live.claimRef.attemptId, live.claimRef.planId, live.claimRef.grantId, live.claimRef.grantSetDigest, revisionValue,
+        canonicalDigest(candidate), JSON.stringify({ ...candidate, revision: revisionValue }),
+        JSON.stringify(requestList.map(requestDigest => ({ requestDigest })))])).rows[0]?.h);
+  // Row 5, slot after blocked: with the attempt's export grant expired, the handoff parks and writes nothing.
+  const exportGrant = await input.planning.grantOf({ attemptId: live.receipt.attemptId }, 'caller_evidence_export');
+  assert.ok(exportGrant?.expiresAt);
+  const setExportExpiry = async (expression: string) => {
+    for (const table of ['grants', 'telegram_planning_attempt_grants']) {
+      await superuser(`UPDATE v2.${table} SET expires_at = ${expression} WHERE scope_id = $1 AND grant_id = $2`, [scope, exportGrant.grantId]);
+    }
+  };
+  await setExportExpiry("issued_at + interval '1 millisecond'");
+  assert.equal(await recordHandoff(headRevision + 1, requests), 'grant_expired');
+  await setExportExpiry(`'${exportGrant.expiresAt}'::timestamptz`);
+  assert.equal(await one('SELECT count(*)::int AS n FROM v2.telegram_planning_handoffs WHERE scope_id = $1 AND attempt_id = $2',
+    [scope, live.receipt.attemptId]).then(row => row?.n), 0);
+  await assert.rejects(recordHandoff(headRevision + 2, requests), (error: unknown) => sqlState(error) === '22023');
+  assert.deepEqual(await recordHandoff(headRevision + 1, requests), { candidateRevision: headRevision + 1, candidateDigest: canonicalDigest(candidate) });
+  assert.deepEqual(await recordHandoff(headRevision + 1, requests), { candidateRevision: headRevision + 1, candidateDigest: canonicalDigest(candidate) });
+  await assert.rejects(recordHandoff(headRevision + 1, requests.slice(0, 1)), (error: unknown) => sqlState(error) === '23505');
   const turns = new TelegramPlanningTurns(workerBroker.transactions, worker, () => binding);
   const facts = await turns.facts(live.claimRef);
   assert.ok(facts);

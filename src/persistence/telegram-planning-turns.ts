@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { ScopedEvidence } from '../context/collection.ts';
-import { canonicalDigest } from '../contracts/digests.ts';
+import { canonicalDigest, planDigest } from '../contracts/digests.ts';
+import { PlanVersionSchema } from '../contracts/domain.ts';
+import type { PlanVersion } from '../contracts/domain.ts';
 import { GrantRefSchema } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, id, ProductSchema, revision, sameScope } from '../contracts/scope.ts';
@@ -110,6 +112,11 @@ export type ClaimedPrepareOutcome = { kind: 'prepared'; turnId: string; turnDige
   | { kind: 'parked'; code: (typeof claimedPrepareCodes)[number] };
 
 const reasonRequest = { purpose: 'reason', action: 'read', recoveryShared: true } as const;
+export const claimedHandoffCodes = ['unclaimable', 'snapshot_missing', 'planner_unauthored', 'create_fence_moved', 'manifest_changed',
+  'manifest_unpinned', 'manifest_mismatch', 'grant_expired', 'grant_revoked', 'grant_set_mismatch'] as const;
+const Handoff = z.union([z.strictObject({ candidateRevision: revision.min(2), candidateDigest: digest }), z.enum(claimedHandoffCodes)]);
+export type ClaimedHandoffOutcome = { kind: 'recorded'; candidateRevision: number; candidateDigest: string }
+  | { kind: 'parked'; code: (typeof claimedHandoffCodes)[number] };
 const StoredFacts = z.strictObject({ goalId: id, lineage: z.string(), sequence: z.number().int().positive(), token: z.string(),
   repositoryId: z.string(), commitId: z.string(), files: z.array(z.strictObject({ path: z.string(), digest, evidence: ScopedEvidence })),
   input: z.strictObject({ brain: id, evidenceId: id, revision: z.number().int().positive(), digest }) });
@@ -165,6 +172,30 @@ export class TelegramPlanningTurns {
       if (typeof prepared === 'string') return { kind: 'parked', code: prepared } as const;
       if (prepared.turnId !== turn.turnId || prepared.turnDigest !== canonicalDigest(turn)) return deny('claimed_turn_binding');
       return { kind: 'prepared', turnId: prepared.turnId, turnDigest: prepared.turnDigest, turn } as const;
+    }, signal);
+  }
+
+  // tgp1b-storage.md commit 2: the sealed candidate of the attempt and its exact critique requests, recorded once after
+  // the planner turn's authorship (0125). The candidate's revision is the fenced create head's + 1; the database checks
+  // it, the Goal and plan ID, and that the planner turn is authored. Same bytes again return the stored handoff.
+  handoff(claim: PlanningClaimRef, candidateInput: PlanVersion, requestDigests: readonly string[], signal?: AbortSignal):
+    Promise<ClaimedHandoffOutcome> {
+    const candidate = PlanVersionSchema.parse(candidateInput);
+    const requests = requestDigests.map(requestDigest => ({ requestDigest: digest.parse(requestDigest) }));
+    const goal = { scope: candidate.path.scope, goalId: candidate.path.goalId };
+    if (candidate.path.planId !== claim.planId) return deny('claimed_handoff_binding');
+    return this.broker.run(this.worker, reasonRequest, async sql => {
+      await shareFence(sql, this.binding());
+      await lockGoal(sql, goal, 'metadata');
+      const { rows } = await sql.query('SELECT v2.record_telegram_planning_handoff($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb) AS handoff',
+        [id.parse(claim.attemptId), id.parse(claim.planId), id.parse(claim.grantId), digest.parse(claim.grantSetDigest),
+          candidate.revision, planDigest(candidate), JSON.stringify(candidate), JSON.stringify(requests)]);
+      const stored = Handoff.parse(rows[0]?.handoff);
+      if (typeof stored === 'string') return { kind: 'parked', code: stored } as const;
+      if (stored.candidateRevision !== candidate.revision || stored.candidateDigest !== planDigest(candidate)) {
+        return deny('claimed_handoff_binding');
+      }
+      return { kind: 'recorded', ...stored } as const;
     }, signal);
   }
 

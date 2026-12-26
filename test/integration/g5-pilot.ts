@@ -248,6 +248,21 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
     }
   });
 
+  await t.test('bootstrap accepts only the dedicated planner memberships on rerun', async () => {
+    const setup = await readFile(new URL('../../deploy/g5/bootstrap.sql', import.meta.url), 'utf8');
+    await withConnection(admin, async sql => {
+      await sql.query('BEGIN');
+      try {
+        await sql.query("SELECT set_config('g5.bootstrap_verifiers', '{}', true)");
+        await sql.query('CREATE ROLE g5_planner_adapter LOGIN IN ROLE v2_planner_adapter');
+        await sql.query('CREATE ROLE g5_planner_verifier LOGIN IN ROLE v2_planner_verifier');
+        await sql.query(setup);
+        await sql.query('GRANT v2_planner_adapter TO g5_planner_verifier');
+        await assert.rejects(sql.query(setup), /g5_membership_drift/u);
+      } finally { await sql.query('ROLLBACK'); }
+    });
+  });
+
   const log = join(config.custody.directory, 'denials.jsonl');
   const witness = await readFile(config.custody.witness);
   const inode = (await stat(log)).ino;
@@ -257,7 +272,7 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.deepEqual(await readFile(config.custody.witness), witness);
   assert.equal((await stat(log)).ino, inode);
   assert.equal((await inspect(`SELECT count(*)::int AS n FROM pg_roles
-    WHERE left(rolname,3)='v2_' AND NOT rolcanlogin`)).rows[0]?.n, 17);
+    WHERE left(rolname,3)='v2_' AND NOT rolcanlogin`)).rows[0]?.n, 19);
   assert.equal((await inspect(`SELECT count(*)::int AS n FROM pg_auth_members
     WHERE member='v2_owner'::regrole`)).rows[0]?.n, 8);
   assert.deepEqual((await inspect(`SELECT r.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.roleid

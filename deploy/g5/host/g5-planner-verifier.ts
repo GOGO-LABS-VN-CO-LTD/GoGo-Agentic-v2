@@ -43,6 +43,7 @@ async function boundedJson(response: Response): Promise<unknown> {
 const nullableCount = z.int().nonnegative().nullish();
 const Generation = z.object({
   id: generationId, model: z.string().min(1).max(256), total_cost: z.number().nonnegative().finite(), created_at: z.iso.datetime({ offset: true }),
+  billing_revision: z.int().nonnegative().optional(),
   session_id: z.string().max(256).nullable(), finish_reason: z.string().max(128).nullish(), cancelled: z.boolean().nullish(),
   tokens_prompt: nullableCount, tokens_completion: nullableCount, native_tokens_reasoning: nullableCount,
 });
@@ -81,7 +82,7 @@ export function openRouterGenerationReadback(readKey: string, fetcher: Fetch = f
       ...(data.native_tokens_reasoning == null ? {} : { completion_tokens_details: { reasoning_tokens: data.native_tokens_reasoning } }),
       cost: data.total_cost } }, served), completedTurn: true as const };
     return { kind: 'terminal', receipt, billedUsd: data.total_cost,
-      billing: { evidence: { evidenceId: data.id, revision: 1, digest: read.digest },
+      billing: { evidence: { evidenceId: data.id, revision: data.billing_revision ?? 1, digest: read.digest },
         billingPeriod: new Date(data.created_at).toISOString().slice(0, 7), sessionId: data.session_id } };
   };
 }

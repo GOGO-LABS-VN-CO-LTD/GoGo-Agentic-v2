@@ -3,7 +3,7 @@ import { z } from 'zod';
 // A fake OpenRouter HTTP boundary for the claimed planning turn (tgp1b-3c-review Q3/Q6). The completion POST records the
 // `session_id` it was sent and creates a generation; the Analytics lookup (management key) and the generation readback
 // (read key) answer only from those records, so a recovered correlation is the one the production adapter sent.
-export type FakeGeneration = { id: string; session_id: string | null; model: string; total_cost: number; created_at: string;
+export type FakeGeneration = { id: string; session_id: string | null; model: string; total_cost: number; billing_revision?: number; created_at: string;
   finish_reason: string | null; tokens_prompt: number; tokens_completion: number };
 export function fakeOpenRouter(options: { status?: number; rejectedBody?: unknown; drop?: boolean } = {}) {
   const state = { dimensions: ['model', 'generation_id', 'session_id', 'api_key_id'], truncated: false, queryStatus: 200,

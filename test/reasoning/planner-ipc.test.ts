@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -258,9 +259,15 @@ void test('#574 reconciler poll: each hold alert reaches the sink once, a failed
   const alert = (n: number) => ({ alertId: String(n).repeat(64), turnId: `tgp-turn-${n}`, invocationId: `inv-${n}`, leaseId: `lease-${n}`,
     billingAccountId: 'account-1', microsHeld: 425_984, startedAt: '2026-12-25T00:00:00.000Z', raisedAt: '2026-12-25T00:01:00.000Z', ageMs: 60_000 });
   let held = [alert(1), alert(2)];
+  let pending = [...held];
   const work: string[] = [];
   const reconciler = {
     holdAlerts: () => Promise.resolve(held),
+    pendingAlerts: () => Promise.resolve(pending),
+    acknowledge: (_scope: unknown, item: { alertId: string }) => {
+      pending = pending.filter(a => a.alertId !== item.alertId);
+      return Promise.resolve();
+    },
     recoverHeld: (_s: unknown, a: { turnId: string }) => { work.push('recover ' + a.turnId); return Promise.reject(new Error('claimed_planning_correlation_unrecovered')); },
     queue: () => Promise.resolve([{ step: 'adjust' as const, turnId: 'tgp-turn-9', invocationId: 'inv-9', leaseId: 'lease-9', providerRequestId: 'gen-9',
       launcherManifestId: 'reasoning-launcher-openrouter', startedAt: '2026-12-25T00:00:00.000Z' }]),
@@ -269,10 +276,10 @@ void test('#574 reconciler poll: each hold alert reaches the sink once, a failed
   };
   const sent: string[] = [];
   let failFirst = true;
-  const sink = (a: { turnId: string }) => {
-    if (a.turnId === 'tgp-turn-1' && failFirst) { failFirst = false; return Promise.reject(new Error('recipient_down')); }
+  const sink = (a: { turnId: string; alertId: string }) => {
+    if (a.turnId === 'tgp-turn-1' && failFirst) { failFirst = false; return Promise.resolve(alert(2).alertId); }
     sent.push(a.turnId);
-    return Promise.resolve();
+    return Promise.resolve(a.alertId);
   };
   const events: string[] = [];
   const readbacks = { correlation: () => Promise.resolve({ kind: 'none' as const }), generation: () => Promise.resolve({ kind: 'missing' as const }) };
@@ -285,14 +292,27 @@ void test('#574 reconciler poll: each hold alert reaches the sink once, a failed
   assert.ok(events.includes('claimed_hold_alert_undelivered'));
   assert.equal(work.filter(entry => entry === 'recover tgp-turn-1').length, 3);
   assert.equal(work.filter(entry => entry === 'adjust').length, 3);
-  // Cleared, then held again: delivered again.
+  // A later lease on the same turn has its own alert ID.
   held = [];
   await poll.tick();
-  held = [alert(2)];
+  held = [{ ...alert(2), leaseId: 'lease-3', alertId: alert(3).alertId }];
+  pending = [...held];
   await poll.tick();
   assert.deepEqual(sent, ['tgp-turn-2', 'tgp-turn-1', 'tgp-turn-2']);
   assert.throws(() => new ClaimedReconcilePoll(reconciler, [], sink, readbacks, () => undefined), /claimed_reconciler_scopes_required/u);
   await assert.rejects(startPlannerVerifier({ pool: recordingPool().pool, environmentId, scopes: [gogo], providers: {}, forbiddenKeyPaths: [],
     intervalMs: 1_000, signal: AbortSignal.timeout(1_000), report: () => undefined }), /telegram_planner_alert_recipient_required/u);
   assert.deepEqual([usdDecimal(0.0123), usdDecimal(5), usdDecimal(100), usdDecimal(0), usdDecimal(1e-7)], ['0.0123', '5', '100', '0', '0.0000001']);
+});
+
+void test('#574 poll releases the abort listener after each elapsed interval', async () => {
+  const { pollClaimedReconciliation } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const controller = new AbortController();
+  const listeners: number[] = [];
+  await pollClaimedReconciliation({ tick: () => {
+    listeners.push(getEventListeners(controller.signal, 'abort').length);
+    if (listeners.length === 4) controller.abort();
+    return Promise.resolve();
+  } }, 1, controller.signal, event => assert.fail(event.code));
+  assert.deepEqual(listeners, [0, 0, 0, 0]);
 });

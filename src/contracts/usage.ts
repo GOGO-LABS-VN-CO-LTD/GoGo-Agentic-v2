@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { ServedSource, LaunchFailure } from './cli-diagnostics.ts';
 import { canonicalDigest } from './digests.ts';
 import {
-  deny, id, ModelIdentitySchema, revision, RunPathSchema, sameRun, sameScope, ScopeSchema, TaskPathSchema,
+  deny, digest, id, ModelIdentitySchema, revision, RunPathSchema, sameRun, sameScope, ScopeSchema, TaskPathSchema,
   timestamp, version,
 } from './scope.ts';
 
@@ -83,7 +83,7 @@ export const UsageLedgerRecordSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...ledgerBase, kind: z.literal('task_link'), task: TaskPathSchema }),
   z.strictObject({ ...ledgerBase, kind: z.literal('adjustment'), adjustsRecordId: id, reconciliationId: id,
     sourceId: id, sourceVersion: id, billingPeriod: id, direction: z.enum(['debit', 'credit']),
-    amount: decimal, currency: z.literal('USD'), revision }),
+    amount: decimal, currency: z.literal('USD'), revision, billedAmount: decimal.optional(), evidenceDigest: digest.optional() }),
 ]).superRefine((row, ctx) => {
   function invalid(message: string): void { ctx.addIssue({ code: 'custom', message }); }
   if (Date.parse(row.recordedAt) < Date.parse(row.invocation.reservedAt)) invalid('record_before_reservation');

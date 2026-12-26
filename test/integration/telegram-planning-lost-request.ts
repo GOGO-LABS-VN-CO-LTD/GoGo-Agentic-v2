@@ -122,7 +122,6 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
       [key, first.turn.turnId, first.turn.invocation.invocationId, first.leaseId, first.turn.tool.manifestId, JSON.stringify(evidence)]);
       await client.query('SET LOCAL session_replication_role = origin');
       assert.equal(await reconciler.reconcile(first.turn, 'tgp-proof-legacy'), 'unproven');
-      await client.query(`DELETE FROM v2.telegram_planning_stop_proofs WHERE scope_id = $1 AND proof_id = 'tgp-proof-legacy'`, [key]);
       const asRole = async <T>(role: string, work: () => Promise<T>) => {
         await client.query('SAVEPOINT tgp_role');
         try { await tenant(client, scope, environmentId, role); return await work(); }
@@ -172,7 +171,12 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
       for (const id of ['gen-fake-a', 'gen-fake-b']) twice.generations.set(id, { ...provider.generations.get('gen-fake-1')!, id });
       await assert.rejects(reconciler.recoverHeld(scope, alertOf(first), openRouterCorrelationReadback({ ...credentials, fetcher: twice.fetcher })),
         denied('claimed_planning_correlation_unrecovered'));
-      await reconciler.recoverHeld(scope, alertOf(second), lookup);
+      // A delivery acknowledged before recovery stays acknowledged after the verifier restarts.
+      const secondAlert = alertOf(second);
+      await assert.rejects(reconciler.acknowledge(scope, { ...secondAlert, alertId: '0'.repeat(64) }),
+        denied('claimed_hold_alert_unacknowledged'));
+      await reconciler.acknowledge(scope, secondAlert);
+      await reconciler.recoverHeld(scope, secondAlert, lookup);
       // Another turn's real ID on the same billing account: refused as a proof and as a recovery, the target still unbound.
       await assert.rejects(stop(first, 'tgp-proof-lost-other', 'gen-fake-dropped'), (error: unknown) => sqlState(error) === '22023');
       const forged: ProviderCorrelationReadback = () => Promise.resolve({ kind: 'unique', providerRequestId: 'gen-fake-dropped', evidence });
@@ -190,11 +194,12 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
       const sink = (alert: ClaimedHoldAlert) => {
         if (down) { down = false; return Promise.reject(new Error('recipient_down')); }
         sent.push(alert.alertId);
-        return Promise.resolve();
+        return Promise.resolve(alert.alertId);
       };
       const events: string[] = [];
-      const poll = new ClaimedReconcilePoll(reconciler, [scope], sink,
+      const startPoll = () => new ClaimedReconcilePoll(reconciler, [scope], sink,
         { correlation: lookup, generation: openRouterGenerationReadback('read-key', provider.fetcher) }, event => events.push(event.code));
+      const poll = startPoll();
       await poll.tick();
       assert.deepEqual(sent, []);
       assert.deepEqual(events, ['claimed_hold_alert_undelivered']);
@@ -204,10 +209,12 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
         reconciliation IS NOT NULL AS reconciled FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = ANY($2) ORDER BY turn_id`,
       [key, [first.turn.turnId, second.turn.turnId]])).rows);
       assert.ok(states.every(row => row.reconciled), JSON.stringify(states));
-      // The first alert was raised and cleared before a successful delivery: nothing left to deliver.
+      await startPoll().tick();
       await poll.tick();
-      assert.deepEqual(sent, []);
+      assert.deepEqual(sent, [alertOf(first).alertId]);
       const proofId = 'tgp-proof-' + canonicalDigest(['tgp-stop-proof-v1', first.turn.turnId, first.leaseId, 'gen-fake-1']);
+      assert.deepEqual(await one(`SELECT superseded_by, evidence FROM v2.telegram_planning_stop_proofs
+        WHERE scope_id = $1 AND proof_id = 'tgp-proof-legacy'`, [key]), { superseded_by: proofId, evidence });
       assert.equal(await reconciler.reconcile(first.turn, proofId), 'reconciled');
       await assert.rejects(reconciler.reconcile(first.turn, 'tgp-proof-lost-unbound'), (error: unknown) => sqlState(error) === '23505');
       assert.deepEqual(await restarted.dispatch(first.turn, first.leaseId, 'Plan'), { kind: 'refused' });
@@ -232,7 +239,7 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
       assert.deepEqual(await facts(), { ...reserved, states: ['dispatched', 'dispatched'], bound: 2, settled: 2 });
 
       // Q4: the next tick reads each bill back and appends one adjustment per lost settlement, linked to its record ID and
-      // the billing revision; the settlement is unchanged; replays add nothing; another revision conflicts.
+      // the billing revision; the settlement is unchanged and replays add nothing.
       await poll.tick();
       await poll.tick();
       const ledger = z.array(z.object({ invocation_id: z.string(), kind: z.string(), body: z.unknown() })).parse((await client.query(
@@ -252,11 +259,37 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
         [first.turn.turnId, JSON.stringify({ providerRequestId: 'gen-fake-1', amount: '0.0123', billingPeriod: '2026-12',
           evidence: { ...adjustment, evidenceId: 'gen-fake-1', revision: 2, digest: 'c'.repeat(64) } })])),
       (error: unknown) => sqlState(error) === '22023');
+      const generation = provider.generations.get('gen-fake-1')!;
+      const readGeneration = openRouterGenerationReadback('read-key', provider.fetcher);
+      const read = await readGeneration(generation.id, AbortSignal.timeout(1000));
+      assert.ok(read.kind === 'terminal' && read.billing);
+      assert.equal(adjustment.evidenceDigest, read.billing.evidence.digest);
+      const submit = (evidenceId: string, digest: string) => asRole('v2_planner_verifier', () =>
+        client.query('SELECT v2.adjust_claimed_lost_settlement($1,$2::jsonb)', [first.turn.turnId,
+          JSON.stringify({ providerRequestId: generation.id, amount: '0.0123', billingPeriod: '2026-12',
+            evidence: { evidenceId, digest, revision: 1 } })]));
+      await assert.rejects(submit('gen-fake-dropped', read.billing.evidence.digest), (error: unknown) => sqlState(error) === '22023');
+      await assert.rejects(submit(generation.id, 'c'.repeat(64)), (error: unknown) => sqlState(error) === '23505');
+      const adjustQueue = await reconciler.queue(scope);
+      assert.deepEqual(adjustQueue.filter(row => row.step !== 'adjust'), []);
+      assert.deepEqual(adjustQueue.map(row => row.turnId).sort(), [first.turn.turnId, second.turn.turnId].sort());
+      for (const [revision, total] of [[2, 0.009], [3, 0.01]] as const) {
+        provider.generations.set(generation.id, { ...generation, billing_revision: revision, total_cost: total });
+        await poll.tick();
+        await startPoll().tick();
+      }
+      assert.deepEqual((await client.query(`SELECT body->>'direction' AS direction, body->>'amount' AS amount
+        FROM v2.usage_ledger WHERE scope_id = $1 AND invocation_id = $2 AND kind = 'adjustment' ORDER BY (body->>'revision')::bigint`,
+      [key, first.turn.invocation.invocationId])).rows, [{ direction: 'debit', amount: '0.0123' },
+        { direction: 'credit', amount: '0.0033' }, { direction: 'debit', amount: '0.001' }]);
       await assert.rejects(asRole('v2_planner_verifier', () => client.query('SELECT v2.adjust_claimed_lost_settlement($1,$2::jsonb)',
         [first.turn.turnId, JSON.stringify({ providerRequestId: 'gen-fake-1', amount: '0.0123', billingPeriod: '2026-12',
           evidence: { evidenceId: 'gen-fake-1', revision: 2, digest: 'c'.repeat(64) } })])),
       (error: unknown) => sqlState(error) === '23505');
-      assert.deepEqual(await reconciler.queue(scope), []);
+      const replay = await submit(generation.id, read.billing.evidence.digest);
+      assert.deepEqual(replay.rows[0]?.adjust_claimed_lost_settlement, adjustment);
+      assert.deepEqual(await reconciler.queue(scope), adjustQueue);
+      assert.deepEqual(events, ['claimed_hold_alert_undelivered']);
     } finally {
       await client.query('ROLLBACK');
     }

@@ -120,9 +120,22 @@ export function rollbackWith(sql: Sql, error: unknown, afterRollback?: () => Pro
   throw state.rollback.error;
 }
 
+// A read-only snapshot never takes a row lock, so it cannot wait on a writer or block one. An imported snapshot
+// (pg_export_snapshot of a transaction that is still open) gives a second login the exact same view.
+export type ReadOnlySnapshot = { readOnly: true; importSnapshot?: string };
+const exportedSnapshot = /^[0-9A-F]{8}-[0-9A-F]{8}-[0-9]{1,10}$/u;
+// SET TRANSACTION SNAPSHOT takes no bind parameter: the literal is formed only from an id of pg_export_snapshot's shape.
+function snapshotStatement(snapshotId: string) {
+  if (!exportedSnapshot.test(snapshotId)) return deny('snapshot_binding');
+  return `SET TRANSACTION SNAPSHOT '${snapshotId}'`;
+}
+
 export async function transaction<T>(client: Connection, work: (sql: Sql) => Promise<T>,
-  snapshot = false): Promise<T> {
-  await client.query(snapshot ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN');
+  snapshot: boolean | ReadOnlySnapshot = false): Promise<T> {
+  const readOnly = typeof snapshot === 'object' ? snapshot : undefined;
+  const importing = readOnly?.importSnapshot === undefined ? undefined : snapshotStatement(readOnly.importSnapshot);
+  await client.query(readOnly ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY'
+    : snapshot ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN');
   const sql: Sql = {
     ...(client.failure && { failure: client.failure }),
     query: (statement, parameters) => client.query(statement, parameters),
@@ -130,6 +143,8 @@ export async function transaction<T>(client: Connection, work: (sql: Sql) => Pro
   const state: { rollback?: RollbackAction } = {};
   activeTransactions.set(sql, state);
   try {
+    // An imported snapshot must be set before any other query of the transaction.
+    if (importing) await client.query(snapshotStatement(readOnly!.importSnapshot!));
     const result = await work(sql);
     if (state.rollback) throw state.rollback.error;
     await client.query('COMMIT');
@@ -231,7 +246,12 @@ export interface DenialAuthority {
 
 export type DeploymentPolicy = { environmentId: string; rolePolicy: RolePolicy; legacyPreplanClose?: true };
 type BrokerRequest = { purpose: string; action: 'read' | 'export'; snapshot?: boolean;
-  preplanCloseIssuance?: true; order?: { lineage: string; sequence: number; token: string } };
+  preplanCloseIssuance?: true; order?: { lineage: string; sequence: number; token: string };
+  readOnly?: true; importSnapshot?: string };
+
+// The non-locking form of lock_open_gate for a read-only snapshot: the recovery gate must be open at the bound
+// watermark/head, read in the transaction's own snapshot, for a member that holds the command purpose and privilege.
+export const readOnlyGate = "SELECT v2.binding('command') AS ready";
 
 const tenantBindings = new WeakMap<Sql, { context: TenantContext; request: BrokerRequest; head: JournalHead;
   deployment: DeploymentBinding | undefined }>();
@@ -286,6 +306,18 @@ export class ConnectionBroker {
     requireContext(context, context.principal.scope, context.scopeEpoch);
     id.parse(request.purpose);
     z.enum(['read', 'export']).parse(request.action);
+    if (request.readOnly) {
+      if (request.preplanCloseIssuance || request.order || request.purpose !== 'command' || request.action !== 'read') {
+        return deny('read_only_binding');
+      }
+      return withConnection(this.pool, client => transaction(client, async sql => {
+        if (this.assumeAppRole) await sql.query('SET LOCAL ROLE v2_app');
+        const head = JournalHeadSchema.parse(await transactionIO(() => this.denials.head()));
+        await bindTenantSettings(sql, context, request, head, this.deployment);
+        if ((await sql.query(readOnlyGate)).rows[0]?.ready !== true) return deny('denial_authority_unavailable');
+        return work(sql);
+      }, { readOnly: true, ...(request.importSnapshot !== undefined && { importSnapshot: request.importSnapshot }) }), signal);
+    }
     return withConnection(this.pool, client => transaction(client, async sql => {
       if (this.assumeAppRole) await sql.query('SET LOCAL ROLE v2_app');
       const head = JournalHeadSchema.parse(await transactionIO(() => this.denials.head()));

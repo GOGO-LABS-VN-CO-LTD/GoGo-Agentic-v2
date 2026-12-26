@@ -16,7 +16,7 @@ import type { PilotCustodyHost } from './g5-pilot-dispatch-config.ts';
 import { PilotCriticUnavailable } from './g5-pilot-critique.ts';
 import { g5PilotRuntimeHome } from './execution-config.ts';
 import { readPilotExecutionDaemon } from './g5-pilot-execution-probe.ts';
-import { createPilotPlanning, pilotOwnerGateOpen, readPilotOpenRouterKey } from './g5-pilot-planning.ts';
+import { createPilotPlanning, pilotOwnerGateIdentity, pilotOwnerGateOpen, readPilotOpenRouterKey } from './g5-pilot-planning.ts';
 
 const image = z.string().regex(/^(?:sha256:[a-f0-9]{64}|[\w./:-]+:[\w.-]+@sha256:[a-f0-9]{64})$/u);
 const runtimeSettings = z.object({
@@ -105,6 +105,13 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
     { tokenFile: config.G5_PILOT_CLAUDE_TOKEN });
   const gate = config.G5_PILOT_GATE_FILE;
   const enabled = async () => Boolean(gate && await pilotOwnerGateOpen(gate, forbidden).catch(() => false));
+  // Same file, forbidden roots and custody checks as `enabled`; only a positive `closed` read counts, a custody failure
+  // throws, and the identity lets the renewal probe prove the gate stayed the same file and bytes around its reads.
+  const planningGate = async () => {
+    requirePilot(gate, 'planning_gate_reader');
+    const { state, identity } = await pilotOwnerGateIdentity(gate, forbidden);
+    return { closed: state === 'closed', identity };
+  };
   const keyId = config.G5_PILOT_ARTIFACT_KEY_ID;
   const encryption = new ArtifactEncryption(async requested => {
     if (requested !== keyId) return undefined;
@@ -116,7 +123,7 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
     routes: loadRouteRegistry(), artifactPool: await custody.provision(), encryption, keyId, ...(config.G5_PILOT_WINDOW && { window: config.G5_PILOT_WINDOW }),
     costCenterId: config.G5_PILOT_COST_CENTER, billingAccountId: config.G5_PILOT_BILLING_ACCOUNT,
     skillDigest: config.G5_PILOT_CRITIC_SKILL, credentialFile: config.G5_PILOT_OPENROUTER_KEY,
-    forbiddenCredentialRoots: forbidden, enabled,
+    forbiddenCredentialRoots: forbidden, enabled, planningGate,
     async executionReady(plan) {
       const route = await host.readExecutionRoute?.(plan);
       if (!route || route.environmentId !== host.environmentId || route.daemonId !== config.G5_DAEMON_ID

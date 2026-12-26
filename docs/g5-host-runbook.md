@@ -996,6 +996,31 @@ của quyết định đã commit và không khởi động planner hay critic, 
 Nếu deployment thiếu renewal resolver, `renew` trả
 `BLOCKED renewal_authority_unavailable` và không dùng resolver của planning.
 
+Trước khi kích hoạt một release mới trên host, chạy `renew-probe <config> <goalId>`
+bằng chính release, config, preload và login sẽ chạy `renew` (#584). Lệnh chỉ đọc:
+mọi transaction (resolve principal, kiểm membership, probe) mở bằng
+`REPEATABLE READ READ ONLY` ngay từ `BEGIN`, không gọi `lock_open_gate` (không
+`FOR SHARE`), không khoá Goal, không ghi receipt, không gọi Temporal, planner, critic
+hay provider. Recovery gate được kiểm không khoá bằng `v2.binding('command')`
+trong chính snapshot đó, nên một phiên khác đang giữ dòng gate không làm lệnh phải
+chờ. Lệnh đọc Goal head, quyết định, tip của ba renewal và request revision trong
+một snapshot, xuất snapshot đó (`pg_export_snapshot`) cho renewal resolver của
+`renew` chạy bằng login Owner (`SET TRANSACTION SNAPSHOT`), để tính lại ba digest
+(`effectiveConfigDigest`, `grantSnapshotDigest`, `budgetPolicyDigest`) tại cùng thời
+điểm và so với plan đã commit. Planning gate được đọc trước và sau snapshot bằng
+reader của planning service (cùng file, forbidden roots và kiểm custody); mỗi lần
+đọc ghi `closed` và `identity` (digest của device, inode, link, size, mtime, ctime và
+nội dung file). Kết quả là JSON canonical (key đã sắp xếp) gồm
+`digests.pinned`/`digests.resolved`, `stale`, `gateClosed`, `gate.before`/`gate.after`,
+`scopeEpoch`, `approvalId`, `planDigest`, `allowedActionsDigest`, `budgetLimitRef`,
+tip của ba renewal, `release`, `status` và `reasons`. Digest lệch
+(`stale_plan_binding:<digest>`), gate không đọc được là `closed` cả hai lần
+(`planning_gate_not_closed`) hoặc identity khác nhau giữa hai lần đọc
+(`planning_gate_changed`) cho `status: denied` và exit 1; thiếu resolver, thiếu gate
+reader, recovery gate đóng hoặc Goal không ở trạng thái renew được thì
+`BLOCKED <lý do>` và exit 1. B5, ledger và
+kill switch vẫn do kit kiểm riêng.
+
 Lưu receipt theo từng command ID. Khi `renew` thành công, projection đã xử lý
 event và có thể chạy ngay `renew` cho grant kế tiếp. Nếu nhận
 `BLOCKED renewal_projection_pending`, chạy lại `renew` với đúng file proof đã

@@ -7,8 +7,8 @@ import { deny, digest, DomainDenial, id, PrincipalSchema, revision, ScopeSchema 
 import type { Product, Scope, Subject } from '../contracts/scope.ts';
 import { PolicyAuthoritySchema, policyRequestFields, rolePolicyDigest, RolePolicySchema } from '../contracts/policy.ts';
 import type { Operation, PolicyAuthority, PolicyDecision } from '../contracts/policy.ts';
-import { bindTenantSettings, ConnectionBroker, JournalHeadSchema, requireTransaction, scopeKey, scopeParts, tenantBinding,
-  transaction, transactionIO, withConnection } from './postgres.ts';
+import { bindTenantSettings, ConnectionBroker, JournalHeadSchema, readOnlyGate, requireTransaction, scopeKey, scopeParts,
+  tenantBinding, transaction, transactionIO, withConnection } from './postgres.ts';
 import type { ConnectionPool, DenialAuthority, DeploymentPolicy, JournalHead, Sql } from './postgres.ts';
 
 const AuthenticatedIdentitySchema = z.strictObject({
@@ -87,7 +87,10 @@ export class PrincipalBroker<Credential> {
     if (locked.rows[0]?.ready !== true) deny('denial_authority_unavailable');
   }
 
-  async resolve(credential: Credential, requestedScope: Scope): Promise<TenantContext> {
+  // `readOnly` resolves in a read-only snapshot without lock_open_gate's FOR SHARE: the same principal and policy
+  // checks run, then the gate is checked without a lock once role and epoch are known (v2.binding, readOnlyGate).
+  async resolve(credential: Credential, requestedScope: Scope, options?: { readOnly?: true }): Promise<TenantContext> {
+    const readOnly = options?.readOnly === true;
     const scope = ScopeSchema.parse(requestedScope);
     const identity = AuthenticatedIdentitySchema.parse(await this.verify(credential));
     if (identity.channel === 'gogo_telegram' && (!identity.telegram || identity.telegram.userId !== identity.externalId)) {
@@ -96,7 +99,8 @@ export class PrincipalBroker<Credential> {
     const externalDigest = sha256(identity.externalId);
     return withConnection(this.pool, client => transaction(client, async sql => {
       await sql.query('SET LOCAL ROLE v2_app');
-      await this.#lock(sql, await this.head());
+      const head = await this.head();
+      if (!readOnly) await this.#lock(sql, head);
       const { rows } = await sql.query('SELECT * FROM v2.resolve_principal($1,$2,$3)', [
         identity.channel, externalDigest, scopeKey(scope),
       ]);
@@ -118,8 +122,15 @@ export class PrincipalBroker<Credential> {
         selectedPrincipal: { version: 1, scope, role, subject: { actorId, principalId } },
       });
       origins.set(context, Object.freeze({ ...this.#deployment, externalDigest }));
+      if (readOnly) {
+        await bindTenantSettings(sql, context, { purpose: 'command', action: 'read' }, head, this.#deployment);
+        if ((await sql.query(readOnlyGate)).rows[0]?.ready !== true) {
+          origins.delete(context);
+          return deny('denial_authority_unavailable');
+        }
+      }
       return context;
-    }));
+    }, readOnly && { readOnly: true }));
   }
 
   async bind(sql: Sql, context: TenantContext, request: Parameters<typeof bindTenantSettings>[2], head: JournalHead) {

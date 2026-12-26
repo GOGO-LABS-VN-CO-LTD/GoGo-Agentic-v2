@@ -144,6 +144,9 @@ export { BlockReasonSchema, WorkflowBlockSchema } from '../temporal/workflows/sc
 type InternalCommand = IngressCommand | (Pick<Command, keyof typeof commandFields> & { kind: 'workflow_block'; block: WorkflowBlock });
 // The composition root supplies these from the current configuration, grant and budget authorities.
 export type ResolvePlanDigests = (context: TenantContext, path: PlanPath) => Promise<PlanDigests & { review?: PlanReviewAuthority }>;
+// `snapshot` is passed only by the read-only renewal probe: resolve in that exported snapshot, read only, no lock.
+export type ResolveRenewalDigests = (context: TenantContext, path: PlanPath, snapshot?: { importSnapshot: string })
+  => ReturnType<ResolvePlanDigests>;
 export type PlanState = Omit<PlanAuthority, keyof PlanDigests>;
 export type GoalArtifactIntake = {
   pool: ConnectionPool;
@@ -154,7 +157,7 @@ type ResolvedGoalIntake = { artifacts: Awaited<ReturnType<GoalArtifactIntake['re
 type StageIntake = (sql: Sql, replay: Event | undefined) => Promise<void>;
 export type CommandAuthority = {
   resolvePlanDigests: ResolvePlanDigests;
-  resolveRenewalDigests?: ResolvePlanDigests;
+  resolveRenewalDigests?: ResolveRenewalDigests;
   resolveDecision(context: TenantContext, callbackId: string, live: PlanAuthority): Promise<DecisionAuthority>;
   authorizeReviewDecision?(context: TenantContext, callback: Callback, live: PlanAuthority):
     Promise<Pick<DecisionAuthority, 'grants' | 'authorization'>>;
@@ -334,6 +337,18 @@ export async function loadPlan(sql: Sql, context: TenantContext, path: GoalPath,
 export async function resolvePlanBindings(context: TenantContext, path: PlanPath, resolve: ResolvePlanDigests) {
   const { review, ...bindings } = await transactionIO(() => resolve(context, path));
   return { review, digests: PlanDigestsSchema.parse(bindings) };
+}
+
+const pinnedPlanDigests = ['effectiveConfigDigest', 'grantSnapshotDigest', 'budgetPolicyDigest'] as const;
+
+// Shared by renew_run_authorization and its read-only probe. Never fall back to the planning resolver: it carries
+// planning authority that a committed renewal does not need.
+export async function renewalPlanBindings(context: TenantContext, plan: PlanVersion,
+  authority: Pick<CommandAuthority, 'resolveRenewalDigests'> | undefined, snapshot?: { importSnapshot: string }) {
+  const resolve = authority?.resolveRenewalDigests ?? deny('renewal_authority_unavailable');
+  const { digests } = await resolvePlanBindings(context, plan.path,
+    snapshot ? (caller, path) => resolve(caller, path, snapshot) : resolve);
+  return { digests, stale: pinnedPlanDigests.filter(key => digests[key] !== plan[key]) };
 }
 
 export async function resolvePlanAuthority(context: TenantContext, state: PlanState, resolve: ResolvePlanDigests): Promise<PlanAuthority> {
@@ -776,6 +791,41 @@ export class Commands {
         notBefore: now, expiresAt: new Date(Date.parse(now) + terms.ttlSeconds * 1000).toISOString(),
         nonce: terms.nonce, commandId: terms.commandId, expectedGeneration: head.recovery_generation,
       });
+    });
+  }
+
+  // Read-only twin of renew_run_authorization for a check before a release change: the same admission, plan, approval,
+  // renewal roots and renewal resolver, in a read-only transaction that takes no Goal lock and records nothing.
+  async probeRunRenewal(context: TenantContext, path: GoalPath, environmentId: string) {
+    if (context.channel !== 'cli' || context.principal.role !== 'owner') return deny('goal_owner_required');
+    const target = GoalPathSchema.parse(path);
+    // One read-only REPEATABLE READ snapshot, exported to the Owner resolver's own login: the goal head, the decision,
+    // the three tips, the request revision and the three digests are all read at the same instant, without a row lock.
+    return this.broker.run(context, { purpose: 'command', action: 'read', readOnly: true }, async sql => {
+      const exported = z.string().parse((await sql.query('SELECT pg_export_snapshot() AS id')).rows[0]?.id);
+      const head = await readGoalHead(sql, target, environmentId);
+      const { plan, approval, roots } = await renewalDecision(sql, context, target, head);
+      const { digests, stale } = await renewalPlanBindings(context, plan, this.authority, { importSnapshot: exported });
+      const renewals: Record<string, unknown> = {};
+      for (const kind of ['approval', 'agent', 'repository'] as const) {
+        const refs = roots.filter(root => root.kind === kind).map(root => root.ref);
+        const unique = [...new Map(refs.map(ref => [canonicalDigest(ref), ref])).values()];
+        const root = unique.length === 1 ? unique[0] : undefined;
+        const tip = root && await renewalTip(sql, target, approval, root);
+        if (!root || !tip) return deny('renewal_binding');
+        renewals[kind] = { root, tip: { grantId: tip.grantId, revision: tip.revision, revokeEpoch: tip.revokeEpoch },
+          expiresAt: tip.expiresAt };
+      }
+      const requestRevision = await renewalRequestRevision(sql, environmentId, target);
+      return {
+        environmentId, scopeId: scopeKey(target.scope), goalId: target.goalId,
+        logicalRunId: opaqueWorkflowId(workflowKey(environmentId, target)), planId: plan.path.planId, planRevision: plan.revision,
+        planDigest: approval.planDigest, approvalId: approval.approvalId, scopeEpoch: head.scope_epoch,
+        recoveryGeneration: head.recovery_generation, requestRevision,
+        allowedActionsDigest: canonicalDigest(plan.tasks.map(task => task.allowedActions)), budgetLimitRef: plan.budgetPolicyDigest,
+        digests: { pinned: Object.fromEntries(pinnedPlanDigests.map(key => [key, plan[key]])), resolved: digests }, stale,
+        renewals, observedAt: await databaseTime(sql),
+      };
     });
   }
 
@@ -1369,12 +1419,7 @@ export class Commands {
         if (approval.approvalId !== c.approvalId || approval.planDigest !== c.planDigest
             || plan.scopeEpoch !== c.scopeEpoch || plan.budgetPolicyDigest !== c.budgetLimitRef
             || canonicalDigest(plan.tasks.map(task => task.allowedActions)) !== c.allowedActionsDigest) return deny('renewal_binding');
-        // Never fall back to the planning resolver: it carries planning authority that a committed renewal does not need.
-        const current = await resolvePlanBindings(context, plan.path,
-          this.authority?.resolveRenewalDigests ?? deny('renewal_authority_unavailable'));
-        if (current.digests.effectiveConfigDigest !== plan.effectiveConfigDigest
-            || current.digests.grantSnapshotDigest !== plan.grantSnapshotDigest
-            || current.digests.budgetPolicyDigest !== plan.budgetPolicyDigest) return deny('stale_plan_binding');
+        if ((await renewalPlanBindings(context, plan, this.authority)).stale.length) return deny('stale_plan_binding');
         if (await renewalRequestRevision(sql, c.environmentId, command.path) !== c.requestRevision) return deny('renewal_request_revision');
         let root: typeof approval.authorization | undefined;
         for (const candidate of roots) {

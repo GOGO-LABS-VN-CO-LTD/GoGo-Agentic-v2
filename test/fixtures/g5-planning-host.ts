@@ -39,8 +39,8 @@ export function pilotPlanningHostIO(mock: MockTracker, gate: string, home = os.u
   const open = fs.open;
   const access = fs.access;
   mock.method(os, 'userInfo', () => ({ ...account, username: 'gogo-runtime', homedir: home }));
-  mock.method(fs, 'lstat', async (file: string) => {
-    const current = await stat(file);
+  mock.method(fs, 'lstat', async (file: string, options?: { bigint?: boolean }) => {
+    const current = await stat(file, options);
     if (file === socket) current.isSocket = () => true;
     if (file === gateDirectory || gateDirectory.startsWith(file === '/' ? '/' : file + '/')) {
       Object.assign(current, { uid: 0, mode: 0o40755 });

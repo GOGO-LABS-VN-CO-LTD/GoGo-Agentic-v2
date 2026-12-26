@@ -38,7 +38,7 @@ export async function runClaimedCritique(input: ClaimedStart, ports: ClaimedSynt
 }
 
 async function runClaimedTurn(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string) {
-  const api = input.turn.invocation.route === 'api';
+  const api = input.route.provider === 'openrouter';
   if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
   const route: RouteSelection = input.route;
   // A turn that already started (crash after CAS, lost ACK, retry) never calls the provider again: settle it.

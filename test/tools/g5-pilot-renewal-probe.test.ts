@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -160,8 +160,13 @@ void test('#584 F-01 read-only broker and principal modes: no gate lock, binding
 void test('#584 F-03 gate identity uses the same custody checks and changes with the file bytes', async t => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'g5-probe-gate-')));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  await mkdir(join(directory, 'operator'));
-  const gate = join(directory, 'operator', 'gate');
+  const ancestor = join(directory, 'active');
+  const alternate = join(directory, 'standby');
+  const saved = join(directory, 'saved');
+  await mkdir(join(ancestor, 'operator'), { recursive: true });
+  await mkdir(join(alternate, 'operator'), { recursive: true });
+  await writeFile(join(alternate, 'operator', 'gate'), 'open');
+  const gate = join(ancestor, 'operator', 'gate');
   await writeFile(gate, 'closed\n');
   pilotPlanningHostIO(t.mock, gate);
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
@@ -170,6 +175,14 @@ void test('#584 F-03 gate identity uses the same custody checks and changes with
   assert.match(first.identity, /^[0-9a-f]{64}$/u);
   assert.deepEqual(await hostOwnerGateIdentity(gate, [], 'pilot_gate_custody'), first, 'unchanged file, same identity');
   assert.equal(await hostOwnerGateOpen(gate, [], 'pilot_gate_custody', 'closed'), true);
+  await rename(ancestor, saved);
+  await rename(alternate, ancestor);
+  assert.equal(await hostOwnerGateOpen(gate, [], 'pilot_gate_custody'), true);
+  await rename(ancestor, alternate);
+  await rename(saved, ancestor);
+  const restored = await hostOwnerGateIdentity(gate, [], 'pilot_gate_custody');
+  assert.equal(restored.state, 'closed');
+  assert.notEqual(restored.identity, first.identity, 'restoring an ancestor must invalidate the receipt');
   await writeFile(gate, 'closed \n');
   const rewritten = await hostOwnerGateIdentity(gate, [], 'pilot_gate_custody');
   assert.equal(rewritten.state, 'closed');

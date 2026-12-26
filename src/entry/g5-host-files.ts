@@ -45,11 +45,25 @@ export async function hostOwnerGateOpen(
   return state === expectedState;
 }
 
-// The same custody checks as hostOwnerGateOpen, plus an identity of the exact file read (device, inode, link count,
-// size, mtime, ctime and a digest of the bytes), so two reads can prove the gate did not change in between.
+// On a local filesystem with observable ctime changes, replacing and restoring any
+// component changes its parent's ctime even if the original gate inode returns.
+// Privileged mount/clock manipulation and filesystem rollback are outside this proof.
+async function gatePathIdentity(path: string) {
+  const components: string[][] = [];
+  for (let component = path; ; component = dirname(component)) {
+    const { dev, ino, ctimeNs } = await lstat(component, { bigint: true });
+    components.push([dev.toString(), ino.toString(), ctimeNs.toString()]);
+    if (component === dirname(component)) break;
+  }
+  return JSON.stringify(components);
+}
+
 export async function hostOwnerGateIdentity(path: string, forbiddenRoots: readonly string[], code: string) {
+  requirePilot(isAbsolute(path) && resolve(path) === path && forbiddenRoots.every(root => !inside(root, path)), code);
+  const before = await gatePathIdentity(path);
   const { state, identity } = await readHostOwnerGate(path, forbiddenRoots, code);
-  return { state, identity: createHash('sha256').update(JSON.stringify(identity)).digest('hex') };
+  requirePilot(await gatePathIdentity(path) === before, code);
+  return { state, identity: createHash('sha256').update(JSON.stringify([before, identity])).digest('hex') };
 }
 
 async function readHostOwnerGate(path: string, forbiddenRoots: readonly string[], code: string) {

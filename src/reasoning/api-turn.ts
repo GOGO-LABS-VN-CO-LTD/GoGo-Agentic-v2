@@ -34,9 +34,15 @@ export function providerReceipt(result: Reply, served: CliReceipt['served']): Cl
 }
 
 type ApiRole = 'investigator' | 'synthesis';
-export type ApiTurn = (role: ApiRole, prompt: string, signal: AbortSignal, bound?: Extract<RouteSelection, { provider: 'openrouter' }>) => Promise<{
-  receipt: CliReceipt; proposal: unknown; billedUsd?: number | undefined; overReserve?: boolean;
+// `sessionId` is sent as OpenRouter `session_id`. `rejectedRequestId` is a validated generation ID the provider returned
+// in a non-2xx body: kept apart from the receipt (a failed receipt stays `lost`), only for a caller that binds it.
+export type ApiTurnOptions = Readonly<{ sessionId?: string }>;
+export type ApiTurn = (role: ApiRole, prompt: string, signal: AbortSignal, bound?: Extract<RouteSelection, { provider: 'openrouter' }>,
+  options?: ApiTurnOptions) => Promise<{
+  receipt: CliReceipt; proposal: unknown; billedUsd?: number | undefined; overReserve?: boolean; rejectedRequestId?: string;
 }>;
+const sessionId = z.string().min(1).max(256).regex(/^[\x21-\x7e]+$/u);
+const rejectedBodyCap = 16_384;
 
 type FailureStage = NonNullable<LaunchFailure['openRouter']>['stage'];
 
@@ -45,13 +51,36 @@ function apiFailure(stage: FailureStage, httpStatus: number | null, exitCode: 0 
   return { ...launchFailure(exitCode, '', kind), openRouter: { httpStatus, stage } };
 }
 
+async function rejectedGenerationId(response: Response): Promise<string | undefined> {
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  try {
+    reader = response.body?.getReader();
+    while (reader) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      bytes += chunk.value.byteLength;
+      if (bytes > rejectedBodyCap) { await reader.cancel(); return undefined; }
+      chunks.push(chunk.value);
+    }
+  } catch { return undefined; }
+  finally { reader?.releaseLock(); }
+  try {
+    const body: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    return z.object({ id: generationId }).safeParse(body).data?.id;
+  } catch { return undefined; } finally { for (const chunk of chunks) chunk.fill(0); }
+}
+const generationId = z.string().max(128).regex(/^gen-[0-9A-Za-z-]+$/u);
+
 export function openRouterTurn(key: string, fetcher: typeof fetch = fetch): ApiTurn {
   if (!key.trim()) throw new Error('openrouter_key_required');
-  return async (role, prompt, signal, bound) => {
+  return async (role, prompt, signal, bound, options) => {
     if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw new Error('context_prompt_too_large');
     signal.throwIfAborted();
     const route = bound ?? defaultSelection(role);
     if (route.provider !== 'openrouter') throw new Error('invalid_reasoning_api_route');
+    const session = options?.sessionId === undefined ? undefined : sessionId.parse(options.sessionId);
     let httpStatus: number | null = null;
     const failed = (stage: FailureStage) => ({
       receipt: { ...lost, failure: apiFailure(stage, httpStatus) }, proposal: undefined,
@@ -63,14 +92,15 @@ export function openRouterTurn(key: string, fetcher: typeof fetch = fetch): ApiT
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
         body: JSON.stringify(openRouterRequestBody(route, {
           maxTokens: OPENROUTER_MAX_COMPLETION_TOKENS, maxPrice: route.maxPrice, provider: route.upstream, includeUsage: true,
-          messages: [{ role: 'user', content: prompt }],
+          messages: [{ role: 'user', content: prompt }], ...(session === undefined ? {} : { sessionId: session }),
         })),
       });
     } catch { return failed('read'); }
     httpStatus = response.status || null;
     if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      return failed('http_status');
+      // A non-2xx body may still name the generation the provider created: keep only a validated ID, never the body.
+      const rejectedRequestId = await rejectedGenerationId(response);
+      return { ...failed('http_status'), ...(rejectedRequestId === undefined ? {} : { rejectedRequestId }) };
     }
     const chunks: Uint8Array[] = [];
     let bytes = 0;

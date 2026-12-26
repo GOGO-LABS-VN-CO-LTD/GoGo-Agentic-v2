@@ -180,3 +180,33 @@ void test('#574 the adapter dispatch CAS writes no session setting and the fence
     assert.doesNotMatch(body, /set_config/, wrapper);
   }
 });
+
+// tgp1b-3c-review (0121/0122): EXECUTE in force after the registry, replayed from every GRANT/REVOKE in order. The adapter
+// holds only the CAS and its first-hand bind; the verifier holds receipt, recovery, stop proof, reconciliation, alerts,
+// queue and adjustment; v2_provision holds none of them. The consumed proof re-checks the exact binding.
+void test('#574 trusted claimed-turn definers are split between the adapter and the verifier roles', async () => {
+  const { migrations } = await import('../../src/persistence/postgres.ts');
+  const holders = new Map<string, Set<string>>();
+  for (const name of migrations) {
+    const sql = readFileSync(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')
+      .split('\n').filter(line => !line.trim().startsWith('--')).join('\n');
+    for (const match of sql.matchAll(/\b(GRANT|REVOKE) (?:EXECUTE|ALL) ON FUNCTION ([^;]*?) (TO|FROM) ([A-Za-z0-9_, ]+);/gu)) {
+      const roles = match[4]!.split(',').map(role => role.trim());
+      for (const fn of match[2]!.matchAll(/v2\.(\w+)\(/gu)) {
+        const set = holders.get(fn[1]!) ?? new Set<string>();
+        for (const role of roles) { if (match[1] === 'GRANT') set.add(role); else set.delete(role); }
+        holders.set(fn[1]!, set);
+      }
+    }
+  }
+  const held = (fn: string) => [...holders.get(fn) ?? []].sort();
+  for (const fn of ['dispatch_claimed_turn', 'record_telegram_planning_provider_request']) assert.deepEqual(held(fn), ['v2_planner_adapter'], fn);
+  for (const fn of ['claimed_provider_request', 'record_telegram_planning_receipt', 'record_telegram_planning_stop_proof',
+    'reconcile_claimed_start', 'recover_telegram_planning_provider_request', 'raise_claimed_hold_alerts', 'claimed_reconcile_queue',
+    'adjust_claimed_lost_settlement']) {
+    assert.deepEqual(held(fn), ['v2_planner_verifier'], fn);
+  }
+  assert.deepEqual(held('claimed_evidence_valid'), ['v2_policy']);
+  const bootstrap = readFileSync(new URL('../../deploy/g5/bootstrap.sql', import.meta.url), 'utf8');
+  assert.match(bootstrap, /'v2_planner_adapter', 'v2_planner_verifier'\n {2}\];/u);
+});

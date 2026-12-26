@@ -8,7 +8,7 @@ DECLARE
     'v2_registry_controller', 'v2_credential_provisioner', 'v2_registry_audit',
     'v2_registry_route_writer', 'v2_registry_credential_writer', 'v2_brain_receipt_definer',
     'v2_brain_issuance_definer', 'v2_brain_inventory_definer', 'v2_brain_inventory_verifier',
-    'v2_brain_broker', 'v2_brain_ingress'
+    'v2_brain_broker', 'v2_brain_ingress', 'v2_planner_adapter', 'v2_planner_verifier'
   ];
   verifiers constant jsonb := current_setting('g5.bootstrap_verifiers')::jsonb;
   login_roles constant jsonb := '{

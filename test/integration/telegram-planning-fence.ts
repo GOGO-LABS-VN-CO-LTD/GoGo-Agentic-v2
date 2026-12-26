@@ -36,7 +36,7 @@ export async function telegramPlanningFenceCases({ admin, worker, turn, leaseId,
   environmentId: string;
 }) {
   const [kind, root, workspace, product] = scopeParts(turn.invocation.scope);
-  const tenant = async (sql: Sql, role: 'v2_provision' | 'v2_policy') => {
+  const tenant = async (sql: Sql, role: 'v2_provision' | 'v2_planner_adapter' | 'v2_policy') => {
     await sql.query(`SET LOCAL ROLE ${role}`);
     await sql.query(`SELECT set_config('v2.root_kind', $1, true), set_config('v2.root_id', $2, true),
       set_config('v2.workspace', $3, true), set_config('v2.product', $4, true), set_config('v2.environment', $5, true)`,
@@ -60,7 +60,7 @@ export async function telegramPlanningFenceCases({ admin, worker, turn, leaseId,
     assert.equal(await snapshot(sql), JSON.stringify(settings.map(name => ({ name, value: null }))), 'fresh session settings');
     await sql.query('BEGIN');
     try {
-      await tenant(sql, 'v2_provision');
+      await tenant(sql, 'v2_planner_adapter');
       const before = await snapshot(sql);
       const cas = async (lease: string) => (await sql.query('SELECT v2.dispatch_claimed_turn($1, $2) AS d', [turn.turnId, lease])).rows[0]?.d;
       assert.equal(await cas('tgp-lease-' + '0'.repeat(64)), null);
@@ -135,8 +135,10 @@ export async function telegramPlanningFenceCases({ admin, worker, turn, leaseId,
     `SELECT v2.telegram_planning_live_state('s', 'e', 'a', 'p', 'g', 'd', 'w', 'w', 'p')`,
     `SELECT v2.telegram_planning_fence_state('s', 'e', a, 'd', 'w', 'w', 'p') FROM v2.telegram_planning_attempts a`]) {
     await assert.rejects(worker.run(statement), (error: unknown) => sqlState(error) === '42501', statement);
-    await assert.rejects(rolledBack(async sql => { await tenant(sql, 'v2_provision'); await sql.query(statement); }),
-      (error: unknown) => sqlState(error) === '42501', statement);
+    for (const role of ['v2_provision', 'v2_planner_adapter'] as const) {
+      await assert.rejects(rolledBack(async sql => { await tenant(sql, role); await sql.query(statement); }),
+        (error: unknown) => sqlState(error) === '42501', `${role}: ${statement}`);
+    }
   }
   assert.equal(await state(), 'pending');
 }

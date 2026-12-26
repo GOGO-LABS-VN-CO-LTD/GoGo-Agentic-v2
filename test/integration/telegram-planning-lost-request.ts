@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import { z } from 'zod';
-import { lost } from '../../src/reasoning/receipt.ts';
+import { openRouterCorrelationReadback, openRouterGenerationReadback } from '../../deploy/g5/host/g5-planner-verifier.ts';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
+import { productionPlannerRoute, verifiedPlannerTurn } from '../../src/entry/production-planning.ts';
 import type { PlannerTurn } from '../../src/entry/production-planning.ts';
+import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
+import { fakeOpenRouter } from '../fixtures/fake-openrouter.ts';
 import { scopeKey, scopeParts, withConnection } from '../../src/persistence/postgres.ts';
 import type { Connection, ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
-import { ClaimedPlannerDispatch, ClaimedReconciler, claimedDispatchCorrelation } from '../../src/persistence/telegram-planning-trusted.ts';
+import { ClaimedPlannerDispatch, ClaimedReconcilePoll, ClaimedReconciler, claimedDispatchCorrelation } from '../../src/persistence/telegram-planning-trusted.ts';
 import type { ClaimedHoldAlert, ProviderCorrelationReadback } from '../../src/persistence/telegram-planning-trusted.ts';
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 
@@ -58,20 +63,33 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
       assert.deepEqual([reserved.states, reserved.bound, reserved.settled, reserved.reservations, reserved.g3],
         [['pending', 'pending'], 0, 0, 2, 2]);
 
-      let posts = 0;
-      const crashed: PlannerTurn = () => { posts += 1; return Promise.reject(new Error('adapter_died_after_post')); };
-      const noRequestId: PlannerTurn = () => { posts += 1; return Promise.resolve({ ok: true, receipt: lost, proposal: { candidate: {} }, billedMicros: 0 }); };
-      const counted: PlannerTurn = () => { posts += 1; return Promise.reject(new Error('unexpected_post')); };
+      // The provider behind a fake OpenRouter HTTP boundary: every POST is recorded with the session_id it carried.
+      const provider = fakeOpenRouter();
+      const api = verifiedPlannerTurn(openRouterTurn('planner-key', provider.fetcher), productionPlannerRoute, 300_000);
+      const posts = () => provider.sessions.length;
+      // The adapter dies after its POST reached the provider, before the bind.
+      const crashed: PlannerTurn = async (prompt, signal, options) => { await api(prompt, signal, options); throw new Error('adapter_died_after_post'); };
+      // The reply carries no request ID (the response was lost on the way back).
+      const dropping = fakeOpenRouter({ drop: true });
+      const noRequestId: PlannerTurn = async (prompt, signal, options) => {
+        const result = await verifiedPlannerTurn(openRouterTurn('planner-key', dropping.fetcher), productionPlannerRoute, 300_000)(prompt, signal, options);
+        const [generation] = [...dropping.generations.values()];
+        if (generation) provider.generations.set('gen-fake-dropped', { ...generation, id: 'gen-fake-dropped' });
+        provider.sessions.push(...dropping.sessions.splice(0));
+        return result;
+      };
+      const counted: PlannerTurn = () => Promise.reject(new Error('unexpected_post'));
       const reconciler = new ClaimedReconciler(pool, environmentId);
-      // Crash after the POST, before the bind; then the other turn's reply without any request ID: the adapter parks it.
       await assert.rejects(new ClaimedPlannerDispatch(pool, environmentId, crashed).dispatch(first.turn, first.leaseId, 'Plan'),
         { message: 'adapter_died_after_post' });
       assert.deepEqual(await new ClaimedPlannerDispatch(pool, environmentId, noRequestId).dispatch(second.turn, second.leaseId, 'Plan'),
         { kind: 'parked' });
-      assert.equal(posts, 2);
+      const firstKey = claimedDispatchCorrelation(first.turn.invocation.invocationId, first.leaseId);
+      const secondKey = claimedDispatchCorrelation(second.turn.invocation.invocationId, second.leaseId);
+      assert.deepEqual(provider.sessions, [firstKey, secondKey]);
       const restarted = new ClaimedPlannerDispatch(pool, environmentId, counted);
       for (const started of [first, second]) assert.deepEqual(await restarted.dispatch(started.turn, started.leaseId, 'Plan'), { kind: 'refused' });
-      assert.equal(posts, 2);
+      assert.equal(posts(), 2);
       assert.deepEqual(await reconciler.holdAlerts(scope), []);
       assert.equal(await reconciler.reconcile(first.turn, 'tgp-proof-lost-live'), 'in_progress');
 
@@ -81,7 +99,7 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
         WHERE scope_id = $1 AND turn_id = ANY($2)`, [key, [first.turn.turnId, second.turn.turnId]])).rowCount, 2);
       await client.query('SET LOCAL session_replication_role = origin');
       for (const started of [first, second]) assert.deepEqual(await restarted.dispatch(started.turn, started.leaseId, 'Plan'), { kind: 'refused' });
-      assert.equal(posts, 2);
+      assert.equal(posts(), 2);
       assert.deepEqual(await facts(), { ...reserved, states: ['dispatched', 'dispatched'] });
       assert.equal(await reconciler.reconcile(first.turn, 'tgp-proof-lost-unbound'), 'unproven');
 
@@ -93,75 +111,164 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
         billingAccountId: alert.billingAccountId, microsHeld: alert.microsHeld });
       assert.deepEqual(alerts.map(shape), [first, second].map(expected).sort((a, b) => a.turnId < b.turnId ? -1 : 1));
       assert.ok(alerts.every(alert => alert.ageMs >= 0 && Date.parse(alert.raisedAt) >= Date.parse(alert.startedAt)));
-      const sent: ClaimedHoldAlert[] = [];
-      assert.equal(await reconciler.alertHeld(scope, alert => { sent.push(alert); return Promise.resolve(); }), 2);
-      assert.deepEqual(sent.map(alert => [alert.alertId, alert.raisedAt]), alerts.map(alert => [alert.alertId, alert.raisedAt]));
+      const alertOf = (started: Started) => alerts.find(alert => alert.turnId === started.turn.turnId)!;
+
+      // 0121: a proof stored under 0117 without any binding (written here directly, as before the upgrade) no longer closes
+      // the start; malformed evidence (JSON null digest, string revision) is refused at the definer boundary.
+      const evidence = { evidenceId: 'tgp-lost-request-evidence', revision: 1, digest: 'b'.repeat(64) };
+      await client.query('SET LOCAL session_replication_role = replica');
+      await client.query(`INSERT INTO v2.telegram_planning_stop_proofs (scope_id, proof_id, turn_id, invocation_id, lease_id, launcher_manifest_id,
+          provider_request_id, terminal_state, evidence) VALUES ($1, 'tgp-proof-legacy', $2, $3, $4, $5, 'gen-legacy', 'provider_terminal', $6)`,
+      [key, first.turn.turnId, first.turn.invocation.invocationId, first.leaseId, first.turn.tool.manifestId, JSON.stringify(evidence)]);
+      await client.query('SET LOCAL session_replication_role = origin');
+      assert.equal(await reconciler.reconcile(first.turn, 'tgp-proof-legacy'), 'unproven');
+      await client.query(`DELETE FROM v2.telegram_planning_stop_proofs WHERE scope_id = $1 AND proof_id = 'tgp-proof-legacy'`, [key]);
+      const asRole = async <T>(role: string, work: () => Promise<T>) => {
+        await client.query('SAVEPOINT tgp_role');
+        try { await tenant(client, scope, environmentId, role); return await work(); }
+        finally { await client.query('ROLLBACK TO SAVEPOINT tgp_role'); await client.query('RELEASE SAVEPOINT tgp_role'); await client.query('RESET ROLE'); }
+      };
+      const recoverSql = (evidenceRef: unknown, request: string | null = 'gen-fake-1') => client.query(
+        'SELECT v2.recover_telegram_planning_provider_request($1,$2,$3,$4::jsonb)', [first.turn.turnId, first.leaseId, request,
+          JSON.stringify({ correlation: firstKey, matches: 1, providerRequestId: request, evidence: evidenceRef })]);
+      for (const [label, evidenceRef, request] of [['null digest', { ...evidence, digest: null }, 'gen-fake-1'],
+        ['string revision', { ...evidence, revision: '1' }, 'gen-fake-1'], ['extra key', { ...evidence, note: 'x' }, 'gen-fake-1'],
+        ['null request', evidence, null]] as const) {
+        await assert.rejects(asRole('v2_planner_verifier', () => recoverSql(evidenceRef, request)), (error: unknown) => sqlState(error) === '22023', label);
+      }
+      await assert.rejects(asRole('v2_planner_verifier', () => client.query('SELECT v2.record_telegram_planning_stop_proof($1,$2,$3,$4,$5,$6::jsonb)',
+        [first.turn.turnId, 'tgp-proof-null', first.turn.tool.manifestId, 'gen-fake-1', 'provider_terminal',
+          JSON.stringify({ ...evidence, digest: null })])), (error: unknown) => sqlState(error) === '22023');
+
+      // 0121: the adapter, and the old provisioning identity, cannot attest recovery, a stop, a reconciliation or a bill;
+      // the verifier cannot dispatch.
+      for (const role of ['v2_provision', 'v2_planner_adapter']) {
+        for (const statement of [`SELECT v2.recover_telegram_planning_provider_request('${first.turn.turnId}', 'l', 'gen-x', '{}'::jsonb)`,
+          `SELECT v2.record_telegram_planning_stop_proof('${first.turn.turnId}', 'p', 'l', 'gen-x', 'provider_terminal', '{}'::jsonb)`,
+          `SELECT v2.reconcile_claimed_start('${first.turn.turnId}', 'p')`, 'SELECT v2.raise_claimed_hold_alerts()',
+          'SELECT v2.claimed_reconcile_queue()', `SELECT v2.adjust_claimed_lost_settlement('${first.turn.turnId}', '{}'::jsonb)`,
+          `SELECT v2.record_telegram_planning_receipt('${first.turn.turnId}', '${'0'.repeat(64)}', '{}'::jsonb)`]) {
+          await assert.rejects(asRole(role, () => client.query(statement)), (error: unknown) => sqlState(error) === '42501', `${role}: ${statement}`);
+        }
+      }
+      for (const role of ['v2_provision', 'v2_planner_verifier']) {
+        await assert.rejects(asRole(role, () => client.query(`SELECT v2.dispatch_claimed_turn('${first.turn.turnId}', '${first.leaseId}')`)),
+          (error: unknown) => sqlState(error) === '42501', role);
+      }
 
       // provider_terminal needs this turn's binding: an unbound ID is refused.
-      const evidence = { evidenceId: 'tgp-lost-request-evidence', revision: 1, digest: 'b'.repeat(64) };
-      const firstId = 'gen-lost-' + first.turn.turnId.slice(-16);
-      const secondId = 'gen-lost-' + second.turn.turnId.slice(-16);
       const stop = (started: Started, proofId: string, providerRequestId: string) => reconciler.recordStop(started.turn,
         { terminal: 'provider_terminal', proofId, launcherManifestId: started.turn.tool.manifestId, providerRequestId, evidence });
-      await assert.rejects(stop(first, 'tgp-proof-lost-unbound', firstId), (error: unknown) => sqlState(error) === '22023');
+      await assert.rejects(stop(first, 'tgp-proof-lost-unbound', 'gen-fake-1'), (error: unknown) => sqlState(error) === '22023');
 
-      // Recovery: the verifier's authenticated correlation of exactly one generation. None or several bind nothing.
-      const readback = (answer: Awaited<ReturnType<ProviderCorrelationReadback>>, seen: string[] = []): ProviderCorrelationReadback =>
-        correlation => { seen.push(correlation); return Promise.resolve(answer); };
-      for (const answer of [{ kind: 'none' }, { kind: 'ambiguous' }] as const) {
-        await assert.rejects(reconciler.recoverRequest(first.turn, first.leaseId, readback(answer)), denied('claimed_planning_correlation_unrecovered'));
-      }
-      const asked: string[] = [];
-      await reconciler.recoverRequest(second.turn, second.leaseId, readback({ kind: 'unique', providerRequestId: secondId, evidence }, asked));
-      assert.deepEqual(asked, [claimedDispatchCorrelation(second.turn.invocation.invocationId, second.leaseId)]);
-      // Another turn's real ID on the same billing account: refused as a proof and as a recovery, the target still unbound.
-      await assert.rejects(stop(first, 'tgp-proof-lost-other', secondId), (error: unknown) => sqlState(error) === '22023');
-      await assert.rejects(reconciler.recoverRequest(first.turn, first.leaseId, readback({ kind: 'unique', providerRequestId: secondId, evidence })),
+      // Recovery through the production lookup over the fake provider: Analytics on the management key filtered to the
+      // planner key and the exact session, then the sole candidate's readback. Another key's view finds none; two
+      // generations in one session are ambiguous; neither binds.
+      const credentials = { managementKey: 'management-key', readKey: 'read-key', plannerKeyHash: 'planner-key-hash', fetcher: provider.fetcher };
+      const lookup = openRouterCorrelationReadback(credentials);
+      await assert.rejects(reconciler.recoverHeld(scope, alertOf(first), openRouterCorrelationReadback({ ...credentials, plannerKeyHash: 'other-key-hash' })),
         denied('claimed_planning_correlation_unrecovered'));
+      const twice = fakeOpenRouter();
+      for (const id of ['gen-fake-a', 'gen-fake-b']) twice.generations.set(id, { ...provider.generations.get('gen-fake-1')!, id });
+      await assert.rejects(reconciler.recoverHeld(scope, alertOf(first), openRouterCorrelationReadback({ ...credentials, fetcher: twice.fetcher })),
+        denied('claimed_planning_correlation_unrecovered'));
+      await reconciler.recoverHeld(scope, alertOf(second), lookup);
+      // Another turn's real ID on the same billing account: refused as a proof and as a recovery, the target still unbound.
+      await assert.rejects(stop(first, 'tgp-proof-lost-other', 'gen-fake-dropped'), (error: unknown) => sqlState(error) === '22023');
+      const forged: ProviderCorrelationReadback = () => Promise.resolve({ kind: 'unique', providerRequestId: 'gen-fake-dropped', evidence });
+      await assert.rejects(reconciler.recoverHeld(scope, alertOf(first), forged), denied('claimed_planning_correlation_unrecovered'));
       // A correlation that is not this dispatch's key is refused by the definer itself.
-      await client.query('SAVEPOINT tgp_wrong_correlation');
-      await tenant(client, scope, environmentId);
-      await assert.rejects(client.query('SELECT v2.recover_telegram_planning_provider_request($1,$2,$3,$4::jsonb)', [first.turn.turnId,
-        first.leaseId, firstId, JSON.stringify({ correlation: claimedDispatchCorrelation(second.turn.invocation.invocationId, second.leaseId),
-          matches: 1, providerRequestId: firstId, evidence })]), (error: unknown) => sqlState(error) === '22023');
-      await client.query('ROLLBACK TO SAVEPOINT tgp_wrong_correlation');
-      await client.query('RELEASE SAVEPOINT tgp_wrong_correlation');
+      await assert.rejects(asRole('v2_planner_verifier', () => client.query('SELECT v2.recover_telegram_planning_provider_request($1,$2,$3,$4::jsonb)',
+        [first.turn.turnId, first.leaseId, 'gen-fake-1', JSON.stringify({ correlation: secondKey, matches: 1, providerRequestId: 'gen-fake-1', evidence })])),
+      (error: unknown) => sqlState(error) === '22023');
       assert.deepEqual((await reconciler.holdAlerts(scope)).map(alert => alert.turnId), [first.turn.turnId]);
-      await reconciler.recoverRequest(first.turn, first.leaseId, readback({ kind: 'unique', providerRequestId: firstId, evidence }));
-      await reconciler.recoverRequest(first.turn, first.leaseId, readback({ kind: 'unique', providerRequestId: firstId, evidence }));
-      assert.deepEqual(await reconciler.holdAlerts(scope), []);
 
-      // The authenticated terminal proof of the recovered binding: exactly one reconciliation, replayed; one settlement.
-      await stop(first, 'tgp-proof-lost-recovered', firstId);
-      assert.equal(await reconciler.reconcile(first.turn, 'tgp-proof-lost-recovered'), 'reconciled');
-      assert.equal(await reconciler.reconcile(first.turn, 'tgp-proof-lost-recovered'), 'reconciled');
+      // The production poll: the alert reaches the sink once (the first delivery fails and is retried), recovery binds the
+      // first turn from the lookup, and the queue closes both bound starts on the authenticated generation readback.
+      const sent: string[] = [];
+      let down = true;
+      const sink = (alert: ClaimedHoldAlert) => {
+        if (down) { down = false; return Promise.reject(new Error('recipient_down')); }
+        sent.push(alert.alertId);
+        return Promise.resolve();
+      };
+      const events: string[] = [];
+      const poll = new ClaimedReconcilePoll(reconciler, [scope], sink,
+        { correlation: lookup, generation: openRouterGenerationReadback('read-key', provider.fetcher) }, event => events.push(event.code));
+      await poll.tick();
+      assert.deepEqual(sent, []);
+      assert.deepEqual(events, ['claimed_hold_alert_undelivered']);
+      assert.deepEqual(await facts(), { ...reserved, states: ['dispatched', 'dispatched'], bound: 2 });
+      assert.deepEqual(await reconciler.holdAlerts(scope), []);
+      const states = z.array(z.object({ turn_id: z.string(), reconciled: z.boolean() })).parse((await client.query(`SELECT turn_id,
+        reconciliation IS NOT NULL AS reconciled FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = ANY($2) ORDER BY turn_id`,
+      [key, [first.turn.turnId, second.turn.turnId]])).rows);
+      assert.ok(states.every(row => row.reconciled), JSON.stringify(states));
+      // The first alert was raised and cleared before a successful delivery: nothing left to deliver.
+      await poll.tick();
+      assert.deepEqual(sent, []);
+      const proofId = 'tgp-proof-' + canonicalDigest(['tgp-stop-proof-v1', first.turn.turnId, first.leaseId, 'gen-fake-1']);
+      assert.equal(await reconciler.reconcile(first.turn, proofId), 'reconciled');
       await assert.rejects(reconciler.reconcile(first.turn, 'tgp-proof-lost-unbound'), (error: unknown) => sqlState(error) === '23505');
       assert.deepEqual(await restarted.dispatch(first.turn, first.leaseId, 'Plan'), { kind: 'refused' });
-      assert.equal(posts, 2);
-      const worker = z.object({ actor_id: z.string(), principal_id: z.string() }).parse(await one(
-        'SELECT actor_id, principal_id FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2', [key, first.turn.turnId]));
-      const settle = async () => {
+      assert.equal(posts(), 2);
+
+      // The worker settles each start once: lost_response, cost unknown.
+      const settle = async (started: Started) => {
+        const worker = z.object({ actor_id: z.string(), principal_id: z.string() }).parse(await one(
+          'SELECT actor_id, principal_id FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2', [key, started.turn.turnId]));
         await client.query('SAVEPOINT tgp_settle');
         await tenant(client, scope, environmentId, 'v2_app');
         await client.query(`SELECT set_config('v2.actor', $1, true), set_config('v2.principal', $2, true)`, [worker.actor_id, worker.principal_id]);
-        const value: unknown = (await client.query('SELECT v2.settle_claimed_turn($1, NULL) AS s', [first.turn.turnId])).rows[0]?.s;
+        const value: unknown = (await client.query('SELECT v2.settle_claimed_turn($1, NULL) AS s', [started.turn.turnId])).rows[0]?.s;
         await client.query('RELEASE SAVEPOINT tgp_settle');
         await client.query('RESET ROLE');
         return z.object({ outcome: z.string(), cost: z.object({ kind: z.string() }), recordId: z.string() }).loose().parse(value);
       };
-      const settled = await settle();
+      const settled = await settle(first);
       assert.deepEqual([settled.outcome, settled.cost.kind], ['lost_response', 'unknown']);
-      assert.equal((await settle()).recordId, settled.recordId);
-      assert.deepEqual(await facts(), { ...reserved, states: ['dispatched', 'dispatched'], bound: 2, settled: 1 });
+      assert.equal((await settle(first)).recordId, settled.recordId);
+      await settle(second);
+      assert.deepEqual(await facts(), { ...reserved, states: ['dispatched', 'dispatched'], bound: 2, settled: 2 });
+
+      // Q4: the next tick reads each bill back and appends one adjustment per lost settlement, linked to its record ID and
+      // the billing revision; the settlement is unchanged; replays add nothing; another revision conflicts.
+      await poll.tick();
+      await poll.tick();
+      const ledger = z.array(z.object({ invocation_id: z.string(), kind: z.string(), body: z.unknown() })).parse((await client.query(
+        `SELECT invocation_id, kind, body FROM v2.usage_ledger WHERE scope_id = $1 AND invocation_id = $2 ORDER BY kind`,
+        [key, first.turn.invocation.invocationId])).rows);
+      assert.deepEqual(ledger.map(row => row.kind), ['adjustment', 'reservation', 'settlement']);
+      const adjustment = UsageLedgerRecordSchema.parse(ledger[0]!.body);
+      const charge = UsageLedgerRecordSchema.parse(ledger[2]!.body);
+      assert.ok(adjustment.kind === 'adjustment' && charge.kind === 'settlement');
+      assert.deepEqual([adjustment.adjustsRecordId, adjustment.amount, adjustment.sourceId, adjustment.revision, adjustment.billingPeriod,
+        adjustment.direction, adjustment.reconciliationId], [charge.recordId, '0.0123', 'gen-fake-1', 1, '2026-12', 'debit', proofId]);
+      assert.equal(canonicalDigest(adjustment.invocation), canonicalDigest(charge.invocation));
+      assert.deepEqual([charge.outcome, charge.cost.kind], ['lost_response', 'unknown']);
+      assert.equal(Number((await one(`SELECT count(*) AS n FROM v2.usage_ledger WHERE scope_id = $1 AND kind = 'adjustment'
+        AND invocation_id = ANY($2)`, [key, [first.turn.invocation.invocationId, second.turn.invocation.invocationId]]))?.n), 2);
+      await assert.rejects(asRole('v2_planner_verifier', () => client.query('SELECT v2.adjust_claimed_lost_settlement($1,$2::jsonb)',
+        [first.turn.turnId, JSON.stringify({ providerRequestId: 'gen-fake-1', amount: '0.0123', billingPeriod: '2026-12',
+          evidence: { ...adjustment, evidenceId: 'gen-fake-1', revision: 2, digest: 'c'.repeat(64) } })])),
+      (error: unknown) => sqlState(error) === '22023');
+      await assert.rejects(asRole('v2_planner_verifier', () => client.query('SELECT v2.adjust_claimed_lost_settlement($1,$2::jsonb)',
+        [first.turn.turnId, JSON.stringify({ providerRequestId: 'gen-fake-1', amount: '0.0123', billingPeriod: '2026-12',
+          evidence: { evidenceId: 'gen-fake-1', revision: 2, digest: 'c'.repeat(64) } })])),
+      (error: unknown) => sqlState(error) === '23505');
+      assert.deepEqual(await reconciler.queue(scope), []);
     } finally {
       await client.query('ROLLBACK');
     }
   });
 }
 
-async function tenant(sql: Sql, scope: ClaimedTurn['invocation']['scope'], environmentId: string, role: 'v2_provision' | 'v2_app' = 'v2_provision') {
+const tenantRoles = ['v2_provision', 'v2_app', 'v2_planner_adapter', 'v2_planner_verifier'] as const;
+async function tenant(sql: Sql, scope: ClaimedTurn['invocation']['scope'], environmentId: string, role: string) {
   const [kind, root, workspace, product] = scopeParts(scope);
-  await sql.query(`SET LOCAL ROLE ${role}`);
+  const known = tenantRoles.find(name => name === role) ?? 'v2_provision';
+  if (known !== role) throw new Error('tenant_role_unknown');
+  await sql.query(`SET LOCAL ROLE ${known}`);
   await sql.query(`SELECT set_config('v2.root_kind', $1, true), set_config('v2.root_id', $2, true),
     set_config('v2.workspace', $3, true), set_config('v2.product', $4, true), set_config('v2.environment', $5, true)`,
   [kind, root, workspace, product, environmentId]);

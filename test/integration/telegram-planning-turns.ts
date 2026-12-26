@@ -20,6 +20,10 @@ const sqlState = (error: unknown) => error instanceof Error && 'code' in error ?
 // pin (first writer wins, a moved branch never replaces it), the canonical synthesis turn (duplicate prepare converges,
 // other bytes roll back), no runtime DML on the 0116 tables, and no plan row. Called from the claim cases while the
 // attempt is still live (before the manifest revision moves).
+// The commissioned snapshot sealing key of this database's planning Brain, shared by every attempt's writer so the
+// worker's collector can open what any of them sealed (slice B evidence probe).
+export const telegramSnapshotTestKey = randomBytes(32);
+
 export async function telegramPlanningTurnCases({ admin, goal, receipt, claimRef, claims, worker, workerBroker, binding }: {
   admin: ConnectionPool; goal: GoalPath; receipt: PlanningClaimReceipt; claimRef: PlanningClaimRef; claims: TelegramPlanningClaims;
   worker: TenantContext; workerBroker: { transactions: Pick<ConnectionBroker, 'run'> }; binding: PlanningClaimsBinding;
@@ -31,8 +35,7 @@ export async function telegramPlanningTurnCases({ admin, goal, receipt, claimRef
   await provision(admin, sql => sql.query(`INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)
     ON CONFLICT (scope_id,brain_id) DO NOTHING`, [scope, brainId, owner.principalId, keyId,
     { version: 1, kind: 'product', scope: goal.scope, brainId, ownerPrincipalId: owner.principalId, keyId }]).then(() => undefined));
-  const key = randomBytes(32);
-  const encryption = new ArtifactEncryption(() => Promise.resolve(key));
+  const encryption = new ArtifactEncryption(() => Promise.resolve(telegramSnapshotTestKey));
   const readers = [{ scope: goal.scope, principalId: owner.principalId, actorId: owner.actorId, purpose: 'reason', export: true }];
   const write = telegramSnapshotWriter(admin, encryption, keyId, readers);
   const target = snapshotTarget(claims, binding.route);

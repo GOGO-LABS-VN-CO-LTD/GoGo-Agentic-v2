@@ -8,6 +8,7 @@ import { snapshotTarget, telegramSnapshotWriter } from '../../src/context/telegr
 import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
 import type { PlannerTurn } from '../../src/entry/production-planning.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import type { ArtifactDecryptor } from '../../src/persistence/brain.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
@@ -24,6 +25,7 @@ import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../src/pl
 import { provision } from './pg-fixture.ts';
 import { telegramPlanningFenceCases } from './telegram-planning-fence.ts';
 import { telegramPlanningCliDispatchCases } from './telegram-planning-cli-dispatch.ts';
+import { telegramSnapshotTestKey } from './telegram-planning-turns.ts';
 import { telegramPlanningLostRequestCases } from './telegram-planning-lost-request.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
@@ -31,7 +33,7 @@ const denied = (code: string) => (error: unknown) => error instanceof Error && e
 
 type Live = { goal: GoalPath; receipt: PlanningClaimReceipt; claimRef: PlanningClaimRef };
 type Commissioned = { admin: ConnectionPool; claims: TelegramPlanningClaims; worker: TenantContext;
-  workerBroker: PrincipalBroker<unknown>; binding: PlanningClaimsBinding };
+  workerBroker: PrincipalBroker<unknown>; binding: PlanningClaimsBinding; decrypt?: ArtifactDecryptor };
 
 // The canonical synthesis turn of another live attempt, prepared as the turn cases prepare goal(501)'s: snapshot pin
 // written by the trusted writer, facts read by the worker, one stored turn.
@@ -42,8 +44,7 @@ export async function prepareClaimedSynthesis({ admin, claims, worker, workerBro
   await provision(admin, sql => sql.query(`INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)
     ON CONFLICT (scope_id,brain_id) DO NOTHING`, [scopeKey(live.goal.scope), brainId, owner.principalId, keyId,
     { version: 1, kind: 'product', scope: live.goal.scope, brainId, ownerPrincipalId: owner.principalId, keyId }]).then(() => undefined));
-  const key = randomBytes(32);
-  const write = telegramSnapshotWriter(admin, new ArtifactEncryption(() => Promise.resolve(key)), keyId,
+  const write = telegramSnapshotWriter(admin, new ArtifactEncryption(() => Promise.resolve(telegramSnapshotTestKey)), keyId,
     [{ scope: live.goal.scope, principalId: owner.principalId, actorId: owner.actorId, purpose: 'reason', export: true }]);
   const target = snapshotTarget(claims, binding.route);
   const commit = 'c'.repeat(40);
@@ -437,7 +438,7 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
 
   // tgp1b-3c.md Q1: three critic slots of the winner's attempt as claimed Claude CLI turns, dispatched by the launcher
   // supervisor (one spawn per start, the session bound in the winning transaction). Three slots, one window call each, 0 micros.
-  await telegramPlanningCliDispatchCases({ admin, claims, worker, workerBroker, binding, policy, planning: attempts,
+  await telegramPlanningCliDispatchCases({ admin, claims, worker, workerBroker, binding, policy, planning: attempts, decrypt: commissioned.decrypt,
     live: { goal: winner.goal, receipt: winner.receipt, claimRef: winner.claimRef, turn: winner.turn } });
   const afterCritique = { ...after, calls: after.calls + 3 };
   assert.deepEqual(await ledger(), afterCritique);

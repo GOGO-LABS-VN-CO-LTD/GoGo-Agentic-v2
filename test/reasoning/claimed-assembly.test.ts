@@ -156,7 +156,7 @@ void test('#574 claimed critique: requests meet the signed minimum profile and d
   assert.deepEqual(critique.evidence, evidence);
   assert.deepEqual(await critique.readAuthor(context, assembled.candidate, signal), { planDigest: assembled.candidate.digest, usage: settlement });
   stages.length = 0;
-  const built = await claimedCritiqueRequests(context, goal, spy(), critique, claims.critique.profile, signal);
+  const built = await claimedCritiqueRequests(context, goal, spy(), critique, claims, signal);
   assert.ok(built.kind === 'ready');
   assert.deepEqual(stages, ['export']);
   assert.deepEqual(built.requests.map(request => [request.profile, request.slot]),
@@ -166,11 +166,22 @@ void test('#574 claimed critique: requests meet the signed minimum profile and d
   const manifestDigest = canonicalDigest(await collector.use(context, goal, sorted, 'export', signal, provenanceManifest));
   assert.deepEqual(built.requests.map(request => request.manifestDigest), built.requests.map(() => manifestDigest));
   assert.deepEqual(built.requests[0]!.evidence, sorted);
-  // A signed specialist minimum: this medium plan would get less review than signed, so nothing is sealed.
-  const specialist = { ...claims, critique: { profile: 'specialist' as const } };
-  assert.deepEqual(await claimedCritiqueRequests(context, goal, spy(), claimedCritique({ candidate: assembled.candidate,
-    authority: assembled.authority, claims: { ...specialist, critique: { profile: 'standard' } }, owner: worker, settlement }),
-  specialist.critique.profile, signal), { kind: 'parked', code: 'claimed_critique_profile' });
+  // tgp1b-i3a-decisions.md 1: signed standard -> computed dependencies is ready (above); signed dependencies -> computed
+  // dependencies is ready; signed dependencies -> computed specialist parks (the specialist request drops the dependencies
+  // focus); signed specialist -> computed dependencies parks (less review than signed). Every park is before any request.
+  const requestsFor = (signedProfile: 'dependencies' | 'specialist', computedAs: TelegramPlanningClaims) =>
+    claimedCritiqueRequests(context, goal, spy(), claimedCritique({ candidate: assembled.candidate, authority: assembled.authority,
+      claims: computedAs, owner: worker, settlement }), { ...claims, critique: { profile: signedProfile } }, signal);
+  assert.equal((await requestsFor('dependencies', claims)).kind, 'ready');
+  const securitySensitive = { ...claims, critique: { profile: 'specialist' as const } };
+  stages.length = 0;
+  assert.deepEqual(await requestsFor('dependencies', securitySensitive), { kind: 'parked', code: 'claimed_critique_profile' });
+  assert.deepEqual(await requestsFor('specialist', claims), { kind: 'parked', code: 'claimed_critique_profile' });
+  // tgp1b-i3a-decisions.md 2: several signed skill digests name no critic skill: parked before any read or request.
+  stages.length = 0;
+  assert.deepEqual(await claimedCritiqueRequests(context, goal, spy(), critique, { ...claims, skillDigests: [...claims.skillDigests, 'b'.repeat(64)] },
+    signal), { kind: 'parked', code: 'claimed_critique_skill_ambiguous' });
+  assert.deepEqual(stages, []);
 });
 
 void test('#574 claimed publish review: every read is a citation, whatever stage the caller names', async () => {

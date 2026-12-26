@@ -9,6 +9,8 @@ import { MAX_PROMPT_BYTES } from './routes.ts';
 // request per connection: opcode 1 then the JSON request; the reply is one status byte, then (status ok) the JSON
 // outcome. The adapter keeps the provider key; the worker never sees it.
 export const plannerAdapterSocketPath = '/run/gogo-planner/adapter/rpc.sock';
+// tgp1b-3c.md Q1: the launcher supervisor answers the worker's critic dispatch on the same wire, its own socket and certificate.
+export const cliSupervisorSocketPath = '/run/gogo-planner/supervisor/rpc.sock';
 export const plannerDispatchOpcode = 1;
 export const plannerRequestCap = 1 + MAX_PROMPT_BYTES + 256 * 1024;
 export const plannerReplyCap = 1 + 4 * 1024 * 1024;

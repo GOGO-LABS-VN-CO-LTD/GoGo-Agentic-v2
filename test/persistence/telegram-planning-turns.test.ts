@@ -159,7 +159,10 @@ void test('#574 the adapter dispatch CAS writes no session setting and the fence
     assert.ok(found, name);
     return found;
   };
-  const cas = latest('dispatch_claimed_turn');
+  // 0124: both entries delegate to one private CAS body (adapter: synthesis/api; supervisor: challenger/claude_cli).
+  assert.match(latest('dispatch_claimed_turn'), /RETURN v2\.claimed_dispatch_cas\(target_turn, lease_key, 'synthesis', 'api'\);/);
+  assert.match(latest('dispatch_claimed_cli_turn'), /v2\.claimed_dispatch_cas\(target_turn, lease_key, 'challenger', 'claude_cli'\)/);
+  const cas = latest('claimed_dispatch_cas');
   assert.doesNotMatch(cas, /set_config|SET LOCAL|v2\.setting\('(?:channel|role|actor|principal|policy)'\)/);
   assert.match(cas, /v2\.telegram_planning_fence_state\(s, env, a, [^;]*st\.actor_id, st\.principal_id, pol\)/);
   assert.match(cas, /IF fence IS DISTINCT FROM 'live'/);
@@ -207,6 +210,11 @@ void test('#574 trusted claimed-turn definers are split between the adapter and 
     assert.deepEqual(held(fn), ['v2_planner_verifier'], fn);
   }
   assert.deepEqual(held('claimed_evidence_valid'), ['v2_policy']);
+  // tgp1b-3c.md Q1 (0124): the CLI critic's entry and facts belong to the launcher supervisor; the shared CAS body is private.
+  for (const fn of ['dispatch_claimed_cli_turn', 'record_telegram_planning_cli_receipt', 'record_telegram_planning_session_end']) {
+    assert.deepEqual(held(fn), ['v2_planner_supervisor'], fn);
+  }
+  assert.deepEqual(held('claimed_dispatch_cas'), ['v2_policy']);
   const bootstrap = readFileSync(new URL('../../deploy/g5/bootstrap.sql', import.meta.url), 'utf8');
-  assert.match(bootstrap, /'v2_planner_adapter', 'v2_planner_verifier'\n {2}\];/u);
+  assert.match(bootstrap, /'v2_planner_adapter', 'v2_planner_verifier', 'v2_planner_supervisor'\n {2}\];/u);
 });

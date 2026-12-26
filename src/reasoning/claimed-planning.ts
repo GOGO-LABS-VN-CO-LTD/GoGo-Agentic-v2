@@ -1,8 +1,8 @@
-import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { deny } from '../contracts/scope.ts';
 import { ClaimedPlanningStore, startClaimedPlanningTurn } from '../persistence/telegram-planning-start.ts';
 import type { ClaimedStart } from '../persistence/telegram-planning-start.ts';
+import { claimedOutputJson } from '../persistence/telegram-planning-trusted.ts';
 import type { ClaimedDispatch } from '../persistence/telegram-planning-trusted.ts';
 import { MAX_PROMPT_BYTES } from './routes.ts';
 import type { RouteSelection } from './routes.ts';
@@ -24,6 +24,21 @@ export type ClaimedSynthesisPorts = {
 
 export async function runClaimedSynthesis(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string) {
   if (input.turn.role !== 'synthesis' || input.turn.slot !== 'synthesis') return deny('claimed_turn_binding');
+  return runClaimedTurn(input, ports, prompt);
+}
+
+// tgp1b-3c.md Q1: one critic slot as a claimed turn on the pinned Claude CLI route. `dispatch` is the launcher
+// supervisor's port (IPC): its CAS binds a session, spawns the CLI once and records the run's receipt bound to that
+// session before it answers. The worker seals the same observation (no billed amount: 0 OpenRouter micros reserved).
+export async function runClaimedCritique(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string) {
+  if (input.turn.role !== 'challenger' || !input.turn.slot.startsWith('critique-') || input.turn.invocation.route !== 'claude_cli') {
+    return deny('claimed_turn_binding');
+  }
+  return runClaimedTurn(input, ports, prompt);
+}
+
+async function runClaimedTurn(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string) {
+  const api = input.turn.invocation.route === 'api';
   if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
   const route: RouteSelection = input.route;
   // A turn that already started (crash after CAS, lost ACK, retry) never calls the provider again: settle it.
@@ -42,8 +57,8 @@ export async function runClaimedSynthesis(input: ClaimedStart, ports: ClaimedSyn
     // Dispatched with no provider request ID (tgp1b-3c.md Q2): held for the reconciler, nothing observed or retried.
     if (outcome.kind === 'parked') return deny('claimed_planning_reconciliation_required');
     const { result } = outcome;
-    await ports.store.observe({ output: result.ok ? canonicalJson(result.proposal) : null, receipt: result.receipt,
-      ...(result.ok ? { billedUsd: result.billedMicros / 1_000_000 } : {}) });
+    await ports.store.observe({ output: result.ok ? claimedOutputJson(result.proposal) : null, receipt: result.receipt,
+      ...(result.ok && api ? { billedUsd: result.billedMicros / 1_000_000 } : {}) });
   } finally {
     stopped.abort();
   }
@@ -58,8 +73,4 @@ async function seal(ports: ClaimedSynthesisPorts, settled: NonNullable<Awaited<R
   }
   const sealed = await ports.store.author(canonicalDigest(settled.output), settled, route);
   return { kind: 'sealed' as const, reply: settled.output, replyDigest: sealed.replyDigest, usage: sealed.usage };
-}
-
-function canonicalJson(value: unknown) {
-  return z.json().parse(JSON.parse(JSON.stringify(value ?? null)));
 }

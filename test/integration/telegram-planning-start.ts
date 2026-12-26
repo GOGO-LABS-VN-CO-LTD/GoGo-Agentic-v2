@@ -23,6 +23,7 @@ import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.
 import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { provision } from './pg-fixture.ts';
 import { telegramPlanningFenceCases } from './telegram-planning-fence.ts';
+import { telegramPlanningCliDispatchCases } from './telegram-planning-cli-dispatch.ts';
 import { telegramPlanningLostRequestCases } from './telegram-planning-lost-request.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
@@ -432,12 +433,19 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   await assert.rejects(start(loser), denied('claimed_planning_started'));
   assert.deepEqual(await ledger(), after);
 
+  // tgp1b-3c.md Q1: two critic slots of the winner's attempt as claimed Claude CLI turns, dispatched by the launcher
+  // supervisor (one spawn per start, the session bound in the winning transaction). Each debits one window call, 0 micros.
+  await telegramPlanningCliDispatchCases({ admin, claims, worker, workerBroker, binding, policy, planning: attempts,
+    live: { goal: winner.goal, receipt: winner.receipt, claimRef: winner.claimRef, turn: winner.turn } });
+  const afterCritique = { ...after, calls: after.calls + 2 };
+  assert.deepEqual(await ledger(), afterCritique);
+
   // Revocation versus start (run by the claim cases after the second attempt's grant is revoked): the second Goal's
   // start is refused by the grant (its caller grant lookup or the live fence) before any budget or start check, and
   // writes no start, reservation or ledger row.
   return async () => {
     await assert.rejects(start(second), (error: unknown) => error instanceof Error
       && ['planning_grant_revoked', 'claimed_planning_grant', 'claimed_planning_started'].includes(error.message));
-    assert.deepEqual(await ledger(), after);
+    assert.deepEqual(await ledger(), afterCritique);
   };
 }

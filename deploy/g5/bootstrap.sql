@@ -8,7 +8,7 @@ DECLARE
     'v2_registry_controller', 'v2_credential_provisioner', 'v2_registry_audit',
     'v2_registry_route_writer', 'v2_registry_credential_writer', 'v2_brain_receipt_definer',
     'v2_brain_issuance_definer', 'v2_brain_inventory_definer', 'v2_brain_inventory_verifier',
-    'v2_brain_broker', 'v2_brain_ingress', 'v2_planner_adapter', 'v2_planner_verifier'
+    'v2_brain_broker', 'v2_brain_ingress', 'v2_planner_adapter', 'v2_planner_verifier', 'v2_planner_supervisor'
   ];
   verifiers constant jsonb := current_setting('g5.bootstrap_verifiers')::jsonb;
   login_roles constant jsonb := '{
@@ -19,7 +19,8 @@ DECLARE
   }'::jsonb || CASE WHEN verifiers ? 'g5_check_ingest' OR EXISTS (SELECT FROM pg_roles WHERE rolname='g5_check_ingest')
     THEN '{"g5_check_ingest":[]}'::jsonb ELSE '{}'::jsonb END
     || COALESCE((SELECT jsonb_object_agg(login, jsonb_build_array(membership))
-      FROM (VALUES ('g5_planner_verifier', 'v2_planner_verifier'), ('g5_planner_adapter', 'v2_planner_adapter')) AS planner(login, membership)
+      FROM (VALUES ('g5_planner_verifier', 'v2_planner_verifier'), ('g5_planner_adapter', 'v2_planner_adapter'),
+        ('g5_planner_supervisor', 'v2_planner_supervisor')) AS planner(login, membership)
       WHERE verifiers ? login OR EXISTS (SELECT FROM pg_roles WHERE rolname = login)), '{}'::jsonb);
   owner_grants constant text[] := ARRAY[
     'v2_brain_receipt_definer', 'v2_brain_issuance_definer', 'v2_brain_inventory_definer',

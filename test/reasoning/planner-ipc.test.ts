@@ -118,3 +118,40 @@ void test('#574 planner adapter IPC: wrong peer identities and a missing pin are
     { ...turn, turnId: 'tgp-turn-x' }, leaseId, 'Plan this objective', signal()), /claimed_planning_adapter_denied/u);
   assert.deepEqual(counts(), { posts: 0, binds: 0 });
 });
+
+// tgp1b-3c.md Q2 at the adapter's own dispatcher, over a fake database: a reply carrying no provider request ID binds
+// nothing and parks (the worker seals no observation); a reply with an ID binds before the answer goes back.
+void test('#574 planner adapter: a reply without a provider request ID parks and binds nothing', async () => {
+  const { ClaimedPlannerDispatch, claimedDispatchCorrelation } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const statements: string[] = [];
+  const pool = { end: () => Promise.resolve(), connect: () => Promise.resolve({ release: () => undefined,
+    query: (statement: string) => {
+      statements.push(statement.replace(/\s+/gu, ' ').trim().slice(0, 60));
+      if (statement.includes('dispatch_claimed_turn')) {
+        return Promise.resolve({ rows: [{ dispatched: { turnId: turn.turnId, invocation: turn.invocation, leaseId, remainingMs: 60_000 } }], rowCount: 1 });
+      }
+      if (statement.includes('record_telegram_planning_provider_request')) return Promise.resolve({ rows: [{ ok: true }], rowCount: 1 });
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    } }) };
+  let posts = 0;
+  const reply = (providerRequestId: string | null): PlannerResult => ({ ok: true, receipt: { ...lost, providerRequestId }, proposal: {},
+    billedMicros: 0 });
+  const noId = new ClaimedPlannerDispatch(pool, environmentId, () => { posts += 1; return Promise.resolve(reply(null)); });
+  assert.deepEqual(await noId.dispatch(turn, leaseId, 'Plan this objective'), { kind: 'parked' });
+  assert.equal(posts, 1);
+  assert.equal(statements.some(statement => statement.includes('record_telegram_planning_provider_request')), false);
+  const withId = new ClaimedPlannerDispatch(pool, environmentId, () => { posts += 1; return Promise.resolve(reply('gen-1')); });
+  assert.equal((await withId.dispatch(turn, leaseId, 'Plan this objective')).kind, 'answered');
+  assert.equal(statements.filter(statement => statement.includes('record_telegram_planning_provider_request')).length, 1);
+  // The correlation key is the invocation and lease of this dispatch, the same digest the 0120 definer derives.
+  assert.equal(claimedDispatchCorrelation(turn.invocation.invocationId, leaseId),
+    'tgp-correlation-' + canonicalDigest(['tgp-dispatch-correlation-v1', turn.invocation.invocationId, leaseId]));
+  const { readFileSync } = await import('node:fs');
+  assert.match(readFileSync(new URL('../../migrations/0120_telegram_planning_lost_request.sql', import.meta.url), 'utf8'),
+    /'tgp-correlation-' \|\| v2\.g5_canonical_digest\(jsonb_build_array\('tgp-dispatch-correlation-v1', invocation, lease\)\)/u);
+});
+
+void test('#574 planner adapter IPC wire carries the parked outcome', async () => {
+  const { PlannerDispatchReply } = await import('../../src/reasoning/planner-ipc-wire.ts');
+  assert.deepEqual(PlannerDispatchReply.parse({ kind: 'parked' }), { kind: 'parked' });
+});

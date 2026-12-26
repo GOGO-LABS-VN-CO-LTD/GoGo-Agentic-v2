@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { CliReceipt, hasTerminalReceipt, settlement } from '../reasoning/receipt.ts';
 import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
 import { deny, digest, EvidenceRefSchema, id } from '../contracts/scope.ts';
-import type { EvidenceRef } from '../contracts/scope.ts';
+import type { EvidenceRef, Scope } from '../contracts/scope.ts';
 import type { ConnectionPool, Sql } from './postgres.ts';
 import { scopeParts, transaction, withConnection } from './postgres.ts';
 import { ClaimedTurnSchema } from './telegram-planning-turns.ts';
@@ -27,7 +27,11 @@ export function observedSettlement(turn: ClaimedTurn, observation: ClaimedObserv
 }
 
 function provision<T>(pool: ConnectionPool, turn: ClaimedTurn, environmentId: string, work: (sql: Sql) => Promise<T>) {
-  const [kind, root, workspace, product] = scopeParts(turn.invocation.scope);
+  return provisionScope(pool, turn.invocation.scope, environmentId, work);
+}
+
+function provisionScope<T>(pool: ConnectionPool, scope: Scope, environmentId: string, work: (sql: Sql) => Promise<T>) {
+  const [kind, root, workspace, product] = scopeParts(scope);
   return withConnection(pool, client => transaction(client, async sql => {
     await sql.query('SET LOCAL ROLE v2_provision');
     await sql.query(`SELECT set_config('v2.root_kind', $1, true), set_config('v2.root_id', $2, true),
@@ -57,8 +61,9 @@ export class ClaimedProviderRequests {
 // on the lease's own deadline, never on the worker's connection, and the request ID the provider returned is bound to
 // the turn before the reply goes back, refusals and over-cap replies included. A crash between the POST and the bind
 // leaves the start dispatched and unbound: the reservation stays and the turn is parked for the reconciler; nothing is
-// ever sent again. A reply without any provider request ID binds nothing and parks the same way.
-export type ClaimedDispatchOutcome = { kind: 'answered'; result: PlannerResult } | { kind: 'refused' };
+// ever sent again. A reply without any provider request ID binds nothing and parks the same way (tgp1b-3c.md Q2): the
+// worker gets `parked` and seals no observation, the start holds its reservation and the reconciler raises an alert.
+export type ClaimedDispatchOutcome = { kind: 'answered'; result: PlannerResult } | { kind: 'refused' } | { kind: 'parked' };
 export type ClaimedDispatch = (turn: ClaimedTurn, leaseId: string, prompt: string, signal: AbortSignal) => Promise<ClaimedDispatchOutcome>;
 const Dispatched = z.strictObject({ turnId: id, invocation: z.unknown(), leaseId: id, remainingMs: z.number().nonnegative() });
 
@@ -83,7 +88,8 @@ export class ClaimedPlannerDispatch {
     }
     const result = await this.planner(prompt, AbortSignal.timeout(Math.max(1, won.remainingMs)));
     const requestId = result.receipt.providerRequestId;
-    if (requestId !== null) await this.#requests.bind(turn, lease, requestId);
+    if (requestId === null) return { kind: 'parked' };
+    await this.#requests.bind(turn, lease, requestId);
     return { kind: 'answered', result };
   }
 }
@@ -141,6 +147,26 @@ export type ClaimedStopProof = z.infer<typeof ClaimedStopProof>;
 
 export const claimedReconcileStates = ['reconciled', 'observed', 'absent', 'in_progress', 'unproven', 'unknown_turn'] as const;
 
+// tgp1b-3c.md Q2: the correlation key of one dispatch (the invocation and the lease that won the adapter CAS). A lost
+// binding is recovered only from authenticated evidence that exactly one generation on the billing account carries it.
+export function claimedDispatchCorrelation(invocationId: string, leaseId: string) {
+  return 'tgp-correlation-' + canonicalDigest(['tgp-dispatch-correlation-v1', id.parse(invocationId), id.parse(leaseId)]);
+}
+
+// The verifier's authenticated search of the billing account for the generation carrying a correlation key. A port:
+// the transport lives with the verifier's process. Nothing found, or more than one, never binds.
+export type ProviderCorrelationReadback = (correlation: string, signal: AbortSignal) => Promise<
+  | { kind: 'unique'; providerRequestId: string; evidence: EvidenceRef }
+  | { kind: 'none' | 'ambiguous' }>;
+
+// A dispatched start with no bound request past its lease: the reservation is held (never written off by TTL) and the
+// reconciler raises this alert until the binding is recovered or the start is reconciled. `alertId` is stable per start.
+export const ClaimedHoldAlert = z.strictObject({ alertId: digest, turnId: id, invocationId: id, leaseId: id, billingAccountId: id,
+  microsHeld: z.int().nonnegative(), startedAt: z.iso.datetime(), raisedAt: z.iso.datetime(), ageMs: z.int().nonnegative() });
+export type ClaimedHoldAlert = z.infer<typeof ClaimedHoldAlert>;
+export type ClaimedHoldAlertSink = (alert: ClaimedHoldAlert) => Promise<void>;
+const HeldRow = ClaimedHoldAlert.omit({ alertId: true });
+
 export class ClaimedReconciler {
   constructor(private readonly pool: ConnectionPool, private readonly environmentId: string) {}
 
@@ -153,6 +179,37 @@ export class ClaimedReconciler {
       [turn.turnId, value.proofId, value.launcherManifestId, value.terminal === 'provider_terminal' ? value.providerRequestId : null,
         value.terminal, JSON.stringify(evidence)])).rows[0]?.ok);
     if (ok !== true) return deny('claimed_planning_stop_unverified');
+  }
+
+  // Every held start of the scope, as alerts (the same alert, same raisedAt, on every call until it clears).
+  async holdAlerts(scope: Scope): Promise<ClaimedHoldAlert[]> {
+    const rows: unknown = await provisionScope(this.pool, scope, this.environmentId, async sql => (await sql.query(
+      'SELECT v2.raise_claimed_hold_alerts() AS alerts')).rows[0]?.alerts);
+    return z.array(HeldRow).parse(rows).map(row => ({ ...row,
+      alertId: canonicalDigest(['tgp-hold-alert-v1', row.turnId, row.leaseId]) }));
+  }
+
+  // Sends every held start's alert to the sink (the recipient is the Owner's decision); returns how many were sent.
+  async alertHeld(scope: Scope, sink: ClaimedHoldAlertSink) {
+    const alerts = await this.holdAlerts(scope);
+    for (const alert of alerts) await sink(alert);
+    return alerts.length;
+  }
+
+  // Restores a lost binding from the verifier's authenticated correlation: exactly one generation carries this dispatch's
+  // key. None, several, a refused or another turn's ID: nothing is bound, the start stays held.
+  async recoverRequest(input: ClaimedTurn, leaseId: string, readback: ProviderCorrelationReadback, timeoutMs = 15_000) {
+    const turn = ClaimedTurnSchema.parse(input);
+    const lease = id.parse(leaseId);
+    const correlation = claimedDispatchCorrelation(turn.invocation.invocationId, lease);
+    const read = await readback(correlation, AbortSignal.timeout(timeoutMs));
+    if (read.kind !== 'unique') return deny('claimed_planning_correlation_unrecovered');
+    const providerRequestId = id.parse(read.providerRequestId);
+    const evidence: EvidenceRef = EvidenceRefSchema.parse(read.evidence);
+    const ok: unknown = await provision(this.pool, turn, this.environmentId, async sql => (await sql.query(
+      'SELECT v2.recover_telegram_planning_provider_request($1,$2,$3,$4::jsonb) AS ok', [turn.turnId, lease, providerRequestId,
+        JSON.stringify({ correlation, matches: 1, providerRequestId, evidence })])).rows[0]?.ok);
+    if (ok !== true) return deny('claimed_planning_correlation_unrecovered');
   }
 
   // Closes a start once: an observation that won the race stays the fact; a dispatched start with this stored proof

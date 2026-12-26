@@ -39,6 +39,8 @@ export async function runClaimedSynthesis(input: ClaimedStart, ports: ClaimedSyn
     // After dispatch a lost reply (the IPC answer never arrived) is never settled as absent: it needs reconciliation.
     const outcome = await ports.dispatch(input.turn, lease.leaseId, prompt, signal);
     if (outcome.kind === 'refused') return deny('claimed_planning_dispatch_refused');
+    // Dispatched with no provider request ID (tgp1b-3c.md Q2): held for the reconciler, nothing observed or retried.
+    if (outcome.kind === 'parked') return deny('claimed_planning_reconciliation_required');
     const { result } = outcome;
     await ports.store.observe({ output: result.ok ? canonicalJson(result.proposal) : null, receipt: result.receipt,
       ...(result.ok ? { billedUsd: result.billedMicros / 1_000_000 } : {}) });

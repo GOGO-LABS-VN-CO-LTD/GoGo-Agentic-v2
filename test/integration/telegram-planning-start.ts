@@ -23,6 +23,7 @@ import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.
 import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { provision } from './pg-fixture.ts';
 import { telegramPlanningFenceCases } from './telegram-planning-fence.ts';
+import { telegramPlanningLostRequestCases } from './telegram-planning-lost-request.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
 const denied = (code: string) => (error: unknown) => error instanceof Error && error.message === code;
@@ -107,6 +108,8 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
     `SELECT v2.record_telegram_planning_receipt('${turnId}', '${'0'.repeat(64)}', '{}'::jsonb)`,
     `SELECT v2.record_telegram_planning_stop_proof('${turnId}', 'p', 'l', NULL::text, 'provider_terminal', '{}'::jsonb)`,
     `SELECT v2.reconcile_claimed_start('${turnId}', 'p')`,
+    `SELECT v2.recover_telegram_planning_provider_request('${turnId}', 'lease', 'gen-forged', '{}'::jsonb)`,
+    'SELECT v2.raise_claimed_hold_alerts()', 'SELECT count(*) FROM v2.telegram_planning_hold_alerts',
     `SELECT v2.bind_telegram_planning_window('${binding.route.routeId}', 1)`,
     'SELECT count(*) FROM v2.telegram_planning_receipts', 'SELECT count(*) FROM v2.telegram_planning_stop_proofs',
     'SELECT count(*) FROM v2.telegram_planning_provider_requests', 'SELECT count(*) FROM v2.telegram_planning_route_windows']) {
@@ -308,6 +311,12 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   // worker session setting, and the private fence helper agrees with the worker wrapper.
   await telegramPlanningFenceCases({ admin, worker: { run: asWorker }, turn: winner.turn, leaseId: started.leaseId, environmentId });
   assert.deepEqual(await ledger(), both);
+  // tgp1b-3c.md Q2 on both committed pending starts (one transaction, rolled back): a lost request ID holds the whole
+  // reservation and raises an alert; only an authenticated unique correlation recovers the binding a proof needs.
+  await telegramPlanningLostRequestCases({ admin, environmentId, billingAccountId: claims.budget.billingAccountId,
+    first: { turn: winner.turn, leaseId: started.leaseId }, second: { turn: loser.turn, leaseId: loserStarted.leaseId } });
+  assert.deepEqual(await ledger(), both);
+  assert.deepEqual([await dispatchState(winner), await dispatchState(loser)], ['pending', 'pending']);
 
   // Dispatch through the provider adapter (tgp1b-adapter.md): its compare-and-set pending -> dispatched, one POST, the
   // provider's request ID bound before it answers. The provider here is a counting fake (the worker holds no key).

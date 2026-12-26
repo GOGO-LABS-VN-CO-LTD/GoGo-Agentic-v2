@@ -19,7 +19,7 @@ const settledAs = (outcome: 'succeeded' | 'failed', output: unknown) =>
   ({ usage: { outcome }, output, outputDigest: canonicalDigest(output), observationDigest: 'o'.repeat(64) } as unknown as Settled);
 
 function ports(options: { before?: Settled; after?: Settled; refused?: boolean; lostAck?: boolean; planner?: PlannerResult;
-  parked?: boolean }) {
+  parked?: boolean; noRequestId?: boolean }) {
   const log: string[] = [];
   let settles = 0;
   const value: ClaimedSynthesisPorts = {
@@ -39,6 +39,7 @@ function ports(options: { before?: Settled; after?: Settled; refused?: boolean; 
       log.push(`adapter:${leaseId}`);
       if (options.lostAck) return Promise.reject(new Error('unavailable'));
       if (options.refused) return Promise.resolve({ kind: 'refused' as const });
+      if (options.noRequestId) return Promise.resolve({ kind: 'parked' as const });
       return Promise.resolve({ kind: 'answered' as const, result: options.planner
         ?? { ok: true, receipt: lost, proposal: { candidate: {} }, billedMicros: 50_000 } });
     },
@@ -65,6 +66,12 @@ void test('#574 claimed synthesis: a started turn is settled from storage and ne
 void test('#574 claimed synthesis: a dispatch the adapter refused records no observation', async () => {
   const { value, log } = ports({ refused: true });
   await assert.rejects(runClaimedSynthesis(input, value, 'Plan this objective'), /claimed_planning_dispatch_refused/u);
+  assert.deepEqual(log, ['settle', 'start', 'adapter:lease']);
+});
+
+void test('#574 claimed synthesis: a dispatch parked for a missing request ID records no observation (tgp1b-3c.md Q2)', async () => {
+  const { value, log } = ports({ noRequestId: true });
+  await assert.rejects(runClaimedSynthesis(input, value, 'Plan this objective'), /claimed_planning_reconciliation_required/u);
   assert.deepEqual(log, ['settle', 'start', 'adapter:lease']);
 });
 

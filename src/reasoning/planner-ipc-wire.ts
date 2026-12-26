@@ -26,5 +26,6 @@ const PlannerResultSchema = z.union([
 
 export const PlannerDispatchReply: z.ZodType<ClaimedDispatchOutcome> = z.union([
   z.strictObject({ kind: z.literal('refused') }),
+  z.strictObject({ kind: z.literal('parked') }),
   z.strictObject({ kind: z.literal('answered'), result: PlannerResultSchema }),
 ]);

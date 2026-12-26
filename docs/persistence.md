@@ -189,7 +189,9 @@ re-proves that stored head under the gate/keys lock, so a denial applied after R
 fingerprint of the bearer the gate received and refuses unless it is the JWT fingerprint of the issuance
 behind R, so a missing or different native credential burns nothing. The ledger read
 returns the deadline, token expiry, spend sequence, mode, backend operation and `executed_upper`. The
-receiver releases a 2xx body only with a timely E whose request and result digests, mode and deadline match,
+receiver releases a 2xx body only with a timely E whose request and result digests, mode and deadline match
+and whose backend operation is the one the receiver pin binds to the mode (the gate writes E only after a
+protected read reached a worker, naming the operation it observed, or `unmatched`),
 sealed as `GBR1` + u16 length + receipt JSON + body; the Cognee adapter opens the seal and re-checks every
 binding before it parses, and the gateway reauthorizes immediately before use and reports `used`/`discarded`.
 No table stores a query, handle, bearer, token or response. The 0035–0037 bytes stay pinned. The factory stays

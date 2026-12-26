@@ -36,6 +36,7 @@ import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
 import { artifactDigest, brainId, callerScopeId, commissionD2, companyScopeId, d2Broker, d2Dispatch, d2Issuance, d2Readers, d2Registry, command,
   environmentId, provisionD2Logins, reasonGrant, registration, route, signD2Inventory } from './brain-d2-fixture.ts';
 import type { D2FixtureDb, D2Search } from './brain-d2-fixture.ts';
+import { f05Operations } from './brain-f05-stack.ts';
 import type { F05Reader, F05Registration, F05Stack, NativeSeed } from './brain-f05-stack.ts';
 import { fixtureBroker, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { encryption, seedTenants, tenantContexts } from './tenant-seed-fixture.ts';
@@ -223,7 +224,7 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
       kid: stack.kid, privateKey: createPrivateKey(stack.admissionKey) }, pin: {
       ...pki.trust, ...pki.broker, host: '127.0.0.1', port: 0, ingressPeers: ['urn:gogo:worker'],
       backend: { ca: stack.gateCa, caFingerprint: stack.gateCaFingerprint, endpointId, origin: stack.frontOrigin,
-        serverIdentity: stack.gateIdentity, audience: stack.audience },
+        serverIdentity: stack.gateIdentity, audience: stack.audience, operations: f05Operations },
       backendClient: options.backendClient ?? stack.receivers[0],
     } });
     receivers.add(running);
@@ -333,13 +334,15 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
   /** R/A/E straight from the ledger tables (superuser read; RLS bypassed for the oracle only). */
   async function ledger() {
     const { rows } = await withConnection(admin, sql => sql.query(`SELECT r.dispatch_id, r.deadline, r.token_expires_at,
-      s.outcome AS spend, s.witnessed_upper, s.spent_at, e.outcome AS execution, e.executed_upper, e.result_digest
+      s.outcome AS spend, s.witnessed_upper, s.spent_at, e.outcome AS execution, e.executed_upper, e.result_digest,
+      e.backend_operation, e.checked_at
       FROM v2.brain_receiver_reservations r
       LEFT JOIN v2.brain_admission_spends s USING (reservation_id)
       LEFT JOIN v2.brain_execution_receipts e USING (reservation_id) ORDER BY r.reserved_at`));
     return rows as {
       dispatch_id: string; deadline: Date; token_expires_at: Date; spend: string | null; witnessed_upper: Date | null;
       spent_at: Date | null; execution: string | null; executed_upper: Date | null; result_digest: string | null;
+      backend_operation: string | null; checked_at: Date | null;
     }[];
   }
 

@@ -40,9 +40,14 @@ function halfClosedCall(socket: TLSSocket) {
 }
 const forwardTimeoutMs = 120_000;
 
-// One backend endpoint: the exact origin the claim was bound to, its CA and server identity, and the audience of
-// the deployment that verifies admission tokens.
-export type BackendPin = CaPin & Readonly<{ endpointId: string; origin: string; serverIdentity: string; audience: string }>;
+// One backend endpoint: the exact origin the claim was bound to, its CA and server identity, the audience of the
+// deployment that verifies admission tokens, and the backend operation that deployment's gate reports as observed for
+// each search mode (F-03; deploy/cognee/f05/entrypoints.json for the F-05 gate). A receipt naming any other operation
+// is work the gate did not observe for the admitted mode, and its result is discarded.
+export type SearchMode = 'CHUNKS' | 'CHUNKS_LEXICAL';
+export type BackendPin = CaPin & Readonly<{ endpointId: string; origin: string; serverIdentity: string; audience: string;
+  operations: Readonly<Record<SearchMode, string>> }>;
+const backendOperation = /^[a-z][a-z0-9_.:]{0,127}$/;
 export type ReceiverListenerPin = CaPin & TlsCredentials & Readonly<{
   // One receiver serves one pinned backend deployment.
   host: string; port: number; ingressPeers: readonly string[]; backend: BackendPin;
@@ -50,7 +55,8 @@ export type ReceiverListenerPin = CaPin & TlsCredentials & Readonly<{
   backendClient: TlsCredentials;
 }>;
 
-type Backend = { endpointId: string; origin: string; ca: Buffer; serverIdentity: string; audience: string };
+type Backend = { endpointId: string; origin: string; ca: Buffer; serverIdentity: string; audience: string;
+  operations: Readonly<Record<SearchMode, string>> };
 
 function forward(backend: Backend, client: TlsCredentials, bearer: string, token: string, body: Uint8Array,
   signal: AbortSignal): Promise<{ status: number; payload: Buffer }> {
@@ -95,14 +101,16 @@ function forward(backend: Backend, client: TlsCredentials, bearer: string, token
 }
 
 // The result is released only with an E receipt read back from the authority: admitted spend, timely execution, and
-// the same dispatch, reservation, request bytes, mode and result bytes. Anything else discards the result unread.
-async function executionReceipt(authority: ReceiverAuthority, frame: ReceiverFrame, search: SearchBody,
+// the same dispatch, reservation, request bytes, mode, observed backend operation and result bytes. Anything else
+// discards the result unread.
+async function executionReceipt(authority: ReceiverAuthority, backend: Backend, frame: ReceiverFrame, search: SearchBody,
   reservation: Reservation, result: Uint8Array, signal: AbortSignal): Promise<ExecutionReceipt> {
   const row = await authority.ledger(frame.dispatchId, signal);
   if (row?.executionOutcome === 'late') throw new BrainIssuanceFailure('timeout');
   if (!row || row.reservationId !== reservation.reservationId || row.spendOutcome !== 'admitted'
     || row.executionOutcome !== 'timely' || row.requestDigest !== sha256(frame.body) || row.resultDigest !== sha256(result)
-    || row.deadline !== reservation.deadline || row.searchMode !== search.searchType || row.spendSequence === null
+    || row.deadline !== reservation.deadline || row.searchMode !== search.searchType
+    || row.backendOperation !== backend.operations[search.searchType] || row.spendSequence === null
     || row.executedUpper === null || !(row.executedUpper < row.deadline)) throw new BrainIssuanceFailure('unavailable');
   return {
     version: 1, dispatchId: frame.dispatchId, reservationId: row.reservationId, spendSequence: row.spendSequence,
@@ -132,8 +140,14 @@ export async function listenBrainReceiver(config: {
     || !URL.canParse(pinned.origin) || new URL(pinned.origin).origin !== pinned.origin || !pinned.origin.startsWith('https://')) {
     throw new BrainIssuanceFailure('denied');
   }
+  const operations = (pinned as { operations?: Partial<Record<SearchMode, unknown>> }).operations;
+  if (!operations || typeof operations.CHUNKS !== 'string' || typeof operations.CHUNKS_LEXICAL !== 'string'
+    || !backendOperation.test(operations.CHUNKS) || !backendOperation.test(operations.CHUNKS_LEXICAL)) {
+    throw new BrainIssuanceFailure('denied');
+  }
   const backend: Backend = { endpointId: pinned.endpointId, origin: pinned.origin, ca: pinnedCa(pinned),
-    serverIdentity: pinned.serverIdentity, audience: pinned.audience };
+    serverIdentity: pinned.serverIdentity, audience: pinned.audience,
+    operations: Object.freeze({ CHUNKS: operations.CHUNKS, CHUNKS_LEXICAL: operations.CHUNKS_LEXICAL }) };
   const backendClient = pin.backendClient;
   const tokenPeerDigest = sha256(new X509Certificate(backendClient.cert).raw);
 
@@ -212,7 +226,7 @@ export async function listenBrainReceiver(config: {
         // A non-success status carries no result: the error body is never relayed.
         reply = encodeReceiverReply('ok', result.status);
       } else {
-        sealed = sealResult(await executionReceipt(authority, frame, search, reservation, payload, signal), payload);
+        sealed = sealResult(await executionReceipt(authority, backend, frame, search, reservation, payload, signal), payload);
         reply = encodeReceiverReply('ok', result.status, sealed);
       }
     } catch (error) {

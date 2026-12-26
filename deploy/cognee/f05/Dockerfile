@@ -8,7 +8,8 @@
 FROM cognee/cognee:1.6.10@sha256:b000b272e7216d55e8e961b1badf8961d9f978d5d84b20e69a7757bac21d6906 AS gate
 USER root
 COPY --chown=root:root --chmod=0444 entrypoints.json retrieval.patch token-vectors.json /opt/gogo-f05/
-COPY --chown=root:root --chmod=0444 verify_entrypoints.py verify_token_test.py routes_test.py recorder_test.py /opt/gogo-f05/
+COPY --chown=root:root --chmod=0444 verify_entrypoints.py verify_token_test.py routes_test.py recorder_test.py gate_test.py \
+  /opt/gogo-f05/
 # 1. The image holds exactly the mapped upstream sources, at the mapped lines (and identical mirror copies, if any).
 RUN python -I -B /opt/gogo-f05/verify_entrypoints.py pristine /opt/gogo-f05/entrypoints.json /app
 # 2. Apply the hooks with no fuzz, in the import root and in any mirror copy, so no unpatched fallback remains.
@@ -25,10 +26,11 @@ RUN set -eu; : > /app/gogo_f05/__init__.py; chmod 0444 /app/gogo_f05/__init__.py
     python -B /opt/gogo-f05/verify_entrypoints.py imports /opt/gogo-f05/entrypoints.json; \
     cp /opt/gogo-f05/token-vectors.json /opt/gogo-f05/verify_token_test.py /app/gogo_f05/; \
     python -I -B /app/gogo_f05/verify_token_test.py; \
-    cp /opt/gogo-f05/routes_test.py /opt/gogo-f05/recorder_test.py /app/gogo_f05/; \
+    cp /opt/gogo-f05/routes_test.py /opt/gogo-f05/recorder_test.py /opt/gogo-f05/gate_test.py /app/gogo_f05/; \
     python -I -B /app/gogo_f05/routes_test.py; python -I -B /app/gogo_f05/recorder_test.py; \
+    python -I -B /app/gogo_f05/gate_test.py; \
     rm /app/gogo_f05/token-vectors.json /app/gogo_f05/verify_token_test.py /app/gogo_f05/routes_test.py \
-      /app/gogo_f05/recorder_test.py; \
+      /app/gogo_f05/recorder_test.py /app/gogo_f05/gate_test.py; \
     python -B -c "import gogo_f05.gate, gogo_f05.recorder, cognee.modules.search.methods.search"
 USER cognee
 ENV PYTHONDONTWRITEBYTECODE=1

@@ -99,7 +99,8 @@
         { "at": "cognee/modules/retrieval/chunks_retriever.py:159", "path": "CollectionNotFoundError -> NoDataError -> DatasetNoDataError", "disposition": "after C and after open_table; E receipt still finished, body never released (non-2xx)" },
         { "at": "cognee/modules/search/methods/search.py:619", "path": "access control off: _search_without_context", "disposition": "closed: refuse_unscoped" }
       ],
-      "backend_operation": "ladybug.is_empty:lancedb.vector_search"
+      "backend_operation": "ladybug.is_empty:lancedb.vector_search",
+      "observed_reads": { "first": ["KuzuSubprocessSession", 12], "then": [["LanceDBSubprocessSession", 131]], "absent": [] }
     },
     "CHUNKS_LEXICAL": {
       "entry_chain": [
@@ -122,7 +123,8 @@
         { "at": "cognee/modules/retrieval/lexical_retriever.py:95", "path": "no chunks -> NoDataError", "disposition": "after C; E receipt finished, body never released (non-2xx)" },
         { "at": "cognee/modules/search/methods/search.py:619", "path": "access control off: _search_without_context", "disposition": "closed: refuse_unscoped" }
       ],
-      "backend_operation": "ladybug.is_empty:ladybug.get_filtered_graph_data"
+      "backend_operation": "ladybug.is_empty:ladybug.get_filtered_graph_data",
+      "observed_reads": { "first": ["KuzuSubprocessSession", 12], "then": [["KuzuSubprocessSession", 12]], "absent": ["LanceDBSubprocessSession"] }
     }
   },
   "refused": {
@@ -134,7 +136,8 @@
   "for_review": [
     "The first protected read is the dataset graph is_empty() at search.py:469 for both modes, before any mode-specific retriever runs; C sits immediately before it, inside the dataset context. The mode-specific first reads (vector search, graph chunk load) come later.",
     "set_database_global_context_variables (search.py:461) may start the worker processes (open ops 1/2/10/100) before C; the recorder records them, and the collector does not count open ops as reads.",
-    "Authority clock continuity for PostgreSQL clock_timestamp() remains unproved (open for B3)."
+    "Authority clock continuity for PostgreSQL clock_timestamp() remains unproved (open for B3).",
+    "E names the operation the gate observed, not configuration: the gate counts read ops (recorder.read_ops) that reached a worker after C, through recorder.listen_backend after the collector acknowledged each; no read means no E. observed_reads is the per-mode signature: the first read, then these reads in order, and no read from an absent session. backend_operation is reported only on a match; any other observed sequence finishes E as `unmatched` and releases nothing. is_empty and get_filtered_graph_data are both Kuzu op 12, so CHUNKS_LEXICAL is told apart by a second graph query and no LanceDB read."
   ],
   "recorder": {
     "read_ops": { "KuzuSubprocessSession": [12], "LanceDBSubprocessSession": [110, 112, 120, 121, 126, 130, 131] },

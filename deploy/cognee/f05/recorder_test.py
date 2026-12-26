@@ -54,6 +54,8 @@ def main() -> int:
         import recorder
 
         seen_scopes: list[dict] = []
+        heard: list[tuple[str, int]] = []
+        recorder.listen_backend(lambda session, op: heard.append((session, op)))
 
         async def cognee(scope, receive, send):
             seen_scopes.append(scope)
@@ -82,6 +84,8 @@ def main() -> int:
     assert backend["dispatch"] == DISPATCH, f"backend dispatch {backend['dispatch']!r}"
     assert backend["request"] == entry["request"]
     assert key not in seen_scopes[0], "the raw token must not reach Cognee"
+    # The in-process listener (the gate's E evidence) hears the acknowledged backend request, once.
+    assert heard == [("LanceDBSubprocessSession", 131)], f"listener heard {heard!r}"
     print("F05 recorder: correlation ok")
     return 0
 

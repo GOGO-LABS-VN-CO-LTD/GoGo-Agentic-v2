@@ -338,8 +338,40 @@ const readOps: Readonly<Record<string, readonly number[]>> = {
 };
 export type CollectorEvent = Readonly<{
   kind: string; request?: string | null; dispatch?: string | null; listener?: string; path?: string; status?: number | null;
-  session?: string; op?: number; incarnation?: string; seq?: number;
+  session?: string; op?: number; incarnation?: string; seq?: number; t_wall_ns?: number;
 }>;
+
+/** The deployment's mode -> backend operation binding the receiver pins (F-03; entrypoints.json backend_operation). */
+export const f05Operations = (() => {
+  const entrypoints = JSON.parse(readFileSync(new URL('../../deploy/cognee/f05/entrypoints.json', import.meta.url), 'utf8')) as {
+    modes: Record<'CHUNKS' | 'CHUNKS_LEXICAL', { backend_operation: string }> };
+  return Object.freeze({ CHUNKS: entrypoints.modes.CHUNKS.backend_operation,
+    CHUNKS_LEXICAL: entrypoints.modes.CHUNKS_LEXICAL.backend_operation });
+})();
+
+/**
+ * F-06, oracle side and independent of the gate: every protected read in the measured window belongs to `dispatchId`
+ * (a read without a dispatch, or with another one, fails), and the recorder's read sequence is the mode's operation.
+ * The sequence is read from the collector here, not from the gate's signature table: first a graph query (Kuzu op 12,
+ * is_empty), then a LanceDB vector search (op 131) for CHUNKS; another graph query and no LanceDB read for
+ * CHUNKS_LEXICAL. Returns the operation the recorder saw, to compare with the ledger's E.
+ */
+export function observedReads(window: ReturnType<typeof collectorWindow>, dispatchId: string,
+  mode: 'CHUNKS' | 'CHUNKS_LEXICAL', label: string): string {
+  assert.ok(window.reads.length > 0, `${label}: the protected read ran`);
+  assert.deepEqual(window.reads.filter(event => event.dispatch !== dispatchId)
+    .map(event => ({ session: event.session, op: event.op, dispatch: event.dispatch ?? null })), [],
+  `${label}: every protected read belongs to dispatch ${dispatchId}`);
+  const [first, ...rest] = window.reads;
+  const graph = (event: CollectorEvent | undefined) => event?.session === 'KuzuSubprocessSession' && event.op === 12;
+  const lance = (event: CollectorEvent) => event.session === 'LanceDBSubprocessSession';
+  const seen = !graph(first) ? 'unmatched'
+    : rest.some(event => lance(event) && event.op === 131) ? f05Operations.CHUNKS
+      : !rest.some(lance) && rest.some(graph) ? f05Operations.CHUNKS_LEXICAL : 'unmatched';
+  assert.equal(seen, f05Operations[mode], `${label}: the recorder saw the ${mode} operation `
+    + JSON.stringify(window.reads.map(event => `${event.session ?? '?'}:${event.op ?? '?'}`)));
+  return seen;
+}
 export type CollectorRecord = Readonly<{ collectorSeq: number; kind: string; event?: CollectorEvent }>;
 
 export function collectorRecords(stack: F05Stack): CollectorRecord[] {

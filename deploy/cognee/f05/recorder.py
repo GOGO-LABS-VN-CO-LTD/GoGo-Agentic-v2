@@ -113,18 +113,34 @@ def _dispatch_from_token(raw: bytes | None) -> str | None:
         return None
 
 
+# In-process subscribers to backend events (the gate's E evidence, #576 F-03). Each is called with the session class
+# name and the op code only after the collector acknowledged the event, so nothing is observed that went unrecorded.
+_BACKEND_LISTENERS: list = []
+
+
+def listen_backend(listener) -> None:
+    """Registers `listener(session_name, op)` for every backend request in this process. Idempotent. A listener that
+    raises stops the backend request, like a missing collector: the step fails closed."""
+    if listener not in _BACKEND_LISTENERS:
+        _BACKEND_LISTENERS.append(listener)
+
+
 def observe_backend(session, request) -> None:
     """Called by the patched harness right before a request is queued to a database worker."""
     correlation = _CORRELATION.get()
+    name = type(session).__name__
+    op = int(getattr(request, "op", -1))
     _CHANNEL.emit({
         "kind": "backend",
-        "session": type(session).__name__,
+        "session": name,
         "worker_pid": getattr(session, "pid", None),
-        "op": int(getattr(request, "op", -1)),
+        "op": op,
         "handle": getattr(request, "handle_id", None),
         "request": correlation["request"] if correlation else None,
         "dispatch": correlation["dispatch"] if correlation else None,
     })
+    for listener in tuple(_BACKEND_LISTENERS):
+        listener(name, op)
 
 
 def wrap(app):

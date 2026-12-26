@@ -191,6 +191,7 @@ grep -Fq 'F05 entrypoints: patched ok' "$log"
 grep -Fq 'F05 entrypoints: imports ok' "$log"
 grep -Fq 'F05 routes: ok' "$log"
 grep -Fq 'F05 recorder: correlation ok' "$log"
+grep -Fq 'F05 gate: E evidence and bearer binding ok' "$log"
 
 {
   printf 'run_id=%s\n' "$run_id"

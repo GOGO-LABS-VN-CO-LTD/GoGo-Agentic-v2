@@ -21,11 +21,15 @@ import { postgresPool } from '../../src/persistence/postgres.ts';
 import { decodeReceiverReply, encodeReceiverFrame, searchBodyBytes } from '../../src/brain/receiver-wire.ts';
 import { controlAlpn, controlChallengeBytes, encodeControlHello } from '../../src/brain/receiver-control.ts';
 import { brokerFixtureCertificates, f05GateIdentity } from '../integration/broker-ipc-fixture.ts';
+import { sha256 } from '../../src/contracts/digests.ts';
 
 const dataset = '40970bfd-337f-45e5-9844-5df537179e54';
 const signer = generateKeyPairSync('ed25519');
 const issuer = { issuer: 'urn:gogo:brain-receiver', kid: 'k1', privateKey: signer.privateKey };
 const audience = 'urn:gogo:backend:fixture';
+// The deployment's mode -> observed backend operation binding (deploy/cognee/f05/entrypoints.json for the F-05 gate).
+const operations = { CHUNKS: 'ladybug.is_empty:lancedb.vector_search',
+  CHUNKS_LEXICAL: 'ladybug.is_empty:ladybug.get_filtered_graph_data' } as const;
 const sender = { senderId: '5d6f2a10-3c4b-4e5f-8a9b-0c1d2e3f4a5b', cgroup: '/gogo/ingress' };
 const clock = { domain: 'CLOCK_MONOTONIC' as const, nowMs: () => performance.now() };
 const body = searchBodyBytes({ datasetIds: [dataset], searchType: 'CHUNKS', queryText: 'seeded marker', topK: 1 });
@@ -56,7 +60,7 @@ async function fixture(t: TestContext) {
     denials: new FileDenialJournal(directory + '/ledger', directory + '/witness.json', randomBytes(32)) });
   const receiver = await listenBrainReceiver({ authority, issuer, pin: {
     ...pki.trust, ...pki.broker, host: '127.0.0.1', port: 0, ingressPeers: ['urn:gogo:worker'],
-    backend: { ...pki.trust, endpointId: 'endpoint-a', origin, serverIdentity: '127.0.0.1', audience },
+    backend: { ...pki.trust, endpointId: 'endpoint-a', origin, serverIdentity: '127.0.0.1', audience, operations },
     backendClient: pki.worker,
   } });
   t.after(() => receiver.close());
@@ -145,7 +149,7 @@ void test('B1 dialers announce the pinned DNS identity as SNI when the origin di
   const receiverFor = async (serverIdentity: string) => {
     const receiver = await listenBrainReceiver({ authority, issuer, pin: {
       ...pki.trust, ...pki.broker, host: '127.0.0.1', port: 0, ingressPeers: ['urn:gogo:worker'],
-      backend: { ...pki.trust, endpointId: 'endpoint-a', origin, serverIdentity, audience }, backendClient: pki.worker,
+      backend: { ...pki.trust, endpointId: 'endpoint-a', origin, serverIdentity, audience, operations }, backendClient: pki.worker,
     } });
     t.after(() => receiver.close());
     return { ...pki.trust, ...pki.worker, receiverUri: 'urn:gogo:broker', host: '127.0.0.1',
@@ -244,7 +248,7 @@ async function controlFixture(t: TestContext) {
   const observed: { dispatchId: string; outcome: string }[] = [];
   const receiver = await listenBrainReceiver({ authority, issuer: counting, observe: event => observed.push({ ...event }), pin: {
     ...pki.trust, ...pki.broker, host: '127.0.0.1', port: 0, ingressPeers: ['urn:gogo:worker'],
-    backend: { ...pki.trust, endpointId: 'endpoint-a', origin, serverIdentity: '127.0.0.1', audience },
+    backend: { ...pki.trust, endpointId: 'endpoint-a', origin, serverIdentity: '127.0.0.1', audience, operations },
     backendClient: pki.worker,
   } });
   t.after(() => receiver.close());
@@ -364,6 +368,77 @@ void test('B1 receiver: a live control channel forwards exactly once', async t =
   assert.deepEqual(f.observed, [{ dispatchId: frame.dispatchId, outcome: 'proved' }]);
 });
 
+// #576 B1 F-03: a 2xx result is released only when the E receipt names the backend operation pinned for the admitted
+// mode. A receipt for another operation, or none, is work the gate did not observe for this mode: discard.
+void test('B1 receiver: a timely receipt for an operation other than the mode\'s pinned one releases nothing', async t => {
+  const directory = await mkdtemp('/tmp/v2-receiver-operation-');
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const pki = brokerFixtureCertificates(directory);
+  const result = Buffer.from('{"results":["seeded"]}');
+  const backend = createServer({ ...pki.upstream, ca: pki.trust.ca, requestCert: true, rejectUnauthorized: true }, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' }).end(result);
+  });
+  backend.listen(0, '127.0.0.1');
+  await once(backend, 'listening');
+  t.after(() => { backend.closeAllConnections(); return new Promise<void>(resolve => backend.close(() => resolve())); });
+  const origin = 'https://127.0.0.1:' + (backend.address() as AddressInfo).port;
+  const scope = { environmentId: 'env', callerScopeId: 'tenant/workspace/product', brainScopeId: 'brain-scope',
+    brainId: 'brain', datasetId: dataset, action: 'search' as const, actorId: 'actor', principalId: 'principal',
+    role: 'service' as const, scopeEpoch: 1, grantId: 'grant', grantRevision: 1, grantEpoch: 1, credentialEpoch: 1,
+    registryIncarnation: 1, searchMode: 'CHUNKS' as const, topK: 1 };
+  let backendOperation: string | null = null;
+  const reservationId = '3f1b2c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
+  let deadline = 0;
+  const authority: ReceiverAuthority = {
+    reserve: input => {
+      deadline = input.deadline;
+      return Promise.resolve({ reservationId, deadline: input.deadline, tokenExpiresAt: Math.floor(input.deadline / 1_000) * 1_000,
+        scopeDigest: '0'.repeat(64), endpointId: 'endpoint-a', scope });
+    },
+    mintWindow: () => Promise.resolve({ timely: true, upper: Date.now() }),
+    ledger: () => Promise.resolve({ reservationId, spendOutcome: 'admitted', executionOutcome: 'timely', requestDigest: sha256(body),
+      resultDigest: sha256(result), deadline, tokenExpiresAt: Math.floor(deadline / 1_000) * 1_000, spendSequence: 1,
+      searchMode: 'CHUNKS', backendOperation, executedUpper: Date.now() }),
+  };
+  const pin = (backendPin: Record<string, unknown>) => ({ ...pki.trust, ...pki.broker, host: '127.0.0.1', port: 0,
+    ingressPeers: ['urn:gogo:worker'], backendClient: pki.worker,
+    backend: { ...pki.trust, endpointId: 'endpoint-a', origin, serverIdentity: '127.0.0.1', audience, ...backendPin } });
+  const receiver = await listenBrainReceiver({ authority, issuer, pin: pin({ operations }) as never });
+  t.after(() => receiver.close());
+  const forwardPin = { ...pki.trust, ...pki.worker, receiverUri: 'urn:gogo:broker', host: '127.0.0.1',
+    port: (receiver.address() as AddressInfo).port, origins: [origin], dispatchClock: clock };
+  const call = async () => {
+    const prepared = await createPreparedBrainForward(forwardPin)(origin, '/api/v1/search', t.signal, sender);
+    try {
+      const now = clock.nowMs();
+      const { response } = await prepared.handoff({ ...receiverFrame(), dispatchId: randomUUID() }, t.signal, Date.now() + 30_000,
+        { domain: clock.domain, beforeMs: now, afterMs: now, remainingMicros: 30_000_000 });
+      return await response;
+    } finally {
+      prepared.close();
+    }
+  };
+  for (const other of [operations.CHUNKS_LEXICAL, 'unmatched', null]) {
+    backendOperation = other;
+    await assert.rejects(call(), { message: 'brain_read_unavailable' }, `receipt operation ${String(other)} is discarded`);
+  }
+  backendOperation = operations.CHUNKS;
+  assert.equal((await call()).status, 200, 'the pinned CHUNKS operation releases the sealed result');
+  // No pinned mode/operation binding, or one that misses a mode or is malformed: the receiver refuses to listen.
+  for (const backendPin of [{}, { operations: { CHUNKS: operations.CHUNKS } },
+    { operations: { ...operations, CHUNKS_LEXICAL: 'Not An Operation' } }]) {
+    let listening: Awaited<ReturnType<typeof listenBrainReceiver>>;
+    try {
+      listening = await listenBrainReceiver({ authority, issuer, pin: pin(backendPin) as never });
+    } catch (error) {
+      assert.equal((error as Error).message, 'brain_read_denied');
+      continue;
+    }
+    await listening.close();
+    assert.fail(`listened with operations ${JSON.stringify(backendPin)}`);
+  }
+});
+
 // #576 B1 F-07: the listener allows half-open sockets, so a control peer that only ends its write side must still have
 // its socket closed by the receiver; otherwise ended controls hold the 64-connection budget until the lifetime timer.
 void test('B1 receiver: completed and cancelled calls return connection occupancy to baseline', async t => {
@@ -390,7 +465,7 @@ void test('B1 receiver: completed and cancelled calls return connection occupanc
   const outcomes: string[] = [];
   const receiver = await listenBrainReceiver({ authority, issuer, observe: event => outcomes.push(event.outcome), pin: {
     ...pki.trust, ...pki.broker, host: '127.0.0.1', port: 0, ingressPeers: ['urn:gogo:worker'],
-    backend: { ...pki.trust, endpointId: 'endpoint-a', origin, serverIdentity: '127.0.0.1', audience },
+    backend: { ...pki.trust, endpointId: 'endpoint-a', origin, serverIdentity: '127.0.0.1', audience, operations },
     backendClient: pki.worker,
   } });
   t.after(() => receiver.close());

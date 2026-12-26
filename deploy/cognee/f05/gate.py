@@ -15,8 +15,11 @@ scd = scope) -> compare the body with the token scope -> fingerprint of the pres
 issuance behind R verified) -> A: `spend_brain_admission` commits under the shared
 gate/keys lock order -> `witness_brain_admission` in a later transaction must say `admitted` -> run Cognee with an
 immutable admission context -> C: `check_brain_execution` (patched search.py) commits before the first protected
-read -> E receipt: `finish_brain_execution` with the digest of the exact response bytes -> release the body only
-when the receipt is `timely`. A lost ACK at any step burns the token and releases nothing.
+read -> the gate counts the read ops that reach a worker after C (recorder.listen_backend, after the collector's
+ACK) -> E receipt only if a protected read started: `finish_brain_execution` with the operation observed for the
+mode (entrypoints.json observed_reads; `unmatched` otherwise) and the digest of the exact response bytes -> release
+the body only when the receipt is `timely`, the operation is the mode's and the status is 2xx. A lost ACK at any
+step burns the token and releases nothing.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ import ssl
 import sys
 import time
 
+from . import recorder as _recorder
 from . import routes as rt
 from . import verify_token as vt
 
@@ -51,6 +55,8 @@ STRIPPED_HEADERS = {
     b"x-ssl-client-cert", b"x-client-verify", b"x-original-forwarded-for", ADMISSION_HEADER,
 }
 MODES = ("CHUNKS", "CHUNKS_LEXICAL")
+# E operation when reads started after C but did not follow the mode's observed_reads signature. Never a release.
+UNMATCHED = "unmatched"
 
 
 class GateDenied(Exception):
@@ -71,6 +77,8 @@ class Admission:
     top_k: int
     checked: bool = False
     check_calls: int = 0
+    # Read ops (session class, op) that reached a worker after C committed, in order (F-03 E evidence).
+    reads: list[tuple[str, int]] = dataclasses.field(default_factory=list)
 
 
 _ADMISSION: contextvars.ContextVar[Admission | None] = contextvars.ContextVar("gogo_f05_admission", default=None)
@@ -109,6 +117,8 @@ class Config:
     pg_dsn: str
     pg_ca: str | None
     operations: dict[str, str]
+    read_ops: dict[str, frozenset[int]]
+    signatures: dict[str, dict]
 
     @staticmethod
     def load() -> "Config":
@@ -116,6 +126,8 @@ class Config:
 
         entrypoints = json.loads(_read(_env("F05_ENTRYPOINTS")))
         operations = {mode: entrypoints["modes"][mode]["backend_operation"] for mode in MODES}
+        read_ops = {session: frozenset(ops) for session, ops in entrypoints["recorder"]["read_ops"].items()}
+        signatures = {mode: entrypoints["modes"][mode]["observed_reads"] for mode in MODES}
         return Config(
             gate_host=_env("F05_GATE_HOST"), gate_port=int(_env("F05_GATE_PORT")),
             gate_cert=_env("F05_GATE_CERT"), gate_key=_env("F05_GATE_KEY"), receiver_ca=_env("F05_RECEIVER_CA"),
@@ -126,7 +138,7 @@ class Config:
             issuer=_env("F05_ADMISSION_ISSUER"), kid=_env("F05_ADMISSION_KID"), audience=_env("F05_ADMISSION_AUDIENCE"),
             public_key=load_pem_public_key(_read(_env("F05_ADMISSION_PUBLIC_KEY"))),
             pg_dsn=_read(_env("F05_PG_DSN_FILE")).decode("utf-8").strip(), pg_ca=os.environ.get("F05_PG_CA") or None,
-            operations=operations,
+            operations=operations, read_ops=read_ops, signatures=signatures,
         )
 
 
@@ -194,6 +206,36 @@ async def check_execution(*, dataset_id, query_type, top_k, node_type, node_name
         raise _permission_denied()
     admission.checked = True
     del include_references  # Chunk evidence reads no backend; accepted as Cognee's default.
+
+
+def _observe_backend(session: str, op: int) -> None:
+    """recorder.listen_backend subscriber: a read op that reaches a worker after C is this admission's E evidence."""
+    admission = _ADMISSION.get()
+    config = _CONFIG
+    if admission is None or not admission.checked or config is None:
+        return
+    if op in config.read_ops.get(session, frozenset()):
+        admission.reads.append((session, op))
+
+
+_recorder.listen_backend(_observe_backend)
+
+
+def observed_operation(config: Config, mode: str, reads: list[tuple[str, int]]) -> str | None:
+    """None when no protected read started (no E). The mode's backend_operation when the reads follow its
+    observed_reads signature (first read, then each listed read in order, no read from an absent session);
+    UNMATCHED otherwise."""
+    if not reads:
+        return None
+    signature = config.signatures[mode]
+    first = tuple(signature["first"])
+    if reads[0] != first or any(session in signature.get("absent", []) for session, _ in reads):
+        return UNMATCHED
+    rest = iter(reads[1:])
+    for step in signature.get("then", []):
+        if not any(read == tuple(step) for read in rest):
+            return UNMATCHED
+    return config.operations[mode]
 
 
 def require_checked(query_type, dataset) -> None:
@@ -365,21 +407,34 @@ async def _search(app, request: Request, peer_der: bytes | None, peer: tuple | N
     admission = Admission(reservation=claims["rsv"], jti_digest=jti_digest, dispatch=claims["dsp"],
                           dataset=scope["datasetId"], mode=scope["searchMode"], top_k=scope["topK"])
     reset = _ADMISSION.set(admission)
+    failure: GateDenied | None = None
     try:
         status, headers, result = await _call_app(app, request, peer)
+    except GateDenied as denied:
+        failure, status, headers, result = denied, denied.status, [], b""
+    except Exception:
+        failure, status, headers, result = GateDenied(503), 503, [], b""
     finally:
         _ADMISSION.reset(reset)
     if not admission.checked:
         # C never committed, so no protected read was allowed. Nothing to release.
         return (status if status >= 400 else 503), b"", None
+    operation = observed_operation(config, admission.mode, admission.reads)
+    if operation is None:
+        # C committed but no protected read reached a worker: no work started, so there is no E (F-03).
+        return (status if status >= 400 else 503), b"", None
     try:
         finished = await _committed(
             "SELECT * FROM v2.finish_brain_execution($1::uuid, $2, $3, $4)", admission.reservation, jti_digest,
-            config.operations[admission.mode], hashlib.sha256(result).hexdigest())
+            operation, hashlib.sha256(result).hexdigest())
     except Exception as error:
         raise GateDenied(503) from error
     if len(finished) != 1 or finished[0]["outcome"] != "timely":
         return 504, b"", None
+    if failure is not None:
+        raise failure
+    if operation != config.operations[admission.mode]:
+        return 502, b"", None
     if not 200 <= status <= 299:
         return status, b"", None
     content_type = next((v for k, v in headers if k.lower() == b"content-type"), b"application/json")

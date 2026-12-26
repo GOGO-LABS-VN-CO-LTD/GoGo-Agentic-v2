@@ -1,6 +1,7 @@
-import { randomBytes } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { launchFailure } from '../contracts/cli-diagnostics.ts';
 import { CliReceipt, hasTerminalReceipt, settlement } from '../reasoning/receipt.ts';
 import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
 import { deny, digest, EvidenceRefSchema, id } from '../contracts/scope.ts';
@@ -183,7 +184,8 @@ export type ProviderCorrelationReadback = (query: ProviderCorrelationQuery, sign
 
 // A dispatched start with no bound request past its lease: the reservation is held (never written off by TTL) and the
 // reconciler raises this alert until the binding is recovered or the start is reconciled. `alertId` is stable per start.
-export const ClaimedHoldAlert = z.strictObject({ alertId: digest, turnId: id, invocationId: id, leaseId: id, billingAccountId: id,
+export const ClaimedHoldAlert = z.strictObject({ alertId: digest, turnId: id, invocationId: id, leaseId: id,
+  route: z.enum(['api', 'claude_cli']), billingAccountId: id,
   microsHeld: z.int().nonnegative(), startedAt: z.iso.datetime(), raisedAt: z.iso.datetime(), ageMs: z.int().nonnegative() });
 export type ClaimedHoldAlert = z.infer<typeof ClaimedHoldAlert>;
 // The recipient deduplicates by stable ID and returns that ID after accepting delivery.
@@ -194,9 +196,14 @@ async function deliverAlert(alert: ClaimedHoldAlert, sink: ClaimedHoldAlertSink)
 }
 const HeldRow = ClaimedHoldAlert.omit({ alertId: true });
 
-export const ClaimedQueueRow = z.strictObject({ step: z.enum(['stop', 'adjust']), turnId: id, invocationId: id, leaseId: id,
-  providerRequestId: id, launcherManifestId: id, startedAt: z.iso.datetime() });
+export const ClaimedQueueRow = z.strictObject({ route: z.literal('api'), step: z.enum(['stop', 'adjust']), turnId: id, invocationId: id,
+  leaseId: id, providerRequestId: id, launcherManifestId: id, startedAt: z.iso.datetime() });
 export type ClaimedQueueRow = z.infer<typeof ClaimedQueueRow>;
+// F-04 / decision 3: a Claude CLI start past its lease, never observed, whose bound session has a recorded end.
+export const ClaimedCliQueueRow = z.strictObject({ route: z.literal('claude_cli'), step: z.literal('stop'), turnId: id, invocationId: id,
+  leaseId: id, proofId: id, sessionId: id, startedAt: z.iso.datetime() });
+export type ClaimedCliQueueRow = z.infer<typeof ClaimedCliQueueRow>;
+const AnyQueueRow = z.discriminatedUnion('route', [ClaimedQueueRow, ClaimedCliQueueRow]);
 
 // A provider-reported USD amount as the ledger's decimal string (no exponent; at most 12 fractional digits).
 export function usdDecimal(usd: number) {
@@ -269,10 +276,18 @@ export class ClaimedReconciler {
   }
 
   // The reconciler's queue (0122): bound starts past their lease to close, and lost settlements to adjust.
-  async queue(scope: Scope): Promise<ClaimedQueueRow[]> {
+  async queue(scope: Scope): Promise<(ClaimedQueueRow | ClaimedCliQueueRow)[]> {
     const rows: unknown = await provisionScope(this.pool, 'v2_planner_verifier', scope, this.environmentId, async sql => (await sql.query(
       'SELECT v2.claimed_reconcile_queue() AS q')).rows[0]?.q);
-    return z.array(ClaimedQueueRow).parse(rows);
+    return z.array(AnyQueueRow).parse(rows);
+  }
+
+  // A Claude CLI start closed with the supervisor's recorded end of its bound session (no provider lookup).
+  async closeCliSession(scope: Scope, row: ClaimedCliQueueRow) {
+    const item = ClaimedCliQueueRow.parse(row);
+    const state: unknown = await provisionScope(this.pool, 'v2_planner_verifier', scope, this.environmentId, async sql => (await sql.query(
+      'SELECT v2.reconcile_claimed_start($1,$2) AS state', [item.turnId, item.proofId])).rows[0]?.state);
+    return z.enum(claimedReconcileStates).parse(state);
   }
 
   // A bound start past its lease, closed only on the authenticated terminal readback of its own generation: the stop
@@ -330,7 +345,7 @@ export type ClaimedPollReadbacks = Readonly<{ correlation: ProviderCorrelationRe
 
 export class ClaimedReconcilePoll {
   constructor(private readonly reconciler: Pick<ClaimedReconciler, 'holdAlerts' | 'pendingAlerts' | 'acknowledge' | 'recoverHeld' | 'queue' | 'closeFromReadback'
-    | 'adjustFromReadback'>, private readonly scopes: readonly Scope[], private readonly sink: ClaimedHoldAlertSink,
+    | 'adjustFromReadback' | 'closeCliSession'>, private readonly scopes: readonly Scope[], private readonly sink: ClaimedHoldAlertSink,
   private readonly readbacks: ClaimedPollReadbacks, private readonly report: (event: ClaimedPollEvent) => void) {
     if (scopes.length === 0) throw new Error('claimed_reconciler_scopes_required');
   }
@@ -344,13 +359,15 @@ export class ClaimedReconcilePoll {
           await this.reconciler.acknowledge(scope, alert);
         } catch { this.report({ code: 'claimed_hold_alert_undelivered', turnId: alert.turnId }); }
       }
-      for (const alert of alerts) {
+      // OpenRouter correlation is for API starts only; a held CLI start waits for its session's recorded end.
+      for (const alert of alerts.filter(held => held.route === 'api')) {
         await this.reconciler.recoverHeld(scope, alert, this.readbacks.correlation)
           .catch(() => this.report({ code: 'claimed_planning_correlation_unrecovered', turnId: alert.turnId }));
       }
       for (const row of await this.reconciler.queue(scope)) {
-        const work = row.step === 'stop' ? this.reconciler.closeFromReadback(scope, row, this.readbacks.generation)
-          : this.reconciler.adjustFromReadback(scope, row, this.readbacks.generation);
+        const work = row.route === 'claude_cli' ? this.reconciler.closeCliSession(scope, row)
+          : row.step === 'stop' ? this.reconciler.closeFromReadback(scope, row, this.readbacks.generation)
+            : this.reconciler.adjustFromReadback(scope, row, this.readbacks.generation);
         await work.catch(() => this.report({ code: `claimed_planning_${row.step}_unresolved`, turnId: row.turnId }));
       }
     }
@@ -368,17 +385,33 @@ export async function pollClaimedReconciliation(poll: Pick<ClaimedReconcilePoll,
 
 
 // tgp1b-3c.md Q1 (0124): a critic slot is a claimed turn on the pinned Claude CLI route, dispatched by the launcher
-// supervisor (its own process, UID and DB role). The supervisor names a fresh session; 0124 binds it to the start in the
-// transaction that wins the CAS, and only then is the CLI spawned, exactly once. Replays and concurrent requests find
-// the start dispatched: no session, no spawn. When the session ends the supervisor records its facts bound to that
-// session: the receipt of the run it supervised (the envelope digest of the observation the worker will seal) and the
-// `session_ended` proof the reconciler consumes if the worker never observes. A critic slot reserves 0 OpenRouter micros.
+// supervisor (its own process, UID and DB role). The supervisor names a fresh Claude session ID (`claude --session-id`);
+// 0124 binds it to the start in the transaction that wins the CAS. Replays and concurrent requests find the start
+// dispatched: no session, no spawn. Before spawning, the supervisor commits the launch (tgp1b-step3-review F-05); after
+// the child exits it writes a durable exit record, then records the run's receipt and the session's end, both bound to
+// that session, and only then removes the record and answers. A restart replays every exit record idempotently, proves
+// a never-launched session ended, and leaves a launched session without an exit record held (the poll alerts on it).
+// The run's output is accepted only when the Claude result names the bound session and the provider reported the pinned
+// requested model (F-02). A critic slot reserves 0 OpenRouter micros.
 export type CliRun = Readonly<{ receipt: CliReceipt; output: unknown }>;
 // Contract: the promise settles (resolves or rejects, including on `signal` abort) only after the CLI child of this session
 // has exited. Its settling is the supervisor's evidence for `session_ended`: a spawn that rejects while the child still
 // runs would let a lost turn be reconciled while the session is live.
 export type CliSpawn = (input: Readonly<{ sessionId: string; prompt: string; signal: AbortSignal }>) => Promise<CliRun>;
-const CliDispatched = Dispatched.extend({ sessionId: z.string().regex(/^tgp-session-[0-9a-f]{32}$/u) });
+const claudeSessionId = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
+const CliDispatched = Dispatched.extend({ sessionId: claudeSessionId });
+
+// The supervisor's durable exit record of one launched session (written before any database write of its facts).
+export const CliExitRecord = z.strictObject({ version: z.literal(1), turn: ClaimedTurnSchema, leaseId: id, sessionId: claudeSessionId,
+  run: z.strictObject({ receipt: CliReceipt, output: z.json() }).nullable(), exitedAt: z.iso.datetime() });
+export type CliExitRecord = z.infer<typeof CliExitRecord>;
+// Supervisor-owned storage of exit records, keyed by session (deploy/g5/host/g5-cli-supervisor.ts keeps them on disk).
+export type CliJournal = Readonly<{
+  write: (record: CliExitRecord) => Promise<void>;
+  list: () => Promise<unknown[]>;
+  remove: (sessionId: string) => Promise<void>;
+}>;
+export type CliSupervisorEvent = Readonly<{ code: string; turnId?: string; sessionId?: string }>;
 
 // The worker and the supervisor seal the same output bytes: plain JSON of the proposal, or null.
 export function claimedOutputJson(value: unknown) {
@@ -391,9 +424,31 @@ export function cliObservation(receipt: CliReceipt, output: unknown) {
   return { observation, envelope: sha256(Buffer.from(canonicalize(1, observation))) };
 }
 
+// F-02: what the supervisor accepts from one exited session. A Claude result naming another session is not this
+// session's fact (no receipt: the turn parks for the end proof). A result from this session on another model than the
+// pinned requested one is recorded as failed with no output.
+export function acceptCliRun(turn: ClaimedTurn, sessionId: string, run: CliExitRecord['run']) {
+  if (!run) return undefined;
+  const parsed = CliReceipt.safeParse(run.receipt);
+  if (!parsed.success) return undefined;
+  const receipt: CliReceipt = { ...parsed.data };
+  if (receipt.raw.source === 'unavailable') {
+    return hasTerminalReceipt(receipt) ? { receipt, output: null, refusal: 'planner_failed' as const } : undefined;
+  }
+  if (receipt.raw.source !== 'claude_result' || receipt.raw.eventId !== sessionId || receipt.providerRequestId !== null) return undefined;
+  const pinned = receipt.servedSource === 'provider_reported' && receipt.served != null
+    && canonicalDigest(receipt.served) === canonicalDigest(turn.invocation.requested);
+  if (!pinned && !receipt.failure) receipt.failure = launchFailure(0, '', 'identity_unverified');
+  if (!hasTerminalReceipt(receipt)) return undefined;
+  const ok = pinned && !receipt.failure && receipt.completedTurn === true && run.output !== null;
+  return { receipt, output: ok ? claimedOutputJson(run.output) : null,
+    refusal: pinned ? 'planner_failed' as const : 'planner_model_mismatch' as const };
+}
+
 export class ClaimedCliDispatch {
   constructor(private readonly pool: ConnectionPool, private readonly environmentId: string, private readonly launcherManifestId: string,
-    private readonly spawn: CliSpawn, private readonly newSession = () => 'tgp-session-' + randomBytes(16).toString('hex')) {}
+    private readonly spawn: CliSpawn, private readonly journal: CliJournal, private readonly newSession: () => string = randomUUID,
+    private readonly report: (event: CliSupervisorEvent) => void = () => undefined) {}
 
   async dispatch(input: ClaimedTurn, leaseId: string, prompt: string): Promise<ClaimedDispatchOutcome> {
     const turn = ClaimedTurnSchema.parse(input);
@@ -402,7 +457,7 @@ export class ClaimedCliDispatch {
       return deny('claimed_turn_binding');
     }
     if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
-    const sessionId = this.newSession();
+    const sessionId = claudeSessionId.parse(this.newSession());
     const claimed: unknown = await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => (await sql.query(
       'SELECT v2.dispatch_claimed_cli_turn($1,$2,$3,$4) AS dispatched', [turn.turnId, lease, this.launcherManifestId, sessionId]))
       .rows[0]?.dispatched);
@@ -410,31 +465,96 @@ export class ClaimedCliDispatch {
     const won = CliDispatched.parse(claimed);
     if (won.turnId !== turn.turnId || won.leaseId !== lease || won.sessionId !== sessionId
         || canonicalDigest(won.invocation) !== canonicalDigest(turn.invocation)) return deny('claimed_turn_binding');
+    // The launch commits before the child exists. Refused (lease ended, a recorded end): nothing runs, the end is proven.
+    const launched: unknown = await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => (await sql.query(
+      'SELECT v2.record_telegram_planning_cli_launch($1,$2) AS ok', [turn.turnId, sessionId])).rows[0]?.ok);
+    if (launched !== true) {
+      await this.#neverLaunched(turn, lease, sessionId);
+      return { kind: 'parked' };
+    }
     let run: CliRun | undefined;
     try {
       run = await this.spawn({ sessionId, prompt, signal: AbortSignal.timeout(Math.max(1, won.remainingMs)) });
     } catch { run = undefined; }
-    const receipt = run ? CliReceipt.parse(run.receipt) : undefined;
-    const output = run && receipt && !receipt.failure && run.output !== null && run.output !== undefined ? run.output : null;
-    const sealed = receipt ? cliObservation(receipt, output) : undefined;
-    await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => {
-      if (sealed && receipt && hasTerminalReceipt(receipt)) {
-        const record = settlement(turn.invocation, receipt, sealed.observation.output !== null);
-        const ok: unknown = (await sql.query('SELECT v2.record_telegram_planning_cli_receipt($1,$2,$3,$4::jsonb) AS ok',
-          [turn.turnId, sessionId, sealed.envelope, JSON.stringify(record)])).rows[0]?.ok;
-        if (ok !== true) return deny('claimed_planning_stop_unverified');
+    let record: CliExitRecord;
+    try {
+      record = CliExitRecord.parse({ version: 1, turn, leaseId: lease, sessionId,
+        run: run ? { receipt: run.receipt, output: claimedOutputJson(run.output) } : null, exitedAt: new Date().toISOString() });
+    } catch {
+      record = CliExitRecord.parse({ version: 1, turn, leaseId: lease, sessionId, run: null, exitedAt: new Date().toISOString() });
+    }
+    await this.journal.write(record);
+    const accepted = await this.#finish(record);
+    await this.journal.remove(sessionId);
+    if (!accepted) return { kind: 'parked' };
+    const result: PlannerResult = accepted.output !== null
+      ? { ok: true, receipt: accepted.receipt, proposal: accepted.output, billedMicros: 0 }
+      : { ok: false, code: accepted.refusal, receipt: accepted.receipt };
+    return { kind: 'answered', result };
+  }
+
+  // F-05, run once at start before the socket listens. Every exit record is replayed (the same facts converge on the
+  // stored ones) and removed once its end is recorded. A bound session with no committed launch is proven ended (its
+  // launch can no longer commit). A launched session with no exit record is ambiguous: reported and left held, so the
+  // reservation stays and the poll alerts; nothing is released or respawned.
+  async recover(scopes: readonly Scope[]) {
+    for (const entry of await this.journal.list()) {
+      const parsed = CliExitRecord.safeParse(entry);
+      if (!parsed.success) { this.report({ code: 'claimed_cli_exit_record_invalid' }); continue; }
+      const record = parsed.data;
+      try {
+        await this.#finish(record);
+        await this.journal.remove(record.sessionId);
+        this.report({ code: 'claimed_cli_session_recovered', turnId: record.turn.turnId, sessionId: record.sessionId });
+      } catch { this.report({ code: 'claimed_cli_session_unrecovered', turnId: record.turn.turnId, sessionId: record.sessionId }); }
+    }
+    for (const scope of scopes) {
+      const rows: unknown = await provisionScope(this.pool, 'v2_planner_supervisor', scope, this.environmentId, async sql =>
+        (await sql.query('SELECT v2.open_claimed_cli_sessions() AS sessions')).rows[0]?.sessions);
+      for (const open of z.array(z.strictObject({ turn: ClaimedTurnSchema, leaseId: id, sessionId: claudeSessionId, launched: z.boolean() }))
+        .parse(rows)) {
+        if (open.launched) {
+          this.report({ code: 'claimed_cli_session_ambiguous', turnId: open.turn.turnId, sessionId: open.sessionId });
+          continue;
+        }
+        await this.#neverLaunched(open.turn, open.leaseId, open.sessionId)
+          .then(() => this.report({ code: 'claimed_cli_session_never_launched', turnId: open.turn.turnId, sessionId: open.sessionId }))
+          .catch(() => this.report({ code: 'claimed_cli_session_unrecovered', turnId: open.turn.turnId, sessionId: open.sessionId }));
       }
-      // The session ended (the child exited, whatever it printed): the supervisor's own confirmation, bound to it.
-      const proofId = 'tgp-proof-' + canonicalDigest(['tgp-session-end-v1', turn.turnId, lease, sessionId]);
-      const evidence = { evidenceId: sessionId, revision: 1, digest: sealed?.envelope ?? canonicalDigest(['tgp-session-lost-v1', sessionId]) };
+    }
+  }
+
+  #proofId(turn: ClaimedTurn, lease: string, sessionId: string) {
+    return 'tgp-proof-' + canonicalDigest(['tgp-session-end-v1', turn.turnId, lease, sessionId]);
+  }
+
+  async #neverLaunched(turn: ClaimedTurn, lease: string, sessionId: string) {
+    const evidence = { evidenceId: sessionId, revision: 1, digest: canonicalDigest(['tgp-session-never-launched-v1', sessionId]) };
+    await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => {
       const ended: unknown = (await sql.query('SELECT v2.record_telegram_planning_session_end($1,$2,$3,$4::jsonb) AS ok',
-        [turn.turnId, proofId, sessionId, JSON.stringify(evidence)])).rows[0]?.ok;
+        [turn.turnId, this.#proofId(turn, lease, sessionId), sessionId, JSON.stringify(evidence)])).rows[0]?.ok;
       if (ended !== true) return deny('claimed_planning_stop_unverified');
     });
-    if (!receipt || !sealed) return { kind: 'parked' };
-    const result: PlannerResult = sealed.observation.output !== null
-      ? { ok: true, receipt, proposal: sealed.observation.output, billedMicros: 0 }
-      : { ok: false, code: 'planner_failed', receipt };
-    return { kind: 'answered', result };
+  }
+
+  // The facts of one exited session, idempotent: its accepted receipt, then the end of exactly this session.
+  async #finish(record: CliExitRecord) {
+    const { turn, leaseId: lease, sessionId } = record;
+    const accepted = acceptCliRun(turn, sessionId, record.run);
+    const sealed = accepted ? cliObservation(accepted.receipt, accepted.output) : undefined;
+    await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => {
+      if (accepted && sealed) {
+        const facts = settlement(turn.invocation, accepted.receipt, accepted.output !== null);
+        const ok: unknown = (await sql.query('SELECT v2.record_telegram_planning_cli_receipt($1,$2,$3,$4::jsonb) AS ok',
+          [turn.turnId, sessionId, sealed.envelope, JSON.stringify(facts)])).rows[0]?.ok;
+        if (ok !== true) return deny('claimed_planning_stop_unverified');
+      }
+      const evidence = { evidenceId: sessionId, revision: 1,
+        digest: sealed?.envelope ?? canonicalDigest(['tgp-session-exited-v1', sessionId, record.exitedAt]) };
+      const ended: unknown = (await sql.query('SELECT v2.record_telegram_planning_session_end($1,$2,$3,$4::jsonb) AS ok',
+        [turn.turnId, this.#proofId(turn, lease, sessionId), sessionId, JSON.stringify(evidence)])).rows[0]?.ok;
+      if (ended !== true) return deny('claimed_planning_stop_unverified');
+    });
+    return accepted && sealed ? { ...accepted, envelope: sealed.envelope } : undefined;
   }
 }

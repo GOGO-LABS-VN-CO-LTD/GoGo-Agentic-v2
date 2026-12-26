@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { fileCliJournal } from '../../deploy/g5/host/g5-cli-supervisor.ts';
 import { listenPlannerAdapter } from '../../deploy/g5/host/g5-planner-adapter.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
@@ -17,25 +18,30 @@ import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import type { PlanningClaimReceipt, PlanningClaimRef } from '../../src/persistence/telegram-planning-claim.ts';
 import { ClaimedPlanningStore, CLAIMED_SYNTHESIS_LEASE_MS, startClaimedPlanningTurn } from '../../src/persistence/telegram-planning-start.ts';
 import type { ClaimedStart } from '../../src/persistence/telegram-planning-start.ts';
-import { ClaimedCliDispatch, ClaimedPlannerDispatch, ClaimedReceiptVerifier, ClaimedReconciler, claimedOutputJson }
-  from '../../src/persistence/telegram-planning-trusted.ts';
-import type { ClaimedDispatchOutcome } from '../../src/persistence/telegram-planning-trusted.ts';
+import { ClaimedCliDispatch, ClaimedPlannerDispatch, ClaimedProviderRequests, ClaimedReceiptVerifier, ClaimedReconcilePoll,
+  ClaimedReconciler } from '../../src/persistence/telegram-planning-trusted.ts';
+import type { ClaimedDispatchOutcome, CliJournal } from '../../src/persistence/telegram-planning-trusted.ts';
 import { buildClaimedTurn, TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
+import { runClaimedCritique } from '../../src/reasoning/claimed-planning.ts';
 import { createPlannerDispatchClient } from '../../src/reasoning/planner-ipc-client.ts';
 import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
 const denied = (code: string) => (error: unknown) => error instanceof Error && error.message === code;
 
-// TGP-P1b (#574, tgp1b-3c.md Q1) against real roles: two critic slots of the winner's attempt, each a claimed turn on the
-// pinned Claude CLI route, prepared and started by the worker (one call, 0 OpenRouter micros, on the same G3 window) and
-// dispatched by the launcher supervisor over its mTLS socket. Two concurrent IPC requests and a replay after a lost ACK
-// spawn the CLI once; the session is bound in the winning transaction and the run's facts name it. The lost-ACK turn
-// stays parked until the supervisor's session-end proof for the bound session reconciles it; a proof for another session,
-// or the verifier's generic `session_ended`, is refused. The answered turn settles from the receipt the supervisor bound.
-// The worker, the planner adapter and the verifier cannot call the CLI entry. Commits two critic starts (window calls +2).
+// TGP-P1b (#574, tgp1b-3c.md Q1, tgp1b-step3-review F-01..F-06) against real roles: three critic slots of the winner's
+// attempt, each a claimed turn on the pinned Claude CLI route, prepared and started by the worker (one call, 0 OpenRouter
+// micros, on the same G3 window) and dispatched by the launcher supervisor.
+// * lost ACK: two concurrent IPC requests and a replay spawn one session; the worker never sees the answer, a differing
+//   observation is refused before it is stored, and the reconciler poll closes the start with the supervisor's recorded
+//   end of the bound session, with no OpenRouter lookup; one lost_response settlement.
+// * held: the session launched and its exit record was lost; after its lease the poll alerts (route claude_cli), the
+//   supervisor's restart reports it ambiguous, nothing is released, nothing respawns.
+// * answered: runClaimedCritique starts, dispatches over the socket and completes with the review, which a replay returns.
+// The worker, the planner adapter and the verifier cannot reach the CLI entry; the API-only writers refuse a CLI turn.
+// Commits three critic starts (window calls +3); the held start keeps its reservation.
 export async function telegramPlanningCliDispatchCases(input: {
   admin: ConnectionPool; claims: TelegramPlanningClaims; worker: TenantContext; workerBroker: PrincipalBroker<unknown>;
   binding: PlanningClaimsBinding; policy: ClaimedStart['policy']; planning: ClaimedStart['planning'];
@@ -62,8 +68,8 @@ export async function telegramPlanningCliDispatchCases(input: {
     return (await sql.query(statement, values)).rowCount ?? 0;
   }));
 
-  // The sealed handoff carrying exactly these two critique requests (commit 2's writer is not wired yet: superuser).
-  const requests = [sha256('tgp-critique-request-lost-ack'), sha256('tgp-critique-request-answered')];
+  // The sealed handoff carrying exactly these critique requests (commit 2's writer is not wired yet: superuser).
+  const requests = ['lost-ack', 'held', 'answered'].map(tag => sha256(`tgp-critique-request-${tag}`));
   await withConnection(admin, sql => sql.query(`INSERT INTO v2.telegram_planning_handoffs (scope_id, attempt_id, candidate_revision,
       planner_turn_id, candidate_digest, candidate, critique_requests, recorded_at)
     VALUES ($1, $2, 2, $3, $4, '{}'::jsonb, $5::jsonb, clock_timestamp())`,
@@ -77,29 +83,31 @@ export async function telegramPlanningCliDispatchCases(input: {
     assert.equal(critic.invocation.route, 'claude_cli');
     assert.equal((await turns.prepare(critic)).kind, 'prepared');
   }
-  const [lostTurn, answeredTurn] = critics as [ClaimedTurn, ClaimedTurn];
+  const [lostTurn, heldTurn, answeredTurn] = critics as [ClaimedTurn, ClaimedTurn, ClaimedTurn];
+  const invocations = critics.map(critic => critic.invocation.invocationId);
 
   // One call debit each, 0 OpenRouter micros, on the route's G3 window.
   const window = async () => z.object({ calls: z.int(), micros: z.coerce.number() }).parse(await one(
     'SELECT calls, reserved_micros AS micros FROM v2.reasoning_windows WHERE scope_id = $1 AND window_id = $2', [scope, windowId]));
   const before = await window();
-  const start = (turn: ClaimedTurn) => startClaimedPlanningTurn({ broker: workerBroker.transactions, policy: input.policy, context: worker,
+  const startInput = (turn: ClaimedTurn): ClaimedStart => ({ broker: workerBroker.transactions, policy: input.policy, context: worker,
     planning: input.planning, turn, turnDigest: canonicalDigest(turn), route: productionCriticRoute, leaseMs: CLAIMED_SYNTHESIS_LEASE_MS,
     signal: new AbortController().signal });
-  const lostStart = await start(lostTurn);
-  const answeredStart = await start(answeredTurn);
+  const lostStart = await startClaimedPlanningTurn(startInput(lostTurn));
+  const heldStart = await startClaimedPlanningTurn(startInput(heldTurn));
   assert.deepEqual(await window(), { calls: before.calls + 2, micros: before.micros });
-  const invocations = critics.map(critic => critic.invocation.invocationId);
   assert.deepEqual((await withConnection(admin, sql => sql.query(`SELECT micros::text FROM v2.g3_reservations
-    WHERE scope_id = $1 AND invocation_id = ANY($2)`, [scope, invocations]))).rows, [{ micros: '0' }, { micros: '0' }]);
+    WHERE scope_id = $1 AND invocation_id = ANY($2)`, [scope, invocations.slice(0, 2)]))).rows, [{ micros: '0' }, { micros: '0' }]);
 
   // Nobody but the supervisor reaches the CLI entry or its facts.
-  const session = 'tgp-session-' + 'f'.repeat(32);
+  const session = randomUUID();
   const evidence = JSON.stringify({ evidenceId: session, revision: 1, digest: 'f'.repeat(64) });
   for (const statement of [
     `SELECT v2.dispatch_claimed_cli_turn('${lostTurn.turnId}', '${lostStart.leaseId}', '${lostTurn.tool.manifestId}', '${session}')`,
+    `SELECT v2.record_telegram_planning_cli_launch('${lostTurn.turnId}', '${session}')`,
     `SELECT v2.record_telegram_planning_cli_receipt('${lostTurn.turnId}', '${session}', '${'0'.repeat(64)}', '{}'::jsonb)`,
     `SELECT v2.record_telegram_planning_session_end('${lostTurn.turnId}', 'p', '${session}', '${evidence}'::jsonb)`,
+    'SELECT v2.open_claimed_cli_sessions()',
     `SELECT v2.claimed_dispatch_cas('${lostTurn.turnId}', '${lostStart.leaseId}', 'challenger', 'claude_cli')`,
     'SELECT count(*) FROM v2.telegram_planning_cli_sessions']) {
     await assert.rejects(asWorker(statement), (error: unknown) => sqlState(error) === '42501', statement);
@@ -115,21 +123,24 @@ export async function telegramPlanningCliDispatchCases(input: {
   assert.equal((await asRole('v2_planner_supervisor', 'SELECT v2.dispatch_claimed_cli_turn($1,$2,$3,$4) AS d',
     [lostTurn.turnId, lostStart.leaseId, live.turn.tool.manifestId, session]))?.d, null);
 
-  // The supervisor behind its mTLS socket. Its spawn counts sessions and holds until released.
+  // The supervisor behind its mTLS socket, with its exit records on disk. Its spawn reports the bound session and the
+  // pinned model, as the Claude CLI does for `--session-id`; it holds until released.
   const directory = mkdtempSync(join(tmpdir(), 'cli-supervisor-'));
   const certs = brokerFixtureCertificates(directory);
   const path = join(directory, 'rpc.sock');
+  const journal = await fileCliJournal(join(directory, 'exits'));
   const sessions: string[] = [];
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   const output = { findings: [{ severity: 'minor', note: 'Kiểm tra lại thời gian di chuyển' }] };
-  const receipt = { raw: { source: 'claude_result' as const, eventId: 'tgp-cli-critic', usage: { input_tokens: 4, output_tokens: 2 } },
-    served: null, providerRequestId: null, completedTurn: true as const };
-  const supervisor = new ClaimedCliDispatch(admin, environmentId, lostTurn.tool.manifestId, async ({ sessionId }) => {
+  const spawn = async ({ sessionId }: { sessionId: string }) => {
     sessions.push(sessionId);
     await held;
-    return { receipt, output };
-  });
+    return { receipt: { raw: { source: 'claude_result' as const, eventId: sessionId, usage: { input_tokens: 4, output_tokens: 2 } },
+      served: lostTurn.invocation.requested, servedSource: 'provider_reported' as const, providerRequestId: null, completedTurn: true as const },
+    output };
+  };
+  const supervisor = new ClaimedCliDispatch(admin, environmentId, lostTurn.tool.manifestId, spawn, journal);
   const runs: Promise<unknown>[] = [];
   const server = await listenPlannerAdapter({ ...certs.trust, ...certs.broker, workerUri: 'urn:gogo:worker', path }, {
     dispatch: (turn: ClaimedTurn, leaseId: string, prompt: string) => {
@@ -158,51 +169,107 @@ export async function telegramPlanningCliDispatchCases(input: {
     // A replay after the lost ACK: no session, no spawn.
     assert.deepEqual(await client(lostTurn, lostStart.leaseId, 'Critique', AbortSignal.timeout(30_000)), { kind: 'refused' });
     assert.equal(sessions.length, 1);
-    assert.deepEqual((await withConnection(admin, sql => sql.query(`SELECT session_id, lease_id, invocation_id FROM v2.telegram_planning_cli_sessions
-      WHERE scope_id = $1 AND turn_id = $2`, [scope, lostTurn.turnId]))).rows,
-    [{ session_id: sessions[0], lease_id: lostStart.leaseId, invocation_id: lostTurn.invocation.invocationId }]);
-    const stop = z.object({ proof_id: z.string(), session_id: z.string(), terminal_state: z.literal('session_ended') }).parse(await one(
-      `SELECT proof_id, session_id, terminal_state FROM v2.telegram_planning_stop_proofs
-        WHERE scope_id = $1 AND turn_id = $2 AND superseded_by IS NULL`, [scope, lostTurn.turnId]));
+    assert.deepEqual(await journal.list(), []);
+    const bound = z.object({ session_id: z.string(), lease_id: z.string(), launched: z.boolean() }).parse(await one(`SELECT session_id,
+      lease_id, launched_at IS NOT NULL AS launched FROM v2.telegram_planning_cli_sessions WHERE scope_id = $1 AND turn_id = $2`,
+    [scope, lostTurn.turnId]));
+    assert.deepEqual(bound, { session_id: sessions[0], lease_id: lostStart.leaseId, launched: true });
+    const stop = z.object({ proof_id: z.string(), session_id: z.string() }).parse(await one(`SELECT proof_id, session_id
+      FROM v2.telegram_planning_stop_proofs WHERE scope_id = $1 AND turn_id = $2 AND superseded_by IS NULL`, [scope, lostTurn.turnId]));
     assert.equal(stop.session_id, sessions[0]);
-    assert.deepEqual(await window(), { calls: before.calls + 2, micros: before.micros });
+    // A late launch of the ended session is refused.
+    assert.equal((await asRole('v2_planner_supervisor', 'SELECT v2.record_telegram_planning_cli_launch($1,$2) AS ok',
+      [lostTurn.turnId, sessions[0]]))?.ok, false);
+    // F-03: the API-only writers refuse a CLI turn: the adapter's bind of a provider request ID.
+    await assert.rejects(new ClaimedProviderRequests(admin, environmentId).bind(lostTurn, lostStart.leaseId, 'gen-cli-forged'),
+      denied('claimed_planning_provider_request_unbound'));
 
-    // The worker never saw the answer: parked. Another session's end, or the verifier's generic proof, is refused.
+    // The held turn: launched, then its exit record could not be written (the disk refused it). Ambiguous.
+    const failingJournal: CliJournal = { ...journal, write: () => Promise.reject(new Error('journal_disk')) };
+    await assert.rejects(new ClaimedCliDispatch(admin, environmentId, heldTurn.tool.manifestId,
+      ({ sessionId }) => spawn({ sessionId }), failingJournal).dispatch(heldTurn, heldStart.leaseId, 'Critique'), /journal_disk/u);
+    assert.equal(sessions.length, 2);
+
+    // F-06: the worker's observation differing from the supervisor's bound receipt is refused and not stored.
     const observationKey = randomBytes(32);
     const store = (turn: ClaimedTurn) => new ClaimedPlanningStore(workerBroker.transactions, worker, turn,
       new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',
       new ClaimedReceiptVerifier(admin, environmentId, () => Promise.resolve({ kind: 'missing' })));
-    const reconciler = new ClaimedReconciler(admin, environmentId);
+    const lostReceipt = { raw: { source: 'claude_result' as const, eventId: sessions[0]!, usage: { input_tokens: 4, output_tokens: 2 } },
+      served: lostTurn.invocation.requested, servedSource: 'provider_reported' as const, providerRequestId: null, completedTurn: true as const };
+    await assert.rejects(store(lostTurn).observe({ output: { findings: [] }, receipt: lostReceipt }), denied('claimed_planning_observation_mismatch'));
+    assert.equal((await one('SELECT observation IS NULL AS empty FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2',
+      [scope, lostTurn.turnId]))?.empty, true);
+
+    // Both leases end. The worker's lost turn is parked; other-session or generic proofs are refused.
     assert.equal(await superuser(`UPDATE v2.telegram_planning_starts SET lease_expires_at = clock_timestamp()
-      WHERE scope_id = $1 AND turn_id = $2`, [scope, lostTurn.turnId]), 1);
+      WHERE scope_id = $1 AND turn_id = ANY($2)`, [scope, [lostTurn.turnId, heldTurn.turnId]]), 2);
     await assert.rejects(store(lostTurn).settle(), denied('claimed_planning_reconciliation_required'));
     await assert.rejects(asRole('v2_planner_supervisor', 'SELECT v2.record_telegram_planning_session_end($1,$2,$3,$4::jsonb)',
-      [lostTurn.turnId, 'tgp-proof-other-session', 'tgp-session-' + 'e'.repeat(32), evidence]), (error: unknown) => sqlState(error) === '22023');
+      [lostTurn.turnId, 'tgp-proof-other-session', randomUUID(), evidence]), (error: unknown) => sqlState(error) === '22023');
     await assert.rejects(asRole('v2_planner_verifier', 'SELECT v2.record_telegram_planning_stop_proof($1,$2,$3,NULL,$4,$5::jsonb)',
       [lostTurn.turnId, 'tgp-proof-generic', lostTurn.tool.manifestId, 'session_ended', evidence]), (error: unknown) => sqlState(error) === '22023');
-    assert.equal(await reconciler.reconcile(lostTurn, 'tgp-proof-missing'), 'unproven');
-    await assert.rejects(store(lostTurn).settle(), denied('claimed_planning_reconciliation_required'));
-    // The supervisor's proof for the bound session: one reconciliation, replayed, then exactly one settlement.
-    assert.equal(await reconciler.reconcile(lostTurn, stop.proof_id), 'reconciled');
+    // F-03: the verifier's recovery of a provider request ID refuses a CLI turn.
+    assert.equal((await asRole('v2_planner_verifier', 'SELECT v2.recover_telegram_planning_provider_request($1,$2,$3,$4::jsonb) AS ok',
+      [heldTurn.turnId, heldStart.leaseId, 'gen-cli-forged', JSON.stringify({ correlation: 'x', matches: 1, providerRequestId: 'gen-cli-forged',
+        evidence: { evidenceId: 'gen-cli-forged', revision: 1, digest: 'e'.repeat(64) } })]))?.ok, false);
+
+    // The reconciler poll: the held CLI start is alerted (route claude_cli); the lost one is not (its end is recorded) and
+    // is closed from the queue with that proof. No OpenRouter lookup for either.
+    const reconciler = new ClaimedReconciler(admin, environmentId);
+    const queue = await reconciler.queue(live.goal.scope);
+    assert.deepEqual(queue.filter(row => row.route === 'claude_cli').map(row => row.route === 'claude_cli' ? [row.turnId, row.proofId, row.sessionId] : []),
+      [[lostTurn.turnId, stop.proof_id, sessions[0]]]);
+    const lookups: string[] = [];
+    const delivered: { turnId: string; route: string }[] = [];
+    const poll = new ClaimedReconcilePoll(reconciler, [live.goal.scope], alert => { delivered.push(alert); return Promise.resolve(alert.alertId); },
+      { correlation: query => { lookups.push(query.correlation); return Promise.resolve({ kind: 'none' }); },
+        generation: requestId => { lookups.push(requestId); return Promise.resolve({ kind: 'missing' }); } }, () => undefined);
+    await poll.tick();
+    assert.deepEqual(delivered.filter(alert => [lostTurn.turnId, heldTurn.turnId].includes(alert.turnId))
+      .map(alert => [alert.turnId, alert.route]), [[heldTurn.turnId, 'claude_cli']]);
+    assert.deepEqual(lookups, []);
     assert.equal(await reconciler.reconcile(lostTurn, stop.proof_id), 'reconciled');
     const lostSettled = await store(lostTurn).settle();
     assert.ok(lostSettled);
     assert.deepEqual([lostSettled.usage.outcome, lostSettled.output], ['lost_response', null]);
     assert.equal(canonicalDigest((await store(lostTurn).settle())?.usage), canonicalDigest(lostSettled.usage));
 
-    // The answered turn: the worker seals the observation whose envelope the supervisor bound; it settles from that receipt.
-    const answered = await client(answeredTurn, answeredStart.leaseId, 'Critique', AbortSignal.timeout(30_000));
-    assert.equal(answered.kind, 'answered');
-    assert.ok(answered.kind === 'answered' && answered.result.ok);
+    // F-05: the supervisor's restart: the held session launched with no exit record is reported ambiguous and left held.
+    const events: string[] = [];
+    await new ClaimedCliDispatch(admin, environmentId, heldTurn.tool.manifestId, () => Promise.reject(new Error('respawned')), journal,
+      randomUUID, event => events.push(`${event.code}:${event.turnId ?? ''}`)).recover([live.goal.scope]);
+    assert.deepEqual(events, [`claimed_cli_session_ambiguous:${heldTurn.turnId}`]);
+    assert.equal(await reconciler.reconcile(heldTurn, 'tgp-proof-missing'), 'unproven');
     assert.equal(sessions.length, 2);
-    await store(answeredTurn).observe({ output: claimedOutputJson(answered.result.proposal), receipt: answered.result.receipt });
-    const settled = await store(answeredTurn).settle();
-    assert.ok(settled);
-    assert.deepEqual([settled.usage.outcome, settled.usage.providerRequestId, settled.output], ['succeeded', null, output]);
+
+    // F-01: the answered turn through runClaimedCritique: start, IPC dispatch, sealed observation, verified settlement,
+    // the review returned; a replay returns the same review from storage without dispatching.
+    let dispatched = 0;
+    const ports = { start: startClaimedPlanningTurn, store: store(answeredTurn),
+      dispatch: (turn: ClaimedTurn, leaseId: string, prompt: string, signal: AbortSignal) => { dispatched += 1; return client(turn, leaseId, prompt, signal); } };
+    const critique = await runClaimedCritique(startInput(answeredTurn), ports, 'Critique');
+    assert.equal(critique.kind, 'critiqued');
+    assert.ok(critique.kind === 'critiqued' && canonicalDigest(critique.review) === canonicalDigest(output));
+    assert.ok(critique.kind === 'critiqued' && critique.usage.outcome === 'succeeded' && critique.usage.providerRequestId === null);
+    assert.deepEqual(await runClaimedCritique(startInput(answeredTurn), ports, 'Critique'), critique);
+    assert.deepEqual([dispatched, sessions.length], [1, 3]);
+    // F-03: once observed, the verifier's generic receipt writer still refuses the CLI turn, even with a provider row present.
+    const answeredReceipt = await one('SELECT envelope_digest, settlement FROM v2.telegram_planning_receipts WHERE scope_id = $1 AND turn_id = $2',
+      [scope, answeredTurn.turnId]);
+    assert.equal(await superuser(`INSERT INTO v2.telegram_planning_provider_requests (scope_id, turn_id, invocation_id, lease_id, provider_request_id)
+      SELECT scope_id, turn_id, invocation_id, lease_id, 'gen-cli-forged' FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2`,
+    [scope, answeredTurn.turnId]), 1);
+    assert.equal((await asRole('v2_planner_verifier', 'SELECT v2.record_telegram_planning_receipt($1,$2,$3::jsonb) AS ok',
+      [answeredTurn.turnId, answeredReceipt?.envelope_digest, JSON.stringify(answeredReceipt?.settlement)]))?.ok, false);
+    assert.equal(await superuser('DELETE FROM v2.telegram_planning_provider_requests WHERE scope_id = $1 AND turn_id = $2',
+      [scope, answeredTurn.turnId]), 1);
+
     assert.deepEqual((await withConnection(admin, sql => sql.query(`SELECT invocation_id, count(*)::int AS n FROM v2.usage_ledger
       WHERE scope_id = $1 AND invocation_id = ANY($2) AND kind = 'settlement' GROUP BY invocation_id ORDER BY invocation_id`,
-    [scope, invocations]))).rows, [...invocations].sort().map(invocation_id => ({ invocation_id, n: 1 })));
-    assert.deepEqual(await window(), { calls: before.calls + 2, micros: before.micros });
+    [scope, invocations]))).rows, [lostTurn, answeredTurn].map(turn => turn.invocation.invocationId).sort()
+      .map(invocation_id => ({ invocation_id, n: 1 })));
+    assert.deepEqual(await window(), { calls: before.calls + 3, micros: before.micros });
   } finally {
     await server.close();
     rmSync(directory, { recursive: true, force: true });

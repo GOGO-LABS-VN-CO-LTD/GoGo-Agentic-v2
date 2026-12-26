@@ -102,8 +102,14 @@ BEGIN
   IF to_regclass('public.v2_migration_history') IS NULL THEN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO %s', current_database(),
       (SELECT string_agg(quote_ident(name), ',') FROM jsonb_object_keys(login_roles) AS name));
-  ELSIF 'g5_doctor' = ANY(fresh) THEN
-    EXECUTE format('GRANT CONNECT ON DATABASE %I TO g5_doctor', current_database());
+  ELSE
+    -- A login commissioned after migration (doctor, planner services) is admitted here once, at creation; the custodian
+    -- keeps every existing login's admission (tgp1b-step3-review F-07).
+    FOREACH role_name IN ARRAY ARRAY['g5_doctor','g5_planner_verifier','g5_planner_adapter','g5_planner_supervisor'] LOOP
+      IF role_name = ANY(fresh) THEN
+        EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), role_name);
+      END IF;
+    END LOOP;
   END IF;
   IF 'g5_check_ingest' = ANY(fresh) THEN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO g5_check_ingest', current_database());

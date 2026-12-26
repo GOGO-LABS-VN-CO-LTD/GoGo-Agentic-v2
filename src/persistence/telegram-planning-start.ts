@@ -121,7 +121,9 @@ export async function startClaimedPlanningTurn(input: ClaimedStart) {
     if (!registered || registered.approvalClass !== 'read_only' || !registered.enabled || registered.destination !== tool.destination
         || registered.budgetScopeId !== turn.window || canonicalDigest(registered.workspace) !== canonicalDigest(path.scope)
         || canonicalDigest(registered.capability.resource) !== canonicalDigest(resource)
-        || registered.capability.action !== 'read' || !registered.capability.exportAllowed
+        // The registered launcher's export flag is the provider's (tgp1b-producer.md: OpenRouter true, Claude CLI false),
+        // the same rule the launcher applies (src/reasoning/activity.ts expectedLauncher checks).
+        || registered.capability.action !== 'read' || registered.capability.exportAllowed !== (route.provider === 'openrouter')
         || registered.argumentSchemaVersion !== tool.argumentSchemaVersion || registered.capability.capabilityId !== tool.capabilityId
         || canonicalDigest(registered) !== manifest.rows[0]?.digest) return deny('reasoning_launcher_binding_mismatch');
     await readGrant(sql);
@@ -228,6 +230,8 @@ export class ClaimedPlanningStore {
     const envelope = { keyId: this.keyId, digest: sealed, ciphertext: ciphertext.toString('base64') };
     const state = await this.#run(async sql => (await sql.query('SELECT v2.record_telegram_planning_observation($1,$2::jsonb) AS state',
       [this.turn.turnId, JSON.stringify(envelope)])).rows[0]?.state);
+    // F-06: the supervisor already bound a receipt with another envelope: nothing was stored, the right bytes may retry.
+    if (state === 'mismatch') return deny('claimed_planning_observation_mismatch');
     if (state !== 'recorded') return deny('claimed_planning_observation_conflict');
   }
 

@@ -132,7 +132,7 @@ export async function verifiedIdentity(config: PilotConfig, role: 'owner' | 'wor
   } };
 }
 
-function scramVerifier(password: string): string {
+export function scramVerifier(password: string): string {
   // Apply the same SASLprep mappings as the pinned node-postgres SCRAM client.
   const spaces = /[\u00A0\u1680\u2000-\u200B\u202F\u205F\u3000]/gu;
   const mappedToNothing = /[\u00AD\u034F\u1806\u180B-\u180D\u200C\u200D\u2060\uFE00-\uFE0F\uFEFF]/gu;

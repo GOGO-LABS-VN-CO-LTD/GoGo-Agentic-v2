@@ -1,10 +1,11 @@
+import { providerVerifiedModel } from '../contracts/cli.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { deny } from '../contracts/scope.ts';
 import { ClaimedPlanningStore, startClaimedPlanningTurn } from '../persistence/telegram-planning-start.ts';
 import type { ClaimedStart } from '../persistence/telegram-planning-start.ts';
 import { claimedOutputJson } from '../persistence/telegram-planning-trusted.ts';
 import type { ClaimedDispatch } from '../persistence/telegram-planning-trusted.ts';
-import { MAX_PROMPT_BYTES } from './routes.ts';
+import { MAX_PROMPT_BYTES, modelIdentity } from './routes.ts';
 import type { RouteSelection } from './routes.ts';
 
 // TGP-P1b storage commit 1 (#574, tgp1b-storage.md §3 row 1): the claimed synthesis turn on the production worker.
@@ -24,26 +25,46 @@ export type ClaimedSynthesisPorts = {
 
 export async function runClaimedSynthesis(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string) {
   if (input.turn.role !== 'synthesis' || input.turn.slot !== 'synthesis') return deny('claimed_turn_binding');
-  return runClaimedTurn(input, ports, prompt);
+  return runClaimedTurn(input, ports, prompt, seal);
 }
 
 // tgp1b-3c.md Q1: one critic slot as a claimed turn on the pinned Claude CLI route. `dispatch` is the launcher
 // supervisor's port (IPC): its CAS binds a session, spawns the CLI once and records the run's receipt bound to that
 // session before it answers. The worker seals the same observation (no billed amount: 0 OpenRouter micros reserved).
+// A critique completes on its own path (tgp1b-step3-review F-01): never the planner's candidate author, which needs a
+// provider bill and request ID. A replay of a completed critique returns the same review from storage.
 export async function runClaimedCritique(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string) {
-  if (input.turn.role !== 'challenger' || !input.turn.slot.startsWith('critique-') || input.turn.invocation.route !== 'claude_cli') {
+  if (input.turn.role !== 'challenger' || !input.turn.slot.startsWith('critique-') || input.turn.invocation.route !== 'claude_cli'
+      || input.route.provider !== 'claude') {
     return deny('claimed_turn_binding');
   }
-  return runClaimedTurn(input, ports, prompt);
+  return runClaimedTurn(input, ports, prompt, completeCritique);
 }
 
-async function runClaimedTurn(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string) {
+type Settled = NonNullable<Awaited<ReturnType<ClaimedPlanningStore['settle']>>>;
+type Complete<T> = (ports: ClaimedSynthesisPorts, settled: Settled, route: RouteSelection) => Promise<T>;
+
+// The critique's completion: a succeeded settlement of this turn's invocation, served by the pinned critic model as the
+// provider reported it (Claude CLI: no provider request ID, no bill), with its sealed output. Anything else failed.
+type Critique = { kind: 'failed'; usage: Settled['usage'] }
+  | { kind: 'critiqued'; review: NonNullable<Settled['output']>; reviewDigest: string; observationDigest: string; usage: Settled['usage'] };
+export function completeCritique(_ports: ClaimedSynthesisPorts, settled: Settled, route: RouteSelection): Promise<Critique> {
+  const { usage, output, observationDigest } = settled;
+  const served = usage.kind === 'settlement' ? providerVerifiedModel(usage) : null;
+  if (usage.outcome !== 'succeeded' || output === null || observationDigest === null || !served
+      || canonicalDigest(modelIdentity(served)) !== canonicalDigest(modelIdentity(route)) || usage.providerRequestId !== null) {
+    return Promise.resolve({ kind: 'failed', usage });
+  }
+  return Promise.resolve({ kind: 'critiqued', review: output, reviewDigest: canonicalDigest(output), observationDigest, usage });
+}
+
+async function runClaimedTurn<T>(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string, complete: Complete<T>) {
   const api = input.route.provider === 'openrouter';
   if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
   const route: RouteSelection = input.route;
   // A turn that already started (crash after CAS, lost ACK, retry) never calls the provider again: settle it.
   const settledBefore = await ports.store.settle();
-  if (settledBefore) return seal(ports, settledBefore, route);
+  if (settledBefore) return complete(ports, settledBefore, route);
   const lease = await ports.start(input);
   const remaining = Math.floor(lease.deadline - performance.now());
   if (remaining <= 0) return deny('claimed_planning_deadline');
@@ -63,11 +84,10 @@ async function runClaimedTurn(input: ClaimedStart, ports: ClaimedSynthesisPorts,
     stopped.abort();
   }
   const settled = await ports.store.settle() ?? deny('claimed_planning_reconciliation_required');
-  return seal(ports, settled, route);
+  return complete(ports, settled, route);
 }
 
-async function seal(ports: ClaimedSynthesisPorts, settled: NonNullable<Awaited<ReturnType<ClaimedPlanningStore['settle']>>>,
-  route: RouteSelection) {
+async function seal(ports: ClaimedSynthesisPorts, settled: Settled, route: RouteSelection) {
   if (settled.usage.outcome !== 'succeeded' || settled.output === null) {
     return { kind: 'failed' as const, usage: settled.usage };
   }

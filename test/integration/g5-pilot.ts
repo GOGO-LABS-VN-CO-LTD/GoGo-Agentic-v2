@@ -12,9 +12,10 @@ import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
 import { migrate, migrations, migrationsFrom, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { migrateReasoningContent } from '../../src/reasoning/migrate.ts';
-import type { PilotConfig } from '../../tools/g5-pilot.ts';
+import { scramVerifier, type PilotConfig } from '../../tools/g5-pilot.ts';
 import { signedInventory } from './brain-inventory-fixture.ts';
 import { rolePolicyDigest } from '../../src/contracts/policy.ts';
+import { admitTransitionLogins } from './g5-deployment-transition.ts';
 import { fixtureDeployment, provision } from './pg-fixture.ts';
 
 const exec = promisify(execFile);
@@ -261,6 +262,42 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
         await assert.rejects(sql.query(setup), /g5_membership_drift/u);
       } finally { await sql.query('ROLLBACK'); }
     });
+  });
+
+  // tgp1b-step3-review F-07: the launcher supervisor's login, commissioned on this already migrated database, is admitted
+  // at creation and logs in with its actual password; a restore's database ACL reset is repaired by the custodian.
+  await t.test('a planner login commissioned after migration logs in, before and after the restore custodian', async () => {
+    const setup = await readFile(new URL('../../deploy/g5/bootstrap.sql', import.meta.url), 'utf8');
+    const password = randomBytes(24).toString('hex');
+    const url = new URL(await readFile(config.database.bootstrap!, 'utf8'));
+    url.username = 'g5_planner_supervisor';
+    url.password = password;
+    const login = async () => {
+      const pool = postgresPool(url.href, 1, { connectionTimeoutMillis: 4_000 });
+      try {
+        return await withConnection(pool, async sql => (await sql.query(`SELECT session_user AS login,
+          pg_has_role(session_user, 'v2_planner_supervisor', 'MEMBER') AS member,
+          pg_has_role(session_user, 'v2_app', 'MEMBER') AS worker`)).rows[0]);
+      } finally { await pool.end(); }
+    };
+    assert.equal((await inspect('SELECT to_regclass($1) IS NOT NULL AS migrated', ['public.v2_migration_history'])).rows[0]?.migrated, true);
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query("SELECT set_config('g5.bootstrap_verifiers', $1, true)",
+        [JSON.stringify({ g5_planner_supervisor: scramVerifier(password) })]);
+      await sql.query(setup);
+    }));
+    try {
+      assert.deepEqual(await login(), { login: 'g5_planner_supervisor', member: true, worker: false });
+          await withConnection(admin, sql => sql.query(`DO $$ BEGIN
+        EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM g5_planner_supervisor', current_database()); END $$`));
+      await assert.rejects(login(), /permission denied for database/u);
+      await withConnection(admin, sql => admitTransitionLogins(sql, 'current'));
+      assert.deepEqual(await login(), { login: 'g5_planner_supervisor', member: true, worker: false });
+    } finally {
+      await withConnection(admin, sql => sql.query(`DO $$ BEGIN
+        EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM g5_planner_supervisor', current_database());
+        DROP ROLE g5_planner_supervisor; END $$`));
+    }
   });
 
   const log = join(config.custody.directory, 'denials.jsonl');

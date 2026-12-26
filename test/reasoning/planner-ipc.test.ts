@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { listenPlannerAdapter } from '../../deploy/g5/host/g5-planner-adapter.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
-import { productionPlannerRoute } from '../../src/entry/production-planning.ts';
+import { productionCriticRoute as CLI_CRITIC_ROUTE, productionPlannerRoute } from '../../src/entry/production-planning.ts';
 import type { PlannerResult } from '../../src/entry/production-planning.ts';
 import { planningGrantBindings } from '../../src/persistence/telegram-planning-claim.ts';
 import { telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts';
@@ -256,9 +256,10 @@ void test('#574 session_id is sent only when set; a non-2xx reply keeps a valida
 void test('#574 reconciler poll: each hold alert reaches the sink once, a failed delivery is retried, recovery and the queue run', async () => {
   const { ClaimedReconcilePoll, usdDecimal } = await import('../../src/persistence/telegram-planning-trusted.ts');
   const { startPlannerVerifier } = await import('../../deploy/g5/host/g5-planner-verifier.ts');
-  const alert = (n: number) => ({ alertId: String(n).repeat(64), turnId: `tgp-turn-${n}`, invocationId: `inv-${n}`, leaseId: `lease-${n}`,
-    billingAccountId: 'account-1', microsHeld: 425_984, startedAt: '2026-12-25T00:00:00.000Z', raisedAt: '2026-12-25T00:01:00.000Z', ageMs: 60_000 });
-  let held = [alert(1), alert(2)];
+  const alert = (n: number, route: 'api' | 'claude_cli' = 'api') => ({ alertId: String(n).repeat(64), turnId: `tgp-turn-${n}`,
+    invocationId: `inv-${n}`, leaseId: `lease-${n}`, route, billingAccountId: 'account-1', microsHeld: 425_984, startedAt: '2026-12-25T00:00:00.000Z', raisedAt: '2026-12-25T00:01:00.000Z', ageMs: 60_000 });
+  // F-04: a held CLI start (alert 4) is alerted but never looked up on OpenRouter.
+  let held = [alert(1), alert(2), alert(4, 'claude_cli')];
   let pending = [...held];
   const work: string[] = [];
   const reconciler = {
@@ -269,8 +270,11 @@ void test('#574 reconciler poll: each hold alert reaches the sink once, a failed
       return Promise.resolve();
     },
     recoverHeld: (_s: unknown, a: { turnId: string }) => { work.push('recover ' + a.turnId); return Promise.reject(new Error('claimed_planning_correlation_unrecovered')); },
-    queue: () => Promise.resolve([{ step: 'adjust' as const, turnId: 'tgp-turn-9', invocationId: 'inv-9', leaseId: 'lease-9', providerRequestId: 'gen-9',
-      launcherManifestId: 'reasoning-launcher-openrouter', startedAt: '2026-12-25T00:00:00.000Z' }]),
+    queue: () => Promise.resolve([{ route: 'api' as const, step: 'adjust' as const, turnId: 'tgp-turn-9', invocationId: 'inv-9', leaseId: 'lease-9',
+      providerRequestId: 'gen-9', launcherManifestId: 'reasoning-launcher-openrouter', startedAt: '2026-12-25T00:00:00.000Z' },
+    { route: 'claude_cli' as const, step: 'stop' as const, turnId: 'tgp-turn-8', invocationId: 'inv-8', leaseId: 'lease-8',
+      proofId: 'tgp-proof-8', sessionId: '00000000-0000-4000-8000-000000000008', startedAt: '2026-12-25T00:00:00.000Z' }]),
+    closeCliSession: (_s: unknown, row: { proofId: string }) => { work.push('close-cli ' + row.proofId); return Promise.resolve('reconciled' as const); },
     closeFromReadback: () => Promise.resolve('held' as const),
     adjustFromReadback: () => { work.push('adjust'); return Promise.resolve(null); },
   };
@@ -285,10 +289,12 @@ void test('#574 reconciler poll: each hold alert reaches the sink once, a failed
   const readbacks = { correlation: () => Promise.resolve({ kind: 'none' as const }), generation: () => Promise.resolve({ kind: 'missing' as const }) };
   const poll = new ClaimedReconcilePoll(reconciler, [gogo], sink, readbacks, event => events.push(event.code));
   await poll.tick();
-  assert.deepEqual(sent, ['tgp-turn-2']);
+  assert.deepEqual(sent, ['tgp-turn-2', 'tgp-turn-4']);
+  assert.deepEqual(work.filter(entry => entry.startsWith('recover')), ['recover tgp-turn-1', 'recover tgp-turn-2']);
+  assert.deepEqual(work.filter(entry => entry.startsWith('close-cli')), ['close-cli tgp-proof-8']);
   await poll.tick();
   await poll.tick();
-  assert.deepEqual(sent, ['tgp-turn-2', 'tgp-turn-1']);
+  assert.deepEqual(sent, ['tgp-turn-2', 'tgp-turn-4', 'tgp-turn-1']);
   assert.ok(events.includes('claimed_hold_alert_undelivered'));
   assert.equal(work.filter(entry => entry === 'recover tgp-turn-1').length, 3);
   assert.equal(work.filter(entry => entry === 'adjust').length, 3);
@@ -298,7 +304,7 @@ void test('#574 reconciler poll: each hold alert reaches the sink once, a failed
   held = [{ ...alert(2), leaseId: 'lease-3', alertId: alert(3).alertId }];
   pending = [...held];
   await poll.tick();
-  assert.deepEqual(sent, ['tgp-turn-2', 'tgp-turn-1', 'tgp-turn-2']);
+  assert.deepEqual(sent, ['tgp-turn-2', 'tgp-turn-4', 'tgp-turn-1', 'tgp-turn-2']);
   assert.throws(() => new ClaimedReconcilePoll(reconciler, [], sink, readbacks, () => undefined), /claimed_reconciler_scopes_required/u);
   await assert.rejects(startPlannerVerifier({ pool: recordingPool().pool, environmentId, scopes: [gogo], providers: {}, forbiddenKeyPaths: [],
     intervalMs: 1_000, signal: AbortSignal.timeout(1_000), report: () => undefined }), /telegram_planner_alert_recipient_required/u);
@@ -317,64 +323,102 @@ void test('#574 poll releases the abort listener after each elapsed interval', a
   assert.deepEqual(listeners, [0, 0, 0, 0]);
 });
 
-// tgp1b-3c.md Q1 at the launcher supervisor's own dispatcher, over a fake database standing in for the 0124 CAS (the first
-// caller per start wins and binds its session; every later caller gets NULL). Two concurrent supervisor requests and a
-// replay after a lost answer spawn the CLI once; the run's receipt and its session-end proof both name that session; the
-// worker seals exactly the observation whose envelope the supervisor recorded. A run with no receipt parks.
-void test('#574 launcher supervisor: one CLI critic session per claimed start, facts bound to it', async t => {
-  const { ClaimedCliDispatch, cliObservation } = await import('../../src/persistence/telegram-planning-trusted.ts');
-  const { productionCriticRoute } = await import('../../src/entry/production-planning.ts');
-  const critic = buildClaimedTurn({ receipt, claims, facts, slot: `critique-${'b'.repeat(64)}`, requestDigest: 'b'.repeat(64),
-    route: productionCriticRoute });
-  assert.equal(critic.invocation.route, 'claude_cli');
-  const sessions: string[] = [];
-  const recorded: { fn: string; args: unknown[] }[] = [];
-  let bound: string | undefined;
-  const pool = { end: () => Promise.resolve(), connect: () => Promise.resolve({ release: () => undefined,
+// tgp1b-3c.md Q1 at the launcher supervisor's own dispatcher, over a stateful fake database standing in for 0124: the
+// first CAS per start binds its session; the launch commits once and never after a recorded end; the receipt needs the
+// launched bound session; the end is per session (same proof replays, another conflicts).
+type CliDb = { bound?: string; launched: boolean; proof?: { proofId: string; session: string; evidence: string };
+  receipt?: { session: string; envelope: string; settlement: string }; fail: Set<string>; calls: string[] };
+function cliDbPool(critic: ClaimedTurn, db: CliDb) {
+  const answer = (row: Record<string, unknown>) => Promise.resolve({ rows: [row], rowCount: 1 });
+  const fail = (fn: string) => { if (db.fail.delete(fn)) throw new Error(`${fn}_db_down`); };
+  return { end: () => Promise.resolve(), connect: () => Promise.resolve({ release: () => undefined,
     query: (statement: string, args: unknown[] = []) => {
-      if (statement.includes('dispatch_claimed_cli_turn')) {
-        if (bound !== undefined || args[2] !== critic.tool.manifestId) return Promise.resolve({ rows: [{ dispatched: null }], rowCount: 1 });
-        bound = String(args[3]);
-        return Promise.resolve({ rows: [{ dispatched: { turnId: critic.turnId, invocation: critic.invocation, leaseId,
-          remainingMs: 60_000, sessionId: bound } }], rowCount: 1 });
-      }
-      for (const fn of ['record_telegram_planning_cli_receipt', 'record_telegram_planning_session_end']) {
-        if (statement.includes(fn)) { recorded.push({ fn, args }); return Promise.resolve({ rows: [{ ok: args[1] === bound || args[2] === bound }], rowCount: 1 }); }
+      for (const fn of ['dispatch_claimed_cli_turn', 'record_telegram_planning_cli_launch', 'record_telegram_planning_cli_receipt',
+        'record_telegram_planning_session_end', 'open_claimed_cli_sessions']) {
+        if (!statement.includes(fn)) continue;
+        db.calls.push(fn);
+        fail(fn);
+        if (fn === 'dispatch_claimed_cli_turn') {
+          if (db.bound !== undefined || args[2] !== critic.tool.manifestId) return answer({ dispatched: null });
+          db.bound = String(args[3]);
+          return answer({ dispatched: { turnId: critic.turnId, invocation: critic.invocation, leaseId, remainingMs: 60_000, sessionId: db.bound } });
+        }
+        if (fn === 'record_telegram_planning_cli_launch') {
+          const ok = args[1] === db.bound && !db.launched && !db.proof;
+          if (ok) db.launched = true;
+          return answer({ ok });
+        }
+        if (fn === 'record_telegram_planning_cli_receipt') {
+          if (args[1] !== db.bound || !db.launched) return answer({ ok: false });
+          db.receipt ??= { session: String(args[1]), envelope: String(args[2]), settlement: String(args[3]) };
+          return answer({ ok: db.receipt.envelope === args[2] });
+        }
+        if (fn === 'record_telegram_planning_session_end') {
+          if (args[2] !== db.bound) throw Object.assign(new Error('telegram_planning_stop_proof_invalid'), { code: '22023' });
+          const proof = { proofId: String(args[1]), session: String(args[2]), evidence: String(args[3]) };
+          if (db.proof && JSON.stringify(db.proof) !== JSON.stringify(proof)) throw Object.assign(new Error('conflict'), { code: '23505' });
+          db.proof = proof;
+          return answer({ ok: true });
+        }
+        return answer({ sessions: db.bound && !db.proof ? [{ turn: critic, leaseId, sessionId: db.bound, launched: db.launched }] : [] });
       }
       return Promise.resolve({ rows: [], rowCount: 0 });
     } }) };
-  const cliReceipt = { raw: { source: 'claude_result' as const, eventId: 'cli-session-event', usage: { input_tokens: 3 } },
-    served: null, providerRequestId: null, completedTurn: true as const };
+}
+function memoryJournal(fail = new Set<string>()) {
+  const records = new Map<string, unknown>();
+  return { records, journal: {
+    write: (record: { sessionId: string }) => { if (fail.delete('write')) return Promise.reject(new Error('journal_disk')); records.set(record.sessionId, record); return Promise.resolve(); },
+    list: () => Promise.resolve([...records.values()]),
+    remove: (sessionId: string) => { records.delete(sessionId); return Promise.resolve(); } } };
+}
+const criticTurn = () => buildClaimedTurn({ receipt, claims, facts, slot: `critique-${'b'.repeat(64)}`, requestDigest: 'b'.repeat(64),
+  route: CLI_CRITIC_ROUTE });
+const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const sessionReceipt = (critic: ClaimedTurn, sessionId: string, served: unknown = critic.invocation.requested) => ({
+  raw: { source: 'claude_result' as const, eventId: sessionId, usage: { input_tokens: 3 } },
+  served: served as ClaimedTurn['invocation']['requested'], servedSource: 'provider_reported' as const, providerRequestId: null,
+  completedTurn: true as const });
+
+void test('#574 launcher supervisor: one CLI critic session per claimed start, facts bound to it', async t => {
+  const { ClaimedCliDispatch, cliObservation } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const critic = criticTurn();
+  assert.equal(critic.invocation.route, 'claude_cli');
+  const db: CliDb = { launched: false, fail: new Set(), calls: [] };
+  const pool = cliDbPool(critic, db);
+  const sessions: string[] = [];
   let gate!: () => void;
   const opened = new Promise<void>(resolve => { gate = resolve; });
   let n = 0;
+  const { journal, records } = memoryJournal();
   const supervisor = new ClaimedCliDispatch(pool, environmentId, critic.tool.manifestId, async ({ sessionId }) => {
     sessions.push(sessionId);
     await opened;
-    return { receipt: cliReceipt, output: { findings: [] } };
-  }, () => 'tgp-session-' + String(++n).padStart(32, '0'));
+    return { receipt: sessionReceipt(critic, sessionId), output: { findings: [] } };
+  }, journal, () => uuid(++n));
   const first = supervisor.dispatch(critic, leaseId, 'Critique this plan');
   const second = supervisor.dispatch(critic, leaseId, 'Critique this plan');
   assert.deepEqual(await second, { kind: 'refused' });
   gate();
   const won = await first;
-  // Replay after a lost answer: the start is dispatched, nothing spawns again.
   assert.deepEqual(await supervisor.dispatch(critic, leaseId, 'Critique this plan'), { kind: 'refused' });
-  assert.deepEqual(sessions, ['tgp-session-' + '1'.padStart(32, '0')]);
+  assert.deepEqual(sessions, [uuid(1)]);
   assert.equal(won.kind, 'answered');
   assert.ok(won.kind === 'answered' && won.result.ok && won.result.billedMicros === 0);
-  assert.deepEqual(recorded.map(({ fn, args }) => [fn, args[1] === bound || args[2] === bound]),
-    [['record_telegram_planning_cli_receipt', true], ['record_telegram_planning_session_end', true]]);
-  assert.equal(recorded[0]!.args[2], cliObservation(cliReceipt, { findings: [] }).envelope);
-  const settlementBody = JSON.parse(String(recorded[0]!.args[3])) as { providerRequestId: unknown; outcome: string };
-  assert.deepEqual([settlementBody.providerRequestId, settlementBody.outcome], [null, 'succeeded']);
-  // The supervisor dispatches CLI critic turns under its own launcher pin only: never the planner's API turn.
+  // Launch before the spawn, then receipt and end of exactly that session; the exit record is gone once both are stored.
+  assert.deepEqual(db.calls.filter(call => call !== 'dispatch_claimed_cli_turn'),
+    ['record_telegram_planning_cli_launch', 'record_telegram_planning_cli_receipt', 'record_telegram_planning_session_end']);
+  assert.deepEqual([db.receipt?.session, db.proof?.session], [uuid(1), uuid(1)]);
+  assert.equal(db.receipt?.envelope, cliObservation(sessionReceipt(critic, uuid(1)), { findings: [] }).envelope);
+  const facts = JSON.parse(String(db.receipt?.settlement)) as { providerRequestId: unknown; outcome: string };
+  assert.deepEqual([facts.providerRequestId, facts.outcome], [null, 'succeeded']);
+  assert.equal(records.size, 0);
   await assert.rejects(supervisor.dispatch(turn, leaseId, 'Plan this objective'), /claimed_turn_binding/u);
-  await assert.rejects(new ClaimedCliDispatch(pool, environmentId, 'reasoning-launcher-openrouter', () => Promise.reject(new Error('spawned')))
+  await assert.rejects(new ClaimedCliDispatch(pool, environmentId, 'reasoning-launcher-openrouter', () => Promise.reject(new Error('spawned')), journal)
     .dispatch(critic, leaseId, 'Critique this plan'), /claimed_turn_binding/u);
-  // The same supervisor behind the adapter's mTLS wire: a challenger turn crosses it; two concurrent requests and a replay
-  // after the winner's lost ACK spawn one session.
-  bound = undefined; recorded.length = 0; sessions.length = 0;
+
+  // The same supervisor behind the adapter's mTLS wire: two concurrent requests and a replay after the winner's lost ACK.
+  const wireDb: CliDb = { launched: false, fail: new Set(), calls: [] };
   const directory = mkdtempSync(join(tmpdir(), 'cli-supervisor-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const certs = brokerFixtureCertificates(directory);
@@ -382,9 +426,10 @@ void test('#574 launcher supervisor: one CLI critic session per claimed start, f
   let release!: () => void;
   const hold = new Promise<void>(resolve => { release = resolve; });
   const runs: Promise<unknown>[] = [];
-  const wired = new ClaimedCliDispatch(pool, environmentId, critic.tool.manifestId, async ({ sessionId }) => {
-    sessions.push(sessionId); await hold; return { receipt: cliReceipt, output: { findings: [] } };
-  });
+  const wiredSessions: string[] = [];
+  const wired = new ClaimedCliDispatch(cliDbPool(critic, wireDb), environmentId, critic.tool.manifestId, async ({ sessionId }) => {
+    wiredSessions.push(sessionId); await hold; return { receipt: sessionReceipt(critic, sessionId), output: { findings: [] } };
+  }, memoryJournal().journal, () => uuid(++n));
   const server = await listenPlannerAdapter({ ...certs.trust, ...certs.broker, workerUri, path }, {
     dispatch: (claimed: ClaimedTurn, lease: string, prompt: string) => { const run = wired.dispatch(claimed, lease, prompt); runs.push(run.catch(() => 0)); return run; } });
   t.after(() => server.close());
@@ -394,40 +439,141 @@ void test('#574 launcher supervisor: one CLI critic session per claimed start, f
     .then(value => ({ index, value }), (error: unknown) => ({ index, value: error })));
   const loser = await Promise.race(replies);
   assert.deepEqual(loser.value, { kind: 'refused' });
-  for (let waited = 0; sessions.length === 0 && waited < 5_000; waited += 10) await new Promise(resolve => setTimeout(resolve, 10));
+  for (let waited = 0; wiredSessions.length === 0 && waited < 5_000; waited += 10) await new Promise(resolve => setTimeout(resolve, 10));
   aborts[1 - loser.index]!.abort();
   assert.ok((await replies[1 - loser.index]!).value instanceof Error);
   release();
   await Promise.all(runs);
   assert.deepEqual(await client(critic, leaseId, 'Critique this plan', AbortSignal.timeout(10_000)), { kind: 'refused' });
-  assert.equal(sessions.length, 1);
-  assert.deepEqual(recorded.map(({ fn }) => fn), ['record_telegram_planning_cli_receipt', 'record_telegram_planning_session_end']);
-
-  // A session that ended with no receipt (the child died): no receipt recorded, its end still proven, the worker parks.
-  bound = undefined; recorded.length = 0;
-  const died = new ClaimedCliDispatch(pool, environmentId, critic.tool.manifestId, () => Promise.reject(new Error('exit 137')));
-  assert.deepEqual(await died.dispatch(critic, leaseId, 'Critique this plan'), { kind: 'parked' });
-  assert.deepEqual(recorded.map(({ fn }) => fn), ['record_telegram_planning_session_end']);
+  assert.equal(wiredSessions.length, 1);
+  assert.deepEqual([wireDb.receipt?.session, wireDb.proof?.session], [wiredSessions[0], wiredSessions[0]]);
 });
 
-// The worker's critic turn: the CLI dispatch result is sealed with no billed amount (0 micros reserved), parked stays parked.
-void test('#574 claimed critique: worker seals the supervisor answer, never bills, parks on a lost session', async () => {
+// F-02: the supervisor accepts output only from the bound session, served by the pinned model as the provider reported it.
+void test('#574 launcher supervisor: another session or an unpinned model is never accepted as the critique', async () => {
+  const { ClaimedCliDispatch } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const critic = criticTurn();
+  // A Claude result naming session B for bound session A: no receipt, the end of A is proven, the worker parks.
+  const foreign: CliDb = { launched: false, fail: new Set(), calls: [] };
+  assert.deepEqual(await new ClaimedCliDispatch(cliDbPool(critic, foreign), environmentId, critic.tool.manifestId,
+    () => Promise.resolve({ receipt: sessionReceipt(critic, uuid(99)), output: { findings: [] } }), memoryJournal().journal, () => uuid(1))
+    .dispatch(critic, leaseId, 'Critique this plan'), { kind: 'parked' });
+  assert.equal(foreign.receipt, undefined);
+  assert.equal(foreign.proof?.session, uuid(1));
+  // Session A on another model: recorded as failed, no output.
+  const rerouted: CliDb = { launched: false, fail: new Set(), calls: [] };
+  const answer = await new ClaimedCliDispatch(cliDbPool(critic, rerouted), environmentId, critic.tool.manifestId,
+    ({ sessionId }) => Promise.resolve({ receipt: sessionReceipt(critic, sessionId, { provider: 'claude', family: 'claude', model: 'claude-haiku-5-5' }),
+      output: { findings: [] } }), memoryJournal().journal, () => uuid(2)).dispatch(critic, leaseId, 'Critique this plan');
+  assert.ok(answer.kind === 'answered' && !answer.result.ok && answer.result.code === 'planner_model_mismatch');
+  const facts = JSON.parse(rerouted.receipt!.settlement) as { outcome: string };
+  assert.equal(facts.outcome, 'failed');
+  // A child that died with no output: no receipt, its end proven, parked.
+  const died: CliDb = { launched: false, fail: new Set(), calls: [] };
+  assert.deepEqual(await new ClaimedCliDispatch(cliDbPool(critic, died), environmentId, critic.tool.manifestId,
+    () => Promise.reject(new Error('exit 137')), memoryJournal().journal, () => uuid(3)).dispatch(critic, leaseId, 'Critique this plan'),
+  { kind: 'parked' });
+  assert.deepEqual([died.receipt, died.proof?.session], [undefined, uuid(3)]);
+});
+
+// F-05: restart-safe recovery keyed to the CAS-bound session. A DB failure after the child exited is replayed from the
+// exit record; a crash before the launch committed is proven never launched (and can no longer launch); a launched
+// session with no exit record stays held (reported, nothing recorded, never respawned).
+void test('#574 launcher supervisor: recovery after restart resolves only first-hand facts', async () => {
+  const { ClaimedCliDispatch } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const critic = criticTurn();
+  const spawnOk = ({ sessionId }: { sessionId: string }) => Promise.resolve({ receipt: sessionReceipt(critic, sessionId), output: { findings: [] } });
+  const noSpawn = () => Promise.reject(new Error('respawned'));
+  // (a) The DB fails on the end after the receipt: the exit record survives; the restart replays both, idempotently.
+  const a: CliDb = { launched: false, fail: new Set(['record_telegram_planning_session_end']), calls: [] };
+  const ja = memoryJournal();
+  await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, a), environmentId, critic.tool.manifestId, spawnOk, ja.journal, () => uuid(1))
+    .dispatch(critic, leaseId, 'Critique this plan'), /session_end_db_down/u);
+  assert.equal(ja.records.size, 1);
+  assert.equal(a.calls.includes('record_telegram_planning_cli_receipt'), true);
+  assert.equal(JSON.stringify(a.proof), undefined);
+  const events: string[] = [];
+  await new ClaimedCliDispatch(cliDbPool(critic, a), environmentId, critic.tool.manifestId, noSpawn, ja.journal, () => uuid(9),
+    event => events.push(event.code)).recover([gogo]);
+  assert.deepEqual([a.receipt?.session, a.proof?.session, ja.records.size], [uuid(1), uuid(1), 0]);
+  assert.deepEqual(events, ['claimed_cli_session_recovered']);
+  // (b) A crash between the CAS and the launch: never launched, proven ended; a late launch of that session is refused.
+  const b: CliDb = { launched: false, fail: new Set(['record_telegram_planning_cli_launch']), calls: [] };
+  await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, b), environmentId, critic.tool.manifestId, noSpawn, memoryJournal().journal, () => uuid(2))
+    .dispatch(critic, leaseId, 'Critique this plan'), /cli_launch_db_down/u);
+  events.length = 0;
+  await new ClaimedCliDispatch(cliDbPool(critic, b), environmentId, critic.tool.manifestId, noSpawn, memoryJournal().journal, () => uuid(9),
+    event => events.push(event.code)).recover([gogo]);
+  assert.deepEqual([b.launched, b.proof?.session, events], [false, uuid(2), ['claimed_cli_session_never_launched']]);
+  // (c) Launched, then the exit record could not be written: ambiguous. Nothing is recorded or respawned.
+  const c: CliDb = { launched: false, fail: new Set(), calls: [] };
+  await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, c), environmentId, critic.tool.manifestId, spawnOk, memoryJournal(new Set(['write'])).journal,
+    () => uuid(3)).dispatch(critic, leaseId, 'Critique this plan'), /journal_disk/u);
+  events.length = 0;
+  await new ClaimedCliDispatch(cliDbPool(critic, c), environmentId, critic.tool.manifestId, noSpawn, memoryJournal().journal, () => uuid(9),
+    event => events.push(event.code)).recover([gogo]);
+  assert.deepEqual([c.launched, c.receipt, c.proof, events], [true, undefined, undefined, ['claimed_cli_session_ambiguous']]);
+});
+
+// F-01: the worker's critic turn completes on its own path through runClaimedCritique: sealed answer, verified
+// settlement on the pinned critic, the review returned (never the planner's author); a replay returns the same review.
+void test('#574 claimed critique: completes through runClaimedCritique, replays from storage, never authors', async () => {
   const { runClaimedCritique } = await import('../../src/reasoning/claimed-planning.ts');
-  const { productionCriticRoute } = await import('../../src/entry/production-planning.ts');
-  const critic = buildClaimedTurn({ receipt, claims, facts, slot: `critique-${'b'.repeat(64)}`, requestDigest: 'b'.repeat(64),
-    route: productionCriticRoute });
+  const { settlement } = await import('../../src/reasoning/receipt.ts');
+  const critic = criticTurn();
+  const cliReceipt = sessionReceipt(critic, uuid(1));
+  const output = { findings: [{ note: 'Kiểm tra giờ mở cửa' }] };
+  const settledWith = (usage: ReturnType<typeof settlement>, value: unknown = output) => ({ usage, output: value as never,
+    outputDigest: canonicalDigest(value), observationDigest: 'a'.repeat(64), author: undefined });
+  let stored: ReturnType<typeof settledWith> | undefined;
   const observed: unknown[] = [];
-  const ports = (outcome: ClaimedDispatchOutcome) => ({
+  let dispatches = 0;
+  let authored = 0;
+  const ports = (outcome: ClaimedDispatchOutcome, onObserve = settlement(critic.invocation, cliReceipt, true)) => ({
     start: () => Promise.resolve({ leaseId, deadline: performance.now() + 60_000 }) as never,
-    store: { observe: (value: unknown) => { observed.push(value); return Promise.resolve(); },
-      settle: () => Promise.resolve(undefined), author: () => Promise.reject(new Error('unreachable')) } as never,
-    dispatch: () => Promise.resolve(outcome) });
-  const input = { turn: critic, route: productionCriticRoute, signal: new AbortController().signal } as never;
+    store: { observe: (value: unknown) => { observed.push(value); stored = settledWith(onObserve); return Promise.resolve(); },
+      settle: () => Promise.resolve(stored), author: () => { authored += 1; return Promise.reject(new Error('claimed_planning_author_unavailable')); } } as never,
+    dispatch: () => { dispatches += 1; return Promise.resolve(outcome); } });
+  const input = { turn: critic, route: CLI_CRITIC_ROUTE, signal: new AbortController().signal } as never;
+  const answered: ClaimedDispatchOutcome = { kind: 'answered', result: { ok: true, receipt: cliReceipt, proposal: output, billedMicros: 0 } };
+  const done = await runClaimedCritique(input, ports(answered), 'Critique this plan');
+  assert.equal(done.kind, 'critiqued');
+  assert.ok(done.kind === 'critiqued' && canonicalDigest(done.review) === canonicalDigest(output));
+  assert.deepEqual(observed, [{ output, receipt: cliReceipt }]);
+  const replay = await runClaimedCritique(input, ports(answered), 'Critique this plan');
+  assert.deepEqual(replay, done);
+  assert.deepEqual([dispatches, authored], [1, 0]);
+  // A settlement served by another model, or a failure, completes as failed.
+  stored = undefined;
+  const wrongModel = settlement(critic.invocation, { ...cliReceipt, served: { provider: 'claude', family: 'claude', model: 'claude-haiku-5-5' } }, true);
+  assert.equal((await runClaimedCritique(input, ports(answered, wrongModel), 'Critique this plan')).kind, 'failed');
+  stored = undefined;
+  observed.length = 0;
   await assert.rejects(runClaimedCritique(input, ports({ kind: 'parked' }), 'Critique this plan'), /claimed_planning_reconciliation_required/u);
   assert.equal(observed.length, 0);
-  await assert.rejects(runClaimedCritique(input, ports({ kind: 'answered', result: { ok: true, receipt: lost, proposal: { findings: [] },
-    billedMicros: 5 } }), 'Critique this plan'), /claimed_planning_reconciliation_required/u);
-  assert.deepEqual(observed, [{ output: { findings: [] }, receipt: lost }]);
   await assert.rejects(runClaimedCritique({ turn, route: productionPlannerRoute, signal: new AbortController().signal } as never,
     ports({ kind: 'parked' }), 'x'), /claimed_turn_binding/u);
+});
+
+// F-05: the supervisor's exit records on its own disk: atomic per-session files, mode 0600 in a 0700 directory, listed
+// for replay (an unreadable file is listed raw, so recovery reports it), removed once the session's end is recorded.
+void test('#574 launcher supervisor: file exit records survive a restart and are removed after the end', async t => {
+  const { fileCliJournal } = await import('../../deploy/g5/host/g5-cli-supervisor.ts');
+  const { statSync, writeFileSync, readdirSync } = await import('node:fs');
+  const directory = join(mkdtempSync(join(tmpdir(), 'cli-journal-')), 'exits');
+  t.after(() => rmSync(join(directory, '..'), { recursive: true, force: true }));
+  const record = { version: 1 as const, turn: criticTurn(), leaseId, sessionId: uuid(7), run: null, exitedAt: '2026-12-26T00:00:00.000Z' };
+  const first = await fileCliJournal(directory);
+  await first.write(record);
+  assert.equal(statSync(directory).mode & 0o777, 0o700);
+  assert.equal(statSync(join(directory, `${uuid(7)}.json`)).mode & 0o777, 0o600);
+  writeFileSync(join(directory, `${uuid(8)}.json`), '{torn');
+  writeFileSync(join(directory, 'notes.txt'), 'ignored');
+  const reopened = await fileCliJournal(directory);
+  assert.deepEqual(await reopened.list(), [JSON.parse(JSON.stringify(record)), '{torn']);
+  await reopened.remove(uuid(7));
+  await reopened.remove(uuid(8));
+  assert.deepEqual(readdirSync(directory).sort(), ['notes.txt']);
+  await assert.rejects(reopened.write({ ...record, sessionId: '../escape' }), /invalid|session/iu);
+  await assert.rejects(reopened.remove('../escape'), /claimed_cli_session_invalid/u);
 });

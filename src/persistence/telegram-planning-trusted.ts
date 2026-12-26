@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { CliReceipt, hasTerminalReceipt, settlement } from '../reasoning/receipt.ts';
 import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
@@ -183,7 +184,12 @@ export type ProviderCorrelationReadback = (query: ProviderCorrelationQuery, sign
 export const ClaimedHoldAlert = z.strictObject({ alertId: digest, turnId: id, invocationId: id, leaseId: id, billingAccountId: id,
   microsHeld: z.int().nonnegative(), startedAt: z.iso.datetime(), raisedAt: z.iso.datetime(), ageMs: z.int().nonnegative() });
 export type ClaimedHoldAlert = z.infer<typeof ClaimedHoldAlert>;
-export type ClaimedHoldAlertSink = (alert: ClaimedHoldAlert) => Promise<void>;
+// The recipient deduplicates by stable ID and returns that ID after accepting delivery.
+export type ClaimedHoldAlertSink = (alert: ClaimedHoldAlert) => Promise<string>;
+
+async function deliverAlert(alert: ClaimedHoldAlert, sink: ClaimedHoldAlertSink) {
+  if (await sink(alert) !== alert.alertId) return deny('claimed_hold_alert_unacknowledged');
+}
 const HeldRow = ClaimedHoldAlert.omit({ alertId: true });
 
 export const ClaimedQueueRow = z.strictObject({ step: z.enum(['stop', 'adjust']), turnId: id, invocationId: id, leaseId: id,
@@ -214,14 +220,32 @@ export class ClaimedReconciler {
   async holdAlerts(scope: Scope): Promise<ClaimedHoldAlert[]> {
     const rows: unknown = await provisionScope(this.pool, 'v2_planner_verifier', scope, this.environmentId, async sql => (await sql.query(
       'SELECT v2.raise_claimed_hold_alerts() AS alerts')).rows[0]?.alerts);
+    return this.parseAlerts(rows);
+  }
+
+  private parseAlerts(rows: unknown) {
     return z.array(HeldRow).parse(rows).map(row => ({ ...row,
       alertId: canonicalDigest(['tgp-hold-alert-v1', row.turnId, row.leaseId]) }));
   }
 
-  // Sends every held start's alert to the sink (the recipient is the Owner's decision); returns how many were sent.
+  async pendingAlerts(scope: Scope) {
+    return this.parseAlerts(await provisionScope(this.pool, 'v2_planner_verifier', scope, this.environmentId, async sql =>
+      (await sql.query('SELECT v2.pending_claimed_hold_alerts() AS alerts')).rows[0]?.alerts));
+  }
+
+  async acknowledge(scope: Scope, alert: ClaimedHoldAlert): Promise<void> {
+    const ok: unknown = await provisionScope(this.pool, 'v2_planner_verifier', scope, this.environmentId, async sql =>
+      (await sql.query('SELECT v2.ack_claimed_hold_alert($1,$2) AS ok', [alert.turnId, alert.alertId])).rows[0]?.ok);
+    if (ok !== true) return deny('claimed_hold_alert_unacknowledged');
+  }
+
   async alertHeld(scope: Scope, sink: ClaimedHoldAlertSink) {
-    const alerts = await this.holdAlerts(scope);
-    for (const alert of alerts) await sink(alert);
+    await this.holdAlerts(scope);
+    const alerts = await this.pendingAlerts(scope);
+    for (const alert of alerts) {
+      await deliverAlert(alert, sink);
+      await this.acknowledge(scope, alert);
+    }
     return alerts.length;
   }
 
@@ -268,12 +292,12 @@ export class ClaimedReconciler {
     });
   }
 
-  // tgp1b-3c-review Q4: a lost settlement (cost unknown) gets one adjustment once the bill of its bound generation is
-  // read back with authenticated evidence; the settlement itself is kept. The same evidence replays; another conflicts.
+  // Each authenticated billing revision adjusts the running total to its reported amount.
   async adjustFromReadback(scope: Scope, row: ClaimedQueueRow, readback: ProviderRequestReadback, timeoutMs = 15_000) {
     const item = ClaimedQueueRow.parse(row);
     const read = await readback(item.providerRequestId, AbortSignal.timeout(timeoutMs));
     if (read.kind !== 'terminal' || !read.billing || read.billedUsd === undefined) return null;
+    if (CliReceipt.parse(read.receipt).providerRequestId !== item.providerRequestId) return deny('claimed_planning_adjustment_refused');
     const billing = { providerRequestId: item.providerRequestId, amount: usdDecimal(read.billedUsd),
       billingPeriod: z.string().regex(/^[0-9]{4}-(0[1-9]|1[0-2])$/u).parse(read.billing.billingPeriod),
       evidence: EvidenceRefSchema.parse(read.billing.evidence) };
@@ -303,23 +327,19 @@ export type ClaimedPollEvent = Readonly<{ code: string; turnId?: string }>;
 export type ClaimedPollReadbacks = Readonly<{ correlation: ProviderCorrelationReadback; generation: ProviderRequestReadback }>;
 
 export class ClaimedReconcilePoll {
-  readonly #delivered = new Set<string>();
-  constructor(private readonly reconciler: Pick<ClaimedReconciler, 'holdAlerts' | 'recoverHeld' | 'queue' | 'closeFromReadback'
+  constructor(private readonly reconciler: Pick<ClaimedReconciler, 'holdAlerts' | 'pendingAlerts' | 'acknowledge' | 'recoverHeld' | 'queue' | 'closeFromReadback'
     | 'adjustFromReadback'>, private readonly scopes: readonly Scope[], private readonly sink: ClaimedHoldAlertSink,
   private readonly readbacks: ClaimedPollReadbacks, private readonly report: (event: ClaimedPollEvent) => void) {
     if (scopes.length === 0) throw new Error('claimed_reconciler_scopes_required');
   }
 
   async tick() {
-    const listed = new Set<string>();
     for (const scope of this.scopes) {
       const alerts = await this.reconciler.holdAlerts(scope);
-      for (const alert of alerts) {
-        listed.add(alert.alertId);
-        if (this.#delivered.has(alert.alertId)) continue;
+      for (const alert of await this.reconciler.pendingAlerts(scope)) {
         try {
-          await this.sink(alert);
-          this.#delivered.add(alert.alertId);
+          await deliverAlert(alert, this.sink);
+          await this.reconciler.acknowledge(scope, alert);
         } catch { this.report({ code: 'claimed_hold_alert_undelivered', turnId: alert.turnId }); }
       }
       for (const alert of alerts) {
@@ -332,8 +352,6 @@ export class ClaimedReconcilePoll {
         await work.catch(() => this.report({ code: `claimed_planning_${row.step}_unresolved`, turnId: row.turnId }));
       }
     }
-    // A cleared alert is forgotten; it is raised again (and delivered again) only if its start is held again.
-    for (const alertId of this.#delivered) if (!listed.has(alertId)) this.#delivered.delete(alertId);
   }
 }
 
@@ -341,9 +359,7 @@ export async function pollClaimedReconciliation(poll: Pick<ClaimedReconcilePoll,
   report: (event: ClaimedPollEvent) => void) {
   while (!signal.aborted) {
     await poll.tick().catch(() => report({ code: 'claimed_reconciler_tick_failed' }));
-    await new Promise<void>(resolve => {
-      const timer = setTimeout(resolve, intervalMs);
-      signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
-    });
+    try { await delay(intervalMs, undefined, { signal }); }
+    catch (error) { if (!signal.aborted) throw error; }
   }
 }

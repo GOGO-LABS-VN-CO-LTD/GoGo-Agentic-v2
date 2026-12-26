@@ -239,10 +239,15 @@ export async function startF05Temporal(t: TestContext, stack: F05Stack, chain: F
     };
     await writeFile(file, JSON.stringify(workerConfig), { mode: 0o600 });
     const child = forkChild(t, './brain-f05-worker.ts', { ...process.env, F05_WORKER_CONFIG: file }, identity);
-    await waitLabel(`${identity} reasoning poller`, pollerReadyMs, async () => {
-      if (!child.alive()) assert.fail(`${identity} exited before polling. ${child.stderr()}`);
-      return (await reasoningPollers()).includes(identity) ? true : undefined;
-    });
+    try {
+      await waitLabel(`${identity} reasoning poller`, pollerReadyMs, async () => {
+        if (!child.alive()) assert.fail(`${identity} exited before polling. ${child.stderr()}`);
+        return (await reasoningPollers()).includes(identity) ? true : undefined;
+      });
+    } catch (error) {
+      await child.kill();
+      throw new Error(`${identity}: ${error instanceof Error ? error.message : String(error)}. ${child.stderr()}`, { cause: error });
+    }
     return { ...child, identity, killedByCase: false, release: goalId => { child.child.send({ kind: 'release', goalId } satisfies F05WorkerCommand); } };
   }
 
@@ -260,9 +265,22 @@ export async function startF05Temporal(t: TestContext, stack: F05Stack, chain: F
    * One execution: a fresh eligible Goal for `reader`, its frozen partition over the seed, a reasoning worker A, the
    * qualification Workflow started on the control queue. Returns handles for the case to observe and drive.
    */
+  // Every worker polls the one production reasoning queue, so a failed setup must leave no poller or window behind.
+  let setup: { workers: Worker[]; window?: string } = { workers: [] };
   async function execution(label: string, options: Readonly<{ reader: D2Reader; mode: Mode; deadlineMs: number; hold?: boolean }>) {
     assert.equal(open, undefined, `one real-Temporal execution at a time (${open ?? ''} still open)`);
     open = label;
+    setup = { workers: [] };
+    try {
+      return await prepare(label, options);
+    } catch (error) {
+      await Promise.all(setup.workers.map(running => running.kill()));
+      if (setup.window) await closeWindow(admin, gogo, setup.window).catch(() => undefined);
+      open = undefined;
+      throw error;
+    }
+  }
+  async function prepare(label: string, options: Readonly<{ reader: D2Reader; mode: Mode; deadlineMs: number; hold?: boolean }>) {
     const goalId = 'f05-t-' + label;
     const path: GoalPath = { scope: gogo, goalId };
     const goal = workflowKey(environmentId, path);
@@ -290,21 +308,30 @@ export async function startF05Temporal(t: TestContext, stack: F05Stack, chain: F
         search: { text: query, mode: options.mode, limit: 1 }, refs: [seedEvidence] });
     }));
     await openWindow(admin, gogo, window, 'g3');
+    setup.window = window;
     const observations = join(directory, label + '.jsonl');
     await writeFile(observations, '', { mode: 0o600 });
     const workerOptions = { goalId, reader: options.reader, keyId: fixture.artifact.keyId, window, observations,
       deadlineMs: options.deadlineMs, hold: options.hold === true };
     const a = await startWorker('f05-a-' + label, workerOptions);
+    setup.workers.push(a);
     const anchor = fixture.anchor();
     const turn = { trigger: anchor.cursor, generation: 1, incidentId: randomUUID() };
     ingressEvents = [];
     chain.resetFrame();
     const workflowId = opaqueWorkflowId(goal);
     const input: F05TurnInput = { taskQueue: queues.reasoning, anchor: { ref: anchor.ref, cursor: anchor.cursor }, turn };
-    const startedAt = Date.now();
-    const handle = await client.workflow.start('f05ReasoningTurn', {
-      taskQueue: f05ControlQueue, workflowId, args: [input] });
-    const runId = handle.firstExecutionRunId;
+    // Started by the case (`start`), once its barriers are in place; the handle follows the Workflow ID.
+    const handle = client.workflow.getHandle(workflowId);
+    let runId = '';
+    let startedAt = 0;
+    const start = async () => {
+      assert.equal(runId, '', `${label}: started once`);
+      startedAt = Date.now();
+      const started = await client.workflow.start('f05ReasoningTurn', { taskQueue: f05ControlQueue, workflowId, args: [input] });
+      runId = started.firstExecutionRunId;
+      return runId;
+    };
     const workers: Worker[] = [a];
     const ingressLog = ingressEvents;
     const sealedBody = searchBodyBytes({ datasetIds: [seed.datasetId], searchType: options.mode, queryText: query, topK: 1 });
@@ -400,7 +427,7 @@ export async function startF05Temporal(t: TestContext, stack: F05Stack, chain: F
         open = undefined;
       }
     };
-    return { label, goalId, path, workflowId, runId, handle, startedAt, sealedBody, fixture, workers, ingress: ingressLog,
+    return { label, goalId, path, workflowId, start, get runId() { return runId; }, get startedAt() { return startedAt; }, handle, sealedBody, fixture, workers, ingress: ingressLog,
       events, waitEvent, describe, heartbeatAdvances, settled, history, records, tickets, segments, checkpoint, decisionsSince, close,
       a, release: (worker: Worker = a) => worker.release(goalId),
       async kill(worker: Worker) { worker.killedByCase = true; return worker.kill(); },

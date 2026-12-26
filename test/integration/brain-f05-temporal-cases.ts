@@ -38,6 +38,12 @@ export type F05TemporalDeps = Readonly<{
 
 const reconciliation = `failed:${REASONING_RECONCILIATION_REQUIRED}:non-retryable`;
 const deadlineFor = (source: 'ticket' | 'jwt') => source === 'ticket' ? 25_000 : 110_000;
+/**
+ * The first barrier arrival of a worker cell spans the Workflow start, the Activity task delivery and the production
+ * prepare/claim/mint before the dispatch reaches the receiver or gate; later arrivals keep barrierArrivalMs. A new
+ * fixture bound (no suite, slot or job timeout changes); the locks are taken only after the worker polls.
+ */
+const firstArrivalMs = 30_000;
 
 export async function registerF05TemporalCases(t: TestContext, deps: F05TemporalDeps) {
   const { stack, admin, barrierPool, query, measured, ledgerRow, arrivedLine } = deps;
@@ -77,7 +83,8 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
     await first.lock('brain_receiver_reservations', 'SHARE');
     return {
       async arrived() {
-        t.diagnostic(arrivedLine(label + '/R', await first.arrived({ user: receiverLogin, statement: 'reserve_brain_receiver' })));
+        t.diagnostic(arrivedLine(label + '/R', await first.arrived({ user: receiverLogin, statement: 'reserve_brain_receiver' },
+          first.pid, firstArrivalMs)));
         const second = await LockHold.begin(admin, label + '/after-R');
         holds.push(second);
         void second.lock('brain_receiver_reservations', 'ACCESS EXCLUSIVE');
@@ -114,6 +121,7 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
       try {
         const cell = await measured(built, async () => {
           execution = await run.execution(label, { reader: deps.readers.r5, mode, deadlineMs: deadlineFor(source), hold: true });
+          await execution.start();
           // Bounded barrier: parked before the final reauthorization; attempt 1 heartbeats on the server meanwhile.
           await execution.waitEvent('parked before the final reauthorization', event => event.ev === 'hold-arrived');
           const heartbeat = await execution.heartbeatAdvances(execution.a.identity);
@@ -183,8 +191,9 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
       const holds: LockHold[] = [];
       try {
         const cell = await measured(built, () => withHolds(holds, async () => {
-          const hold = await atMintWindow(holds, label, built);
           execution = await run.execution(label, { reader: deps.readers.r5, mode: 'CHUNKS', deadlineMs: 25_000 });
+          const hold = await atMintWindow(holds, label, built);
+          await execution.start();
           const { second } = await hold.arrived();
           const heartbeat = await execution.heartbeatAdvances(execution.a.identity);
           const requestedAt = Date.now();
@@ -222,6 +231,7 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
       try {
         const cell = await measured(built, async () => {
           execution = await run.execution(label, { reader: deps.readers.r5, mode: 'CHUNKS', deadlineMs: 110_000, hold: true });
+          await execution.start();
           await execution.waitEvent('parked before the final reauthorization', event => event.ev === 'hold-arrived');
           const heartbeat = await execution.heartbeatAdvances(execution.a.identity);
           const requestedAt = Date.now();
@@ -266,8 +276,9 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
     const holds: LockHold[] = [];
     try {
       const cell = await measured(built, () => withHolds(holds, async () => {
-        const hold = await atMintWindow(holds, label, built);
         execution = await run.execution(label, { reader: deps.readers.r5, mode: 'CHUNKS', deadlineMs: 25_000 });
+        const hold = await atMintWindow(holds, label, built);
+        await execution.start();
         const { second } = await hold.arrived();
         await built.restartReceiver();
         await second.release();
@@ -299,11 +310,12 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
     const holds: LockHold[] = [];
     try {
       const cell = await measured(built, () => withHolds(holds, async () => {
+        execution = await run.execution(label, { reader: deps.readers.r5, mode: 'CHUNKS', deadlineMs: 25_000 });
         const hold = await LockHold.begin(barrierPool, label + '/C');
         holds.push(hold);
         await hold.lock('brain_execution_receipts', 'SHARE');
-        execution = await run.execution(label, { reader: deps.readers.r5, mode: 'CHUNKS', deadlineMs: 25_000 });
-        const atC = await hold.arrived({ application: gateApplication, statement: 'check_brain_execution' });
+        await execution.start();
+        const atC = await hold.arrived({ application: gateApplication, statement: 'check_brain_execution' }, hold.pid, firstArrivalMs);
         t.diagnostic(arrivedLine(label + '/C', atC));
         const terminated = await hold.query('SELECT pg_terminate_backend($1) AS done', [atC.pid]);
         assert.equal(terminated.rows[0]?.done, true, `${label}: gate session terminated`);
@@ -340,11 +352,13 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
     const holds: LockHold[] = [];
     try {
       const cell = await measured(built, () => withHolds(holds, async () => {
+        execution = await run.execution(label, { reader: deps.readers.r5, mode: 'CHUNKS', deadlineMs: 25_000 });
         const first = await LockHold.begin(barrierPool, label + '/C');
         holds.push(first);
         await first.lock('brain_execution_receipts', 'SHARE');
-        execution = await run.execution(label, { reader: deps.readers.r5, mode: 'CHUNKS', deadlineMs: 25_000 });
-        t.diagnostic(arrivedLine(label + '/C', await first.arrived({ application: gateApplication, statement: 'check_brain_execution' })));
+        await execution.start();
+        t.diagnostic(arrivedLine(label + '/C', await first.arrived({ application: gateApplication, statement: 'check_brain_execution' },
+          first.pid, firstArrivalMs)));
         const second = await LockHold.begin(admin, label + '/E');
         holds.push(second);
         void second.lock('brain_execution_receipts', 'SHARE ROW EXCLUSIVE');
@@ -414,6 +428,7 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
     try {
       const cell = await measured(built, async () => {
         execution = await run.execution(label, { reader: deps.readers.r5, mode: 'CHUNKS', deadlineMs: 25_000 });
+        await execution.start();
         return { settled: await execution.settled() };
       });
       assert.ok(execution);
@@ -452,8 +467,9 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
     try {
       let revokedAt = 0;
       const cell = await measured(built, () => withHolds(holds, async () => {
-        const hold = await atMintWindow(holds, label, built);
         execution = await run.execution(label, { reader: deps.readers.r6, mode: 'CHUNKS', deadlineMs: 25_000 });
+        const hold = await atMintWindow(holds, label, built);
+        await execution.start();
         const { second } = await hold.arrived();
         const heartbeat = await execution.heartbeatAdvances(execution.a.identity);
         revokedAt = await built.revokeReaderCredential('f05-t-revoke-r6', deps.readers.r6);
@@ -489,6 +505,7 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
       let revokedAt = 0;
       const cell = await measured(built, async () => {
         execution = await run.execution(label, { reader: deps.readers.r7, mode: 'CHUNKS', deadlineMs: 110_000, hold: true });
+        await execution.start();
         const parked = await execution.waitEvent('parked before the final reauthorization', event => event.ev === 'hold-arrived');
         const row = await ledgerRow(built, built.lastFrame()?.dispatchId);
         assert.deepEqual([row?.spend, row?.execution], ['admitted', 'timely'], `${label}: a timely E before the revoke`);

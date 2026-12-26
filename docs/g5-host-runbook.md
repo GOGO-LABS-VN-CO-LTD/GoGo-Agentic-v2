@@ -990,6 +990,12 @@ host và nộp trước khi hết TTL.
 ./deploy/g5/host/g5-pilot.sh renew "$CONFIG" "$GOAL_ID" "$SIGNED_PROOF"
 ```
 
+`renew` không cần mở planning gate. Lệnh chỉ đối chiếu lại các input đã ghim
+của quyết định đã commit và không khởi động planner hay critic, nên giữ gate
+`closed` khi gia hạn. `prepare`, critic và publish vẫn kiểm tra gate như cũ.
+Nếu deployment thiếu renewal resolver, `renew` trả
+`BLOCKED renewal_authority_unavailable` và không dùng resolver của planning.
+
 Lưu receipt theo từng command ID. Khi `renew` thành công, projection đã xử lý
 event và có thể chạy ngay `renew` cho grant kế tiếp. Nếu nhận
 `BLOCKED renewal_projection_pending`, chạy lại `renew` với đúng file proof đã

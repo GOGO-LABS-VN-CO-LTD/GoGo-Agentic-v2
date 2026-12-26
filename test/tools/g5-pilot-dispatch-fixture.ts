@@ -28,6 +28,7 @@ import type { PolicyAuthority } from '../../src/contracts/policy.ts';
 import type { Approval, Event, PlanVersion } from '../../src/contracts/domain.ts';
 import type { ExecutionIsolation } from '../../src/contracts/scope.ts';
 import { CommandSchema, Commands, workflowKey } from '../../src/persistence/commands.ts';
+import type { ResolvePlanDigests } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
 import { PrincipalBroker, receipt } from '../../src/persistence/principal-broker.ts';
@@ -149,11 +150,13 @@ const signed = (claims: OwnerDecision & { action?: 'run' }, key = ownerKey.priva
 
 let fixtureSuccessorPlan: ((target: typeof path) => PlanVersion | undefined) | undefined;
 let planningAvailable = true;
+const defaultRenewalDigests: ResolvePlanDigests = () => assert.fail('unexpected renewal binding');
 let remoteState: 'published' | 'push' | 'absent' | 'conflict' | 'offline' = 'published';
 const ports: PilotDispatchPorts = {
   grant: (_context, request) => Promise.resolve(request.operation === 'goal.control.owner' ? ref(controlGrant) : undefined), intake: emptyGoalIntake,
   authority: { approvalGrant: () => Promise.resolve(approvalGrant), reviewExecution: () => Promise.resolve('eligible'),
-    resolvePlanDigests: () => assert.fail('unexpected plan construction') },
+    resolvePlanDigests: () => assert.fail('unexpected plan construction'),
+    resolveRenewalDigests: defaultRenewalDigests },
   planCandidate: () => assert.fail('unexpected plan construction'),
   validateCandidate: () => assert.fail('unexpected plan validation'), attestPlan: () => assert.fail('unexpected plan write'),
   notifyWorkflow: () => assert.fail('unexpected workflow notification'),
@@ -651,16 +654,30 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt: attemptSettings } }, host,
       [verb, path.goalId, approval.planDigest, String(epoch), requestId, ...args]);
   // Use the real command path. `recordedBy` puts the proof's command ID in the ledger first.
+  let planningReads: { mock: { callCount(): number } } | undefined;
+  // The renewal resolver returns the committed plan's pinned digests. Without it, renewal must fail closed.
+  function useRenewalAuthority(present: boolean) {
+    const saved = defaultRenewalDigests;
+    if (present) ports.authority.resolveRenewalDigests = () => Promise.resolve({
+      effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest,
+      budgetPolicyDigest: plan.budgetPolicyDigest,
+    });
+    else delete ports.authority.resolveRenewalDigests;
+    t.after(() => { ports.authority.resolveRenewalDigests = saved; });
+  }
   function signedLedgerRenewal(claims: z.infer<typeof RenewRunAuthorizationSchema>,
-    options: { recordedBy?: { actorId: string; principalId: string }; key?: typeof ownerKey.privateKey; fenced?: boolean } = {}) {
+    options: { recordedBy?: { actorId: string; principalId: string }; key?: typeof ownerKey.privateKey; fenced?: boolean;
+      withoutRenewalAuthority?: boolean } = {}) {
     if (options.recordedBy) recordedCommand = { commandId: claims.commandId, subject: options.recordedBy };
     authorizationFenced = options.fenced === true;
-    t.mock.method(ports.authority, 'resolvePlanDigests', () => Promise.resolve({
+    // A planning read would succeed here; renewal must not fall back to it.
+    planningReads = t.mock.method(ports.authority, 'resolvePlanDigests', () => Promise.resolve({
       effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest,
       budgetPolicyDigest: plan.budgetPolicyDigest,
       review: { requirements: { acceptance: [], contracts: [] }, ownerQuestions: [],
         readEvidence: () => assert.fail('unexpected review readback') },
     }));
+    useRenewalAuthority(!options.withoutRenewalAuthority);
     t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
       work(sql));
     const proofFile = join(root, 'ledger-renewal-' + randomUUID() + '.json');
@@ -703,12 +720,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       ['renew-export', path.goalId, kind, 'new-grant', 'renew-command', 'renew-nonce', '1200']),
     async renewWhileFenced(claims: z.infer<typeof RenewRunAuthorizationSchema>) {
       authorizationFenced = true;
-      t.mock.method(ports.authority, 'resolvePlanDigests', () => Promise.resolve({
-        effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest,
-        budgetPolicyDigest: plan.budgetPolicyDigest,
-        review: { requirements: { acceptance: [], contracts: [] }, ownerQuestions: [],
-          readEvidence: () => assert.fail('unexpected review readback') },
-      }));
+      useRenewalAuthority(true);
       t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
         work(sql));
       const proofFile = join(root, 'fenced-renewal.json');
@@ -719,6 +731,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     signedLedgerRenewal,
     renewAgainstLedger: (...args: Parameters<typeof signedLedgerRenewal>) => signedLedgerRenewal(...args)(),
     ledgerLookups: () => ledgerLookups,
+    planningReads: () => planningReads?.mock.callCount() ?? 0,
     renewalHead: () => ({ sequence, workflowSequence }),
     projectRenewals() { workflowSequence = sequence; },
     authorizations: () => authorizations,

@@ -166,6 +166,101 @@ void test('Owner reviews the pinned planner grants without resolving a caller mo
   await assert.rejects(authority.resolveRenewalDigests!(context, planPath), /plan_digest_mismatch/u);
 });
 
+void test('committed-run renewal revalidates pinned inputs with the planning gate closed; planning stays gated', async t => {
+  const direct = (grantId: string, kind: 'brain' | 'tool' | 'agent', resourceId: string, purpose: string, action: string) => {
+    const pinned = grant(worker, { version: 1, capabilityId: resourceId, purpose, action,
+      resource: { scope: gogo, kind, resourceId }, exportAllowed: kind !== 'agent' }, grantId);
+    assert.equal(pinned.kind, 'direct');
+    return pinned satisfies Extract<Grant, { kind: 'direct' }>;
+  };
+  const runWindow = 'run-' + canonicalDigest('pilot');
+  const modelGrant = direct('planner', 'tool', launcherTool('openrouter', runWindow).manifestId, 'reason', 'read');
+  const evidenceRead = direct('brief-read', 'brain', 'g5-pilot-planning', 'reason', 'read');
+  const evidenceExport = direct('brief-export', 'brain', 'g5-pilot-planning', 'verify', 'export');
+  const builder = direct('builder', 'agent', 'agent', 'execution', 'use');
+  const statements: string[] = [];
+  let historical: Record<string, unknown> = {};
+  const sql: Sql = { query(statement, args) {
+    statements.push(statement);
+    const rows = statement.includes('reasoning_windows')
+      ? [{ window_id: args?.[1], starts_at: new Date(start), ends_at: new Date(end), max_calls: 1, openrouter_cap_micros: 425984, lane: 'g3', ...historical }]
+      : statement.includes('control_grant') ? [{ allowed: true }]
+      : statement.includes('tool_manifests') ? [{ digest: hash }] : assert.fail(statement);
+    return Promise.resolve({ rows, rowCount: rows.length });
+  } };
+  const context = authenticate('owner');
+  const host: PilotPlanningHost = {
+    scope: gogo, environmentId: 'dev', plan: planPath, builderGrants: [builder],
+    plannerGrants: { 'effect.preplan_read': modelGrant, 'evidence.read': evidenceRead, 'evidence.export': evidenceExport },
+    brief: { runId: 'pilot', content: 'pilot\n', file: 'g5-proof.txt', baseSha: 'b'.repeat(40), repositoryId: 'repo',
+      createdAt: start, expiresAt: end, owner },
+    briefCurrent: () => Promise.resolve(true), approvalCurrent: () => Promise.resolve(true),
+    grant: () => assert.fail('renewal resolved a caller grant'),
+    principal: () => ({
+      broker: { run: (_caller, request, work) => {
+        assert.deepEqual(request, { purpose: 'command', action: 'read' });
+        return work(sql);
+      } },
+      gate: {} as ReturnType<PilotPlanningHost['principal']>['gate'],
+    }),
+  };
+  let open = true;
+  let gateReads = 0;
+  const { authority, planCandidate } = createPilotPlanning(host, {
+    artifactPool: { connect: () => assert.fail('artifact access'), end: () => Promise.resolve() },
+    encryption: new ArtifactEncryption(() => assert.fail('decryption')), keyId: 'pilot-key',
+    costCenterId: 'pilot', billingAccountId: 'pilot', skillDigest: hash, credentialFile: '/unused',
+    forbiddenCredentialRoots: [], enabled: () => { gateReads++; return Promise.resolve(open); },
+    effectiveConfig: () => Promise.resolve({}),
+  });
+  // Pin the Owner-approved plan from an open-gate planning read, as the committed decision did.
+  const pinned = await authority.resolvePlanDigests(context, planPath);
+  const legacy = { ...planAuthority().plan, path: planPath, effectiveConfigDigest: pinned.effectiveConfigDigest,
+    budgetPolicyDigest: pinned.budgetPolicyDigest, grantSnapshotDigest: pinned.grantSnapshotDigest,
+    pinnedModels: [
+      { provider: 'openrouter', model: 'openai/gpt-6.2-astra', family: 'gpt' },
+      { provider: 'claude', model: 'claude-fable-5-2', family: 'claude' },
+    ] };
+  historical = { historical_digest: legacy.budgetPolicyDigest, historical_plan: legacy,
+    historical_plan_bytes: planBytes(legacy), historical_plan_digest: planDigest(legacy) };
+
+  open = false;
+  gateReads = 0;
+  statements.length = 0;
+  // (a) Renewal of the committed decision does not need planning authority, and does not read the gate.
+  assert.deepEqual(await authority.resolveRenewalDigests!(context, planPath), {
+    effectiveConfigDigest: pinned.effectiveConfigDigest, grantSnapshotDigest: pinned.grantSnapshotDigest,
+    budgetPolicyDigest: pinned.budgetPolicyDigest });
+  assert.equal(gateReads, 0);
+  assert.ok(statements.length > 0);
+  assert.ok(statements.every(statement => !/reserve_g3|usage_reservations|usage_ledger|pilot_planner_turns|control_grant/u.test(statement)),
+    statements.join('\n'));
+
+  // (b) With the same closed gate, planning and model start are still refused before any database read.
+  statements.length = 0;
+  await assert.rejects(authority.resolvePlanDigests(context, planPath), { message: 'pilot_planning_disabled' });
+  const { plan } = planAuthority();
+  await assert.rejects(planCandidate(context, {
+    envelope: { plan: { ...plan, path: planPath }, task: plan.tasks[0]!, checks: plan.planning.checks, installationId: 'fixture-install' },
+    revision: plan.revision, signal: t.signal, workflowFence: () => Promise.resolve('match'),
+  }), { message: 'pilot_planning_disabled' });
+  assert.deepEqual(statements, []);
+
+  // (c) Every other renewal binding still applies while the gate is closed.
+  const telegram = { ...context, channel: 'gogo_telegram' } as unknown as typeof context;
+  for (const [caller, requested] of [
+    [authenticate('worker'), planPath],
+    [telegram, planPath],
+    [context, { ...planPath, planId: 'another-plan' }],
+    [context, { ...planPath, goalId: 'another-goal' }],
+  ] as const) {
+    await assert.rejects(authority.resolveRenewalDigests!(caller, requested), { message: 'pilot_plan_binding' });
+  }
+  historical.historical_plan_bytes = planBytes(legacy) + '\n';
+  await assert.rejects(authority.resolveRenewalDigests!(context, planPath), /plan_digest_mismatch/u);
+  assert.equal(gateReads, 2);
+});
+
 void test('#380 planner passes the predecessor envelope through launcher recheck for an authorized successor', async t => {
   const context = authenticate('owner');
   const { plan } = planAuthority();

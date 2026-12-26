@@ -166,13 +166,14 @@ export async function telegramPlanningCliDispatchCases(input: {
   // attempt's request revision, the live authorization record (absent, as for an unsigned manifest), the lineage's
   // document revision, the source ACL head, the document's expiry and a tombstone. Every one denies; the restore reads again.
   const intakeDoc = [scope, live.turn.input.brain, live.goal.goalId];
+  const intakeGoal = [scope, live.goal.goalId];
   const authorization = [environmentId, binding.route.routeId, 'direct-input-1'];
   const authorizationRow = await one(`SELECT to_jsonb(z) AS row FROM v2.telegram_planning_input_authorizations z
     WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)`, authorization);
   assert.ok(authorizationRow?.row);
   for (const [swap, restore, code] of [
-    [[`UPDATE v2.goals SET body = jsonb_set(body, '{objective}', to_jsonb((body->>'objective') || ' x')) WHERE (scope_id, goal_id) = ($1,$3)`, intakeDoc],
-      [`UPDATE v2.goals SET body = jsonb_set(body, '{objective}', to_jsonb(left(body->>'objective', -2))) WHERE (scope_id, goal_id) = ($1,$3)`, intakeDoc],
+    [[`UPDATE v2.goals SET body = jsonb_set(body, '{objective}', to_jsonb((body->>'objective') || ' x')) WHERE (scope_id, goal_id) = ($1,$2)`, intakeGoal],
+      [`UPDATE v2.goals SET body = jsonb_set(body, '{objective}', to_jsonb(left(body->>'objective', -2))) WHERE (scope_id, goal_id) = ($1,$2)`, intakeGoal],
       'claimed_direct_input_digest'],
     [['UPDATE v2.telegram_planning_attempts SET request_revision = 2 WHERE attempt_id = $1', [live.claimRef.attemptId]],
       ['UPDATE v2.telegram_planning_attempts SET request_revision = 1 WHERE attempt_id = $1', [live.claimRef.attemptId]],
@@ -189,7 +190,8 @@ export async function telegramPlanningCliDispatchCases(input: {
     [[`UPDATE v2.documents SET expires_at = clock_timestamp() - interval '1 second' WHERE (scope_id, brain_id, document_id) = ($1,$2,$3)`, intakeDoc],
       null, 'claimed_direct_input_denied'],
     [[`INSERT INTO v2.denials (sequence, command_id, scope_id, kind, brain_id, target_id, entry_hash)
-        SELECT coalesce(max(sequence), 0) + 1, 'tgp1b-direct-input-tombstone', $1, 'tombstone_document', $2, $3, $4 FROM v2.denials`,
+        SELECT coalesce(max(sequence), 0) + 1, 'tgp1b-direct-input-tombstone', $1::text, 'tombstone_document', $2::text, $3::text, $4::text
+        FROM v2.denials`,
       [...intakeDoc, 'd'.repeat(64)]],
       [`DELETE FROM v2.denials WHERE command_id = 'tgp1b-direct-input-tombstone'`, []], 'claimed_direct_input_denied'],
   ] as const) {

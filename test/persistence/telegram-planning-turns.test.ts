@@ -218,3 +218,8 @@ void test('#574 trusted claimed-turn definers are split between the adapter and 
   const bootstrap = readFileSync(new URL('../../deploy/g5/bootstrap.sql', import.meta.url), 'utf8');
   assert.match(bootstrap, /'v2_planner_adapter', 'v2_planner_verifier', 'v2_planner_supervisor'\n {2}\];/u);
 });
+
+void test('handoff writer binds the candidate revision as a JSON number', () => {
+  const sql = readFileSync(new URL('../../migrations/0125_telegram_planning_handoff.sql', import.meta.url), 'utf8');
+  assert.ok(sql.includes("candidate_body->'revision' IS DISTINCT FROM to_jsonb(candidate_rev)"));
+});

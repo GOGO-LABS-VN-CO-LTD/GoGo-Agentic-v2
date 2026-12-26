@@ -99,6 +99,11 @@ export async function telegramPlanningCliDispatchCases(input: {
   await assert.rejects(recordHandoff(headRevision + 1, requests,
     { ...candidate, path: { ...candidate.path, scope: { ...live.goal.scope, productId: 'tgp-foreign-product' } } }),
     (error: unknown) => sqlState(error) === '22023');
+  assert.equal(candidate.revision, 2);
+  await assert.rejects(recordHandoff(candidate.revision, requests, { ...candidate, revision: '2' }),
+    (error: unknown) => sqlState(error) === '22023');
+  assert.equal(await one('SELECT count(*)::int AS n FROM v2.telegram_planning_handoffs WHERE scope_id = $1 AND attempt_id = $2',
+    [scope, live.receipt.attemptId]).then(row => row?.n), 0);
   assert.deepEqual(await recordHandoff(headRevision + 1, requests), { candidateRevision: headRevision + 1, candidateDigest: canonicalDigest(candidate) });
   assert.deepEqual(await recordHandoff(headRevision + 1, requests), { candidateRevision: headRevision + 1, candidateDigest: canonicalDigest(candidate) });
   await assert.rejects(recordHandoff(headRevision + 1, requests.slice(0, 1)), (error: unknown) => sqlState(error) === '23505');

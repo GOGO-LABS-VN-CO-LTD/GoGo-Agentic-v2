@@ -56,7 +56,7 @@ BEGIN
   SELECT g.body->'path' INTO goal_path FROM v2.goals g WHERE (g.scope_id, g.goal_id) = (s, a.goal_id);
   IF head_revision IS NULL OR goal_path IS NULL OR candidate_rev IS DISTINCT FROM head_revision + 1 OR candidate_rev < 2
       OR NOT COALESCE(candidate_hash ~ '^[0-9a-f]{64}$', false) OR jsonb_typeof(candidate_body) IS DISTINCT FROM 'object'
-      OR candidate_body->>'revision' IS DISTINCT FROM candidate_rev::text
+      OR candidate_body->'revision' IS DISTINCT FROM to_jsonb(candidate_rev)
       OR candidate_body->'path' IS DISTINCT FROM goal_path || jsonb_build_object('planId', a.plan_id::text)
       OR v2.json_scope(candidate_body#>'{path,scope}') IS DISTINCT FROM s
       OR candidate_hash IS DISTINCT FROM v2.g5_canonical_digest(candidate_body)

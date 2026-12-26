@@ -15,8 +15,8 @@ scd = scope) -> compare the body with the token scope -> fingerprint of the pres
 issuance behind R verified) -> A: `spend_brain_admission` commits under the shared
 gate/keys lock order -> `witness_brain_admission` in a later transaction must say `admitted` -> run Cognee with an
 immutable admission context -> C: `check_brain_execution` (patched search.py) commits before the first protected
-read -> the gate counts the read ops that reach a worker after C (recorder.listen_backend, after the collector's
-ACK) -> E receipt only if a protected read started: `finish_brain_execution` with the operation observed for the
+read -> the gate counts the read ops that reach a worker after C (recorder.listen_backend, after the worker reply
+and collector ACK) -> E receipt only if a protected read started: `finish_brain_execution` with the operation observed for the
 mode (entrypoints.json observed_reads; `unmatched` otherwise) and the digest of the exact response bytes -> release
 the body only when the receipt is `timely`, the operation is the mode's and the status is 2xx. A lost ACK at any
 step burns the token and releases nothing.
@@ -78,7 +78,7 @@ class Admission:
     checked: bool = False
     check_calls: int = 0
     # Read ops (session class, op) that reached a worker after C committed, in order (F-03 E evidence).
-    reads: list[tuple[str, int]] = dataclasses.field(default_factory=list)
+    reads: list[tuple[str, int] | tuple[str, int, str]] = dataclasses.field(default_factory=list)
 
 
 _ADMISSION: contextvars.ContextVar[Admission | None] = contextvars.ContextVar("gogo_f05_admission", default=None)
@@ -208,20 +208,20 @@ async def check_execution(*, dataset_id, query_type, top_k, node_type, node_name
     del include_references  # Chunk evidence reads no backend; accepted as Cognee's default.
 
 
-def _observe_backend(session: str, op: int) -> None:
+def _observe_backend(session: str, op: int, signal: str | None) -> None:
     """recorder.listen_backend subscriber: a read op that reaches a worker after C is this admission's E evidence."""
     admission = _ADMISSION.get()
     config = _CONFIG
     if admission is None or not admission.checked or config is None:
         return
     if op in config.read_ops.get(session, frozenset()):
-        admission.reads.append((session, op))
+        admission.reads.append((session, op, signal) if signal else (session, op))
 
 
 _recorder.listen_backend(_observe_backend)
 
 
-def observed_operation(config: Config, mode: str, reads: list[tuple[str, int]]) -> str | None:
+def observed_operation(config: Config, mode: str, reads: list[tuple[str, int] | tuple[str, int, str]]) -> str | None:
     """None when no protected read started (no E). The mode's backend_operation when the reads follow its
     observed_reads signature (first read, then each listed read in order, none of the absent reads);
     UNMATCHED otherwise."""
@@ -422,7 +422,7 @@ async def _search(app, request: Request, peer_der: bytes | None, peer: tuple | N
         return (status if status >= 400 else 503), b"", None
     operation = observed_operation(config, admission.mode, admission.reads)
     if operation is None:
-        # C committed but no protected read reached a worker: no work started, so there is no E (F-03).
+        # C committed without a confirmed worker read. An audited attempt alone cannot finalize E.
         return (status if status >= 400 else 503), b"", None
     try:
         finished = await _committed(

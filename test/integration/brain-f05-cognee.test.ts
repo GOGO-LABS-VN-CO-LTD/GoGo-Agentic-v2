@@ -66,7 +66,7 @@ import { registerLedgerCases } from './brain-receiver-ledger.ts';
 import type { F05Chain } from './brain-f05-chain.ts';
 import { startF05Use } from './brain-f05-use.ts';
 import type { F05Use, RealUse } from './brain-f05-use.ts';
-import { bootstrapF05Postgres, collectorBoundary, collectorWindow, exportF05Registrations, f05Call, f05NativeEmail,
+import { bootstrapF05Postgres, classifyWorkerReplies, collectorBoundary, collectorWindow, exportF05Registrations, f05Call, f05NativeEmail,
   f05NativeJwtLifetimeSeconds, f05Operations, frontAttempts, loadF05Stack, observedReads, seedF05Native, seedF05Readers, waitF05Ready,
   waitForLines } from './brain-f05-stack.ts';
 import type { F05Reader, F05Registration, F05Stack, NativeSeed } from './brain-f05-stack.ts';
@@ -278,6 +278,12 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       assert.equal(window.entries.filter(event => event.listener === 'gate' && event.path === '/api/v1/auth/login').length,
         built.logins.count - loginsBefore, label + ': one native login per broker call');
       // F-06: every protected read is this dispatch's, the recorder saw the mode's operation, and E names it.
+      if (mode === 'CHUNKS_LEXICAL') {
+        const prefix = window.replies.slice(0, 2);
+        assert.deepEqual(prefix.map(event => [event.session, event.op]),
+          [['KuzuSubprocessSession', 12], ['KuzuSubprocessSession', 12]], label + ': shared is_empty prefix');
+        assert.equal(classifyWorkerReplies(prefix), 'unmatched', label + ': prefix alone cannot prove lexical retrieval');
+      }
       assert.equal(observedReads(window, row.dispatch_id, mode, label), row.backend_operation, label + ': E names the observed operation');
       t.diagnostic(`f05 control ${label} R/A/E/U=1/1/1/1 reads=${window.reads.length} dispatch=${row.dispatch_id}`);
     }

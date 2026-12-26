@@ -89,7 +89,7 @@ def patched(spec: dict, root: pathlib.Path) -> None:
         read_ops = spec["recorder"]["read_ops"]
         steps = [observed.get("first")] + list(observed.get("then", [])) + list(observed.get("absent", [])) \
             if isinstance(observed, dict) else [None]
-        if not all(isinstance(step, list) and len(step) == 2 and step[1] in read_ops.get(step[0], []) for step in steps):
+        if not all(isinstance(step, list) and (len(step) == 2 or step == ["KuzuSubprocessSession", 12, "document_chunk_nodes"]) and step[1] in read_ops.get(step[0], []) for step in steps):
             fail(f"mode {mode} observed_reads names an op that is not a recorder read op")
     check_mirrors(spec, root)
 

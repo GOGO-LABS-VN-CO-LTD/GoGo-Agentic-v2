@@ -6,8 +6,9 @@ Independent of the gate. It observes two things inside the Cognee process and ha
 * `entry` / `body` / `exit`: every HTTP request on every listener, with the digest of the bytes Cognee actually
   received and returned. The dispatch ID is read from the unverified admission token only to correlate; a request
   without one is recorded with `dispatch: null`.
-* `backend`: every request handed to a database worker (`SubprocessSession._issue`, `_issue_async`,
-  `_raw_call_locked`, patched by retrieval.patch), including respawn replay. This is where a protected read starts.
+* `backend`: every attempted handoff to a database worker (`SubprocessSession._issue`, `_issue_async`,
+  `_raw_call_locked`, patched by retrieval.patch), including respawn replay.
+* `backend_reply`: a worker answered the matching request. This confirms the handoff for the gate and oracle.
 
 The collector acknowledges each event after fsync. A missing or broken collector makes `observe_backend` raise, so
 backend I/O stops instead of going unrecorded; the run is then inconclusive, never silently complete.
@@ -113,25 +114,36 @@ def _dispatch_from_token(raw: bytes | None) -> str | None:
         return None
 
 
-# In-process subscribers to backend events (the gate's E evidence, #576 F-03). Each is called with the session class
-# name and the op code only after the collector acknowledged the event, so nothing is observed that went unrecorded.
+# In-process subscribers to backend events (the gate's E evidence, #576 F-03). Each is called with the session class,
+# op code and optional query signal after the collector acknowledges a correlated worker reply.
 _BACKEND_LISTENERS: list = []
 
 
 def listen_backend(listener) -> None:
-    """Registers `listener(session_name, op)` for every backend request in this process. Idempotent. A listener that
-    raises stops the backend request, like a missing collector: the step fails closed."""
+    """Registers `listener(session_name, op, signal)` for every backend request in this process. Idempotent."""
     if listener not in _BACKEND_LISTENERS:
         _BACKEND_LISTENERS.append(listener)
 
 
-def observe_backend(session, request) -> None:
-    """Called by the patched harness right before a request is queued to a database worker."""
+# Pinned LadybugAdapter.get_filtered_graph_data nodes query for the lexical retriever.
+_DOCUMENT_CHUNK_NODES = ("MATCH (n:Node) WHERE n.type IN $values_0_type RETURN n.id, "
+                         "{ name: n.name, type: n.type, properties: n.properties }")
+
+
+def observe_backend(session, request, *, answered=False) -> None:
+    """Audit before queue handoff. Only a correlated worker reply witnesses execution."""
     correlation = _CORRELATION.get()
     name = type(session).__name__
     op = int(getattr(request, "op", -1))
+    signal = None
+    if answered and name == "KuzuSubprocessSession" and op == 12:
+        args = request.args
+        if (len(args) == 2 and isinstance(args[0], str) and " ".join(args[0].split()) == _DOCUMENT_CHUNK_NODES
+                and args[1] == {"values_0_type": ["DocumentChunk"]}):
+            signal = "document_chunk_nodes"
     _CHANNEL.emit({
-        "kind": "backend",
+        "kind": "backend_reply" if answered else "backend",
+        "signal": signal,
         "session": name,
         "worker_pid": getattr(session, "pid", None),
         "op": op,
@@ -139,8 +151,9 @@ def observe_backend(session, request) -> None:
         "request": correlation["request"] if correlation else None,
         "dispatch": correlation["dispatch"] if correlation else None,
     })
-    for listener in tuple(_BACKEND_LISTENERS):
-        listener(name, op)
+    if answered:
+        for listener in tuple(_BACKEND_LISTENERS):
+            listener(name, op, signal)
 
 
 def wrap(app):

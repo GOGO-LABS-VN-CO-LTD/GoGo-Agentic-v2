@@ -55,12 +55,16 @@ def main() -> int:
 
         seen_scopes: list[dict] = []
         heard: list[tuple[str, int]] = []
-        recorder.listen_backend(lambda session, op: heard.append((session, op)))
+        recorder.listen_backend(lambda session, op, signal: heard.append((session, op)))
 
         async def cognee(scope, receive, send):
             seen_scopes.append(scope)
             await receive()
-            recorder.observe_backend(type("LanceDBSubprocessSession", (), {"pid": 7})(), type("R", (), {"op": 131})())
+            worker = type("LanceDBSubprocessSession", (), {"pid": 7})()
+            request = type("R", (), {"op": 131})()
+            recorder.observe_backend(worker, request)
+            assert heard == [] and events[-1]["kind"] == "backend"
+            recorder.observe_backend(worker, request, answered=True)
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b"[]"})
 

@@ -338,7 +338,7 @@ const readOps: Readonly<Record<string, readonly number[]>> = {
 };
 export type CollectorEvent = Readonly<{
   kind: string; request?: string | null; dispatch?: string | null; listener?: string; path?: string; status?: number | null;
-  session?: string; op?: number; incarnation?: string; seq?: number; t_wall_ns?: number;
+  session?: string; op?: number; signal?: string | null; incarnation?: string; seq?: number; t_wall_ns?: number;
 }>;
 
 /** The deployment's mode -> backend operation binding the receiver pins (F-03; entrypoints.json backend_operation). */
@@ -349,25 +349,24 @@ export const f05Operations = (() => {
     CHUNKS_LEXICAL: entrypoints.modes.CHUNKS_LEXICAL.backend_operation });
 })();
 
-/**
- * F-06, oracle side and independent of the gate: every protected read in the measured window belongs to `dispatchId`
- * (a read without a dispatch, or with another one, fails), and the recorder's read sequence is the mode's operation.
- * The sequence is read from the collector here, not from the gate's signature table: first a graph query (Kuzu op 12,
- * is_empty), then a LanceDB vector search (op 131) for CHUNKS; another graph query and no LanceDB vector search for
- * CHUNKS_LEXICAL. Returns the operation the recorder saw, to compare with the ledger's E.
- */
+/** Classify confirmed reads independently of the gate's signature table. */
+export function classifyWorkerReplies(reads: readonly CollectorEvent[]): string {
+  const [first, ...rest] = reads;
+  const graph = (event?: CollectorEvent) => event?.session === 'KuzuSubprocessSession' && event.op === 12;
+  if (!graph(first)) return 'unmatched';
+  if (rest.some(event => event.session === 'LanceDBSubprocessSession' && event.op === 131)) return f05Operations.CHUNKS;
+  return rest.some(event => graph(event) && event.signal === 'document_chunk_nodes')
+    ? f05Operations.CHUNKS_LEXICAL : 'unmatched';
+}
+
+/** Every protected attempt and reply in the window must belong to this dispatch. */
 export function observedReads(window: ReturnType<typeof collectorWindow>, dispatchId: string,
   mode: 'CHUNKS' | 'CHUNKS_LEXICAL', label: string): string {
   assert.ok(window.reads.length > 0, `${label}: the protected read ran`);
-  assert.deepEqual(window.reads.filter(event => event.dispatch !== dispatchId)
+  assert.deepEqual([...window.reads, ...window.replies].filter(event => event.dispatch !== dispatchId)
     .map(event => ({ session: event.session, op: event.op, dispatch: event.dispatch ?? null })), [],
   `${label}: every protected read belongs to dispatch ${dispatchId}`);
-  const [first, ...rest] = window.reads;
-  const graph = (event: CollectorEvent | undefined) => event?.session === 'KuzuSubprocessSession' && event.op === 12;
-  const vectorSearch = (event: CollectorEvent) => event.session === 'LanceDBSubprocessSession' && event.op === 131;
-  const seen = !graph(first) ? 'unmatched'
-    : rest.some(vectorSearch) ? f05Operations.CHUNKS
-      : rest.some(graph) ? f05Operations.CHUNKS_LEXICAL : 'unmatched';
+  const seen = classifyWorkerReplies(window.replies);
   assert.equal(seen, f05Operations[mode], `${label}: the recorder saw the ${mode} operation `
     + JSON.stringify(window.reads.map(event => `${event.session ?? '?'}:${event.op ?? '?'}`)));
   return seen;
@@ -413,10 +412,12 @@ export function collectorWindow(stack: F05Stack, after: number) {
   const sequence = records.every((record, index) => record.collectorSeq === index + 1);
   const voided = window.some(record => record.kind === 'gap' || record.kind === 'collector_start');
   const events = window.flatMap(record => record.kind === 'event' && record.event ? [record.event] : []);
+  const readEvents = events.filter(event => (readOps[event.session ?? ''] ?? []).includes(event.op ?? -1));
   return {
     complete: sequence && !voided,
     entries: events.filter(event => event.kind === 'entry'),
-    reads: events.filter(event => event.kind === 'backend' && (readOps[event.session ?? ''] ?? []).includes(event.op ?? -1)),
+    reads: readEvents.filter(event => event.kind === 'backend'),
+    replies: readEvents.filter(event => event.kind === 'backend_reply'),
   };
 }
 

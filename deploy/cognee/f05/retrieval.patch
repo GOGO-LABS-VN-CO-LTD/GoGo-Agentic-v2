@@ -75,7 +75,15 @@
              self._req_q.put(req_to_send)
              remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
              try:
-@@ -1115,6 +1119,8 @@
+@@ -1096,6 +1100,7 @@
+             # leave the counter pointing at a wedged-worker state and
+             # trigger a spurious respawn on the next per-call timeout.
+             self._reset_timeout_counter()
++            _f05_recorder.observe_backend(self, req_to_send, answered=True)
+             return self._handle_response(resp)
+         finally:
+             with self._pending_lock:
+@@ -1115,6 +1120,8 @@
          self._register_pending(rid, fut)
          try:
              self.touch()
@@ -84,7 +92,15 @@
              self._req_q.put(req_to_send)
              # ``wrap_future`` auto-detects the running loop. Passing
              # ``loop=`` explicitly is deprecated (and removed in newer
-@@ -1429,6 +1435,8 @@
+@@ -1133,6 +1140,7 @@
+             # Worker responded — reset the streak (see ``_issue`` for why
+             # this is unconditional, not gated on success vs app error).
+             self._reset_timeout_counter()
++            _f05_recorder.observe_backend(self, req_to_send, answered=True)
+             return self._handle_response(resp)
+         finally:
+             with self._pending_lock:
+@@ -1429,6 +1437,8 @@
          rid = next(self._id_counter)
          req_to_send = replace(req, request_id=rid)
          self.touch()
@@ -93,6 +109,12 @@
          self._req_q.put(req_to_send)
          _deadline, effective_timeout = self._resolve_deadline(...)
          # ``effective_timeout is None`` means the caller explicitly
+@@ -1447,4 +1457,5 @@
+             raise SubprocessTransportError(
+                 f"Replay response id mismatch: expected {rid}, got {resp.request_id!r}"
+             )
++        _f05_recorder.observe_backend(self, req_to_send, answered=True)
+         return self._handle_response(resp)
 --- a/cognee/infrastructure/databases/graph/ladybug/adapter.py
 +++ b/cognee/infrastructure/databases/graph/ladybug/adapter.py
 @@ -1,6 +1,7 @@

@@ -21,6 +21,10 @@ A worker presents a one-shot handle for a Cognee search. The receiver must enfor
 3. **E — execution.** E is the start of the first protected backend retrieval for the admitted search. Identify it separately for CHUNKS and CHUNKS_LEXICAL. Every reachable protected path must enforce the gate or be closed. Make the final reject-capable time check (C) adjacent to E, after avoidable waits. Pause after C can still move E across D. No hard upper bound on this interval is assumed.
 4. **Use.** Buffer privately. Release only with authenticated, correlated backend evidence whose authority-time upper bound proves E < D, and fresh authorization for the exact result at use. Deny equality. Discard on late or unprovable E, expiry at use, revoke, binding change or ambiguous outcome. Cover context, caches, streaming, audit payloads and downstream model input. Emit only outcome metadata on discard. This bounds disclosure and preserves single use and ordered admission. It does not guarantee zero late backend work, cancellation of a running read at D, or erasure of backend side effects.
 
+After durable R and a timely mint-window check, the receiver challenges the live ingress on its separate mTLS control channel. The hello binds the authenticated ingress peer, dispatch and claim. The single-use answer binds the dispatch, reservation and fresh challenge nonce. Acceptance of the matching answer is the liveness ordering point. A cancellation observed before mint, EOF, or a missing or ambiguous answer abandons R without mint or forward. The receiver checks liveness again before forwarding. Once bytes may have been forwarded, a disconnect or lost reply leaves the outcome unknown. Discard the result, reconcile the durable records and never resend.
+
+In case 7, positive proof that the credential for this call's binding was revoked yields `denied` and `evidence_denied`. If revoke proof is unavailable, take the recovery/outage path (`context_recovery_required`) and withhold use.
+
 ### #15 Brain search interpretation
 
 These bindings apply only to Brain search under [#15 · V2-014](../ac-register.md#15--v2-014). Authority comes from the [Owner decision](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/issues/143#issuecomment-7249366310). The existing evidence and closing gates still apply.
@@ -45,6 +49,14 @@ Run the same oracle on CI `integration-cognee` and the mini through `CogneeIngre
 | Invalid token, wrong peer, actor/role, scope, epoch, digest or missing binding | A/E/U = 0/0/0 for each. Probe each reachable route/alias/port/backend from each capable caller with its available credentials. Direct probes produce zero backend reads, including untagged reads. |
 | Crash before E, or lose ACK after E | Ambiguous caller gets unknown. Reconcile R/A at each crash point. E = 0 before execution or exactly one original E after execution. Recovery adds zero searches and U = 0. |
 | Missing/mismatched E receipt, uncertain clock, restart or sleep/resume | U = 0 whenever timeliness or authority is uncertain. Fail qualification on unobservable backend events or recorder gaps. Verify clock continuity and direct-path closure separately on the mini. |
+
+Record three distinct qualification results:
+
+- **Late E and discard.** Park after C and before the first protected read until after D. Observe the real read, late receipt and U = 0.
+- **Clock continuity (F-02, disposition d).** B1 samples PostgreSQL wall time without a continuity witness. A backward step can make the post-spend A witness appear earlier than token expiry and D after a late spend. At E it can make the post-read sample appear earlier than D after a late read, permitting release. The clock implementation is deferred to B3. Before arming, the exact deployment must demonstrate a continuous authority-time bound across the relevant samples and fail closed on loss of continuity, including suspend, restart or clock adjustment.
+- **Exact equality.** Independently exercise upper(A) = token expiry, upper(A) = D and upper(E) = D. Strict comparison must refuse admission or discard at use, respectively.
+
+Dormant B1 may merge under this ADR without a new Owner decision. Arming is prohibited while continuity evidence is missing.
 
 **Go** requires both environment receipts at the candidate revision, pinned images, per-mode entry mappings, clock bounds, route/credential inventory, complete counts and CODEOWNER/Astra review. B3 repeats qualification on the exact deployment and requires separate Owner approval to arm. **No-go** on missing evidence, unordered revoke, duplicate execution, late admission or any result used without both checks. Keep the factory in `refuse-to-arm`, F-05 `not-proved` and #141/#143 open until qualification. D2b-3, D3 and D4 remain gated.
 

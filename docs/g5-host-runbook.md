@@ -181,6 +181,8 @@ export G5_PILOT_GATE_FILE=/private/etc/g5-pilot/planning-gate
 
 File thiếu, sai custody, lỗi đọc hoặc nội dung khác `open` đều đóng gate.
 
+Trước khi kích hoạt Brain, installation owner cấp `goal_read` cho assigned reader trên đúng Goal scope được giao. Dùng identity của reader để xác minh quyền đọc đúng Goal đó, Brain grant trên Brain được giao và artifact ACL trên artifact cần đọc. Chỉ kích hoạt khi cả ba quyền đã được xác minh.
+
 Commission membership `g5-readiness`, grant tạo/đọc Goal, publish, Owner
 review, issue root grant và ordered admission qua deployment policy.
 `prepare` cần proof Owner/worker và DSN app, doctor, recovery, control,

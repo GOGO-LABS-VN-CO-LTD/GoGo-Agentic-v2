@@ -42,7 +42,7 @@ def _package(directory: str) -> None:
     sys.path.insert(0, directory)
 
 
-def _collector(path: str) -> socket.socket:
+def _collector(path: str, events: list) -> socket.socket:
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(path)
     server.listen(1)
@@ -50,7 +50,9 @@ def _collector(path: str) -> socket.socket:
     def serve() -> None:
         connection, _ = server.accept()
         for line in connection.makefile("rb"):
-            connection.sendall(f"A {json.loads(line)['seq']}\n".encode("ascii"))
+            event = json.loads(line)
+            events.append(event)
+            connection.sendall(f"A {event['seq']}\n".encode("ascii"))
 
     threading.Thread(target=serve, daemon=True).start()
     return server
@@ -60,7 +62,8 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as directory:
         _package(directory)
         path = os.path.join(directory, "recorder.sock")
-        server = _collector(path)
+        events = []
+        server = _collector(path, events)
         os.environ["F05_RECORDER_SOCKET"] = path
         from gogo_f05 import gate, recorder
 
@@ -97,16 +100,29 @@ def main() -> int:
         class NodeSet:
             pass
 
+        # The worker receives (query, params) on Kuzu op 12.
+        empty = ("MATCH (n:Node) RETURN true LIMIT 1;", {})
+        filtered = ("MATCH (n:Node) WHERE n.type IN $values_0_type RETURN n.id, "
+                    "{ name: n.name, type: n.type, properties: n.properties }", {"values_0_type": ["DocumentChunk"]})
+
+        def worker_read(session, op, args=empty, *, fail=False):
+            worker = type(session, (), {"pid": 1})()
+            request = type("R", (), {"op": op, "args": args})()
+            recorder.observe_backend(worker, request)
+            if fail:
+                raise OSError("first queue put failed")
+            recorder.observe_backend(worker, request, answered=True)
+
         def app_for(mode: str, before: list, after: list, outcome):
             async def app(scope, receive, send):
                 await receive()
                 for session, op in before:
-                    recorder.observe_backend(type(session, (), {"pid": 1})(), type("R", (), {"op": op})())
+                    worker_read(session, op)
                 await gate.check_execution(dataset_id=DATASET, query_type=QueryType(mode), top_k=1, node_type=NodeSet,
                                            node_name=None, only_context=False, session_id=None,
                                            retriever_specific_config=None, include_references=False)
-                for session, op in after:
-                    recorder.observe_backend(type(session, (), {"pid": 1})(), type("R", (), {"op": op})())
+                for read in after:
+                    worker_read(*read, fail=outcome == "handoff_failed")
                 if isinstance(outcome, Exception):
                     raise outcome
                 await send({"type": "http.response.start", "status": outcome, "headers": []})
@@ -128,6 +144,12 @@ def main() -> int:
         finishes = lambda: [args for name, args in calls if name == "finish_brain_execution"]  # noqa: E731
         chunks, lexical = modes["CHUNKS"]["backend_operation"], modes["CHUNKS_LEXICAL"]["backend_operation"]
 
+        assert run("CHUNKS", [(KUZU, 12)], "handoff_failed") == (503, b"", None), "failed handoff: no release"
+        assert finishes() == [], "failed first handoff: no E"
+        assert [event["kind"] for event in events if event["kind"].startswith("backend")] == ["backend"], events
+        assert any(name == "check_brain_execution" for name, _ in calls), "C reached before handoff failure"
+        assert run("CHUNKS_LEXICAL", [(KUZU, 12), (KUZU, 12)], 200) == (502, b"", None), "prefix alone"
+        assert [args[2] for args in finishes()] == ["unmatched"]
         # F-03: application error after C, before the first protected read: no E, nothing released.
         assert run("CHUNKS", [], 500) == (500, b"", None), "error before the first read"
         assert finishes() == [], f"no E without a protected read, got {finishes()!r}"
@@ -138,12 +160,12 @@ def main() -> int:
         status, body, _ = run("CHUNKS", [(KUZU, 12), (LANCE, 112), (LANCE, 131), (KUZU, 12)], 200)
         assert (status, body) == (200, b'{"r":1}'), (status, body)
         assert [args[2] for args in finishes()] == [chunks], finishes()
-        status, body, _ = run("CHUNKS_LEXICAL", [(KUZU, 12), (KUZU, 12), (KUZU, 12)], 200)
+        status, body, _ = run("CHUNKS_LEXICAL", [(KUZU, 12), (KUZU, 12), (KUZU, 12, filtered)], 200)
         assert (status, body) == (200, b'{"r":1}') and [args[2] for args in finishes()] == [lexical], finishes()
         # Off-signature reads: E is recorded as `unmatched` and nothing is released.
-        status, body, _ = run("CHUNKS_LEXICAL", [(KUZU, 12), (LANCE, 112), (KUZU, 12)], 200)
+        status, body, _ = run("CHUNKS_LEXICAL", [(KUZU, 12), (LANCE, 112), (KUZU, 12, filtered)], 200)
         assert (status, body) == (200, b'{"r":1}') and [args[2] for args in finishes()] == [lexical], "only op 131 tells CHUNKS"
-        for mode, reads in (("CHUNKS", [(KUZU, 12), (KUZU, 12)]), ("CHUNKS_LEXICAL", [(KUZU, 12), (LANCE, 131), (KUZU, 12)]),
+        for mode, reads in (("CHUNKS", [(KUZU, 12), (KUZU, 12)]), ("CHUNKS_LEXICAL", [(KUZU, 12), (LANCE, 131), (KUZU, 12, filtered)]),
                             ("CHUNKS", [(LANCE, 131), (KUZU, 12)])):
             assert run(mode, reads, 200) == (502, b"", None), (mode, reads)
             assert [args[2] for args in finishes()] == ["unmatched"], finishes()

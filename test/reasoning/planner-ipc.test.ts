@@ -350,6 +350,7 @@ function cliDbPool(critic: ClaimedTurn, db: CliDb) {
         }
         if (fn === 'record_telegram_planning_cli_receipt') {
           if (args[1] !== db.bound || !db.launched) return answer({ ok: false });
+          if (db.receipt && db.receipt.envelope === args[2]) assert.deepEqual(JSON.parse(String(args[3])), JSON.parse(db.receipt.settlement));
           db.receipt ??= { session: String(args[1]), envelope: String(args[2]), settlement: String(args[3]) };
           return answer({ ok: db.receipt.envelope === args[2] });
         }
@@ -616,4 +617,60 @@ void test('#574 launcher supervisor: the wired answer seals to the receipt envel
   assert.ok(answer.kind === 'answered' && answer.result.ok);
   const observed = ClaimedObservation.parse({ output: answer.result.proposal, receipt: answer.result.receipt });
   assert.equal(sha256(Buffer.from(canonicalize(1, observed))), db.receipt?.envelope);
+});
+
+void test('#574 observed success requires billing on API and a non-null answer on Claude CLI', async () => {
+  const { observedSettlement } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const critic = criticTurn();
+  const cli = { receipt: sessionReceipt(critic, uuid(1)), output: { findings: [] } };
+  assert.equal(observedSettlement(critic, cli).outcome, 'succeeded');
+  assert.equal(observedSettlement(critic, { ...cli, output: null }).outcome, 'failed');
+  const api = { output: {}, receipt: { raw: { source: 'provider' as const, sourceVersion: 'openrouter-chat-v1',
+    eventId: 'gen-1', usage: {} }, served: turn.invocation.requested, servedSource: 'provider_reported' as const, providerRequestId: 'gen-1' } };
+  assert.equal(observedSettlement(turn, api).outcome, 'failed');
+  assert.equal(observedSettlement(turn, { ...api, billedUsd: 0 }).outcome, 'succeeded');
+});
+
+void test('#574 committed CLI receipt replays across a UTC month boundary', async t => {
+  const { ClaimedCliDispatch } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const critic = criticTurn();
+  const db: CliDb = { launched: false, fail: new Set(), calls: [] };
+  const pool = cliDbPool(critic, db);
+  const { journal, records } = memoryJournal();
+  const exitedAt = '2026-12-31T23:59:59.999Z';
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(exitedAt) });
+  const spawn = ({ sessionId }: { sessionId: string }) => {
+    const receipt = sessionReceipt(critic, sessionId);
+    return Promise.resolve({ receipt: { ...receipt, raw: { ...receipt.raw, total_cost_usd: '0.01' } }, output: {} });
+  };
+  await assert.rejects(new ClaimedCliDispatch(pool, environmentId, critic.tool.manifestId, spawn,
+    { ...journal, remove: () => Promise.reject(new Error('remove_failed')) }, () => uuid(1)).dispatch(critic, leaseId, 'Critique'), /remove_failed/u);
+  const original = db.receipt?.settlement;
+  assert.ok(original && db.proof && records.size === 1);
+  t.mock.timers.tick(1);
+  const events: string[] = [];
+  await new ClaimedCliDispatch(pool, environmentId, critic.tool.manifestId, () => assert.fail('respawned'), journal, () => uuid(9),
+    event => events.push(event.code)).recover([gogo]);
+  assert.deepEqual(events, ['claimed_cli_session_recovered']);
+  assert.equal(records.size, 0);
+  const facts = JSON.parse(original) as { recordedAt: string; cost: { billingPeriod: string } };
+  assert.deepEqual([facts.recordedAt, facts.cost.billingPeriod], [exitedAt, '2026-12']);
+});
+
+void test('#574 journal rejects unsafe permissions, a foreign owner and a directory symlink', async t => {
+  const { fileCliJournal } = await import('../../deploy/g5/host/g5-cli-supervisor.ts');
+  const { chmodSync, symlinkSync } = await import('node:fs');
+  const root = mkdtempSync(join(tmpdir(), 'cli-journal-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const directory = join(root, 'exits');
+  await fileCliJournal(directory);
+  chmodSync(directory, 0o750);
+  await assert.rejects(fileCliJournal(directory), /claimed_cli_journal_directory_invalid/u);
+  chmodSync(directory, 0o700);
+  const link = join(root, 'link');
+  symlinkSync(directory, link);
+  await assert.rejects(fileCliJournal(`${link}/`), /claimed_cli_journal_directory_invalid/u);
+  const otherUid = process.geteuid!() + 1;
+  t.mock.method(process as NodeJS.Process & { geteuid(): number }, 'geteuid', () => otherUid);
+  await assert.rejects(fileCliJournal(directory), /claimed_cli_journal_directory_invalid/u);
 });

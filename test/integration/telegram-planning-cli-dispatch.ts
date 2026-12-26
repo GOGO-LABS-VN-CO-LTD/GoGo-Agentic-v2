@@ -164,6 +164,17 @@ export async function telegramPlanningCliDispatchCases(input: {
     const winner = calls[1 - refused.index]!;
     winner.abort.abort();
     assert.ok('error' in await winner.reply);
+    const observationKey = randomBytes(32);
+    const store = (turn: ClaimedTurn) => new ClaimedPlanningStore(workerBroker.transactions, worker, turn,
+      new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',
+      new ClaimedReceiptVerifier(admin, environmentId, () => Promise.resolve({ kind: 'missing' })));
+    const lostReceipt = { raw: { source: 'claude_result' as const, eventId: sessions[0]!, usage: { input_tokens: 4, output_tokens: 2 } },
+      served: lostTurn.invocation.requested, servedSource: 'provider_reported' as const, providerRequestId: null, completedTurn: true as const };
+    // The session has launched but its receipt cannot commit until release.
+    await assert.rejects(store(lostTurn).observe({ output: { findings: [] }, receipt: lostReceipt }), denied('claimed_planning_observation_mismatch'));
+    await assert.rejects(store(lostTurn).observe({ output, receipt: lostReceipt }), denied('claimed_planning_observation_mismatch'));
+    assert.equal((await one('SELECT observation IS NULL AS empty FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2',
+      [scope, lostTurn.turnId]))?.empty, true);
     release();
     await Promise.all(runs);
     // A replay after the lost ACK: no session, no spawn.
@@ -191,12 +202,6 @@ export async function telegramPlanningCliDispatchCases(input: {
     assert.equal(sessions.length, 2);
 
     // F-06: the worker's observation differing from the supervisor's bound receipt is refused and not stored.
-    const observationKey = randomBytes(32);
-    const store = (turn: ClaimedTurn) => new ClaimedPlanningStore(workerBroker.transactions, worker, turn,
-      new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',
-      new ClaimedReceiptVerifier(admin, environmentId, () => Promise.resolve({ kind: 'missing' })));
-    const lostReceipt = { raw: { source: 'claude_result' as const, eventId: sessions[0]!, usage: { input_tokens: 4, output_tokens: 2 } },
-      served: lostTurn.invocation.requested, servedSource: 'provider_reported' as const, providerRequestId: null, completedTurn: true as const };
     await assert.rejects(store(lostTurn).observe({ output: { findings: [] }, receipt: lostReceipt }), denied('claimed_planning_observation_mismatch'));
     assert.equal((await one('SELECT observation IS NULL AS empty FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2',
       [scope, lostTurn.turnId]))?.empty, true);
@@ -280,6 +285,8 @@ export async function telegramPlanningCliDispatchCases(input: {
       .map(invocation_id => ({ invocation_id, n: 1 })));
     assert.deepEqual(await window(), { calls: before.calls + 3, micros: before.micros });
   } finally {
+    release();
+    await Promise.all(runs);
     await server.close();
     rmSync(directory, { recursive: true, force: true });
   }

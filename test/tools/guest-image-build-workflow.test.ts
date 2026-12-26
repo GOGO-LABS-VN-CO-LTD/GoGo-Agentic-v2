@@ -1007,6 +1007,24 @@ void test('#580 the model cache install accepts only the locked manifest, plain 
   }
 });
 
+void test('#580 provisions pinned images in the classic rootless overlay2 store', () => {
+  const provision = source('provision.sh');
+  const commands = [
+    'as_user mkdir -p "/home/$user/.config/docker"',
+    `as_user tee "/home/$user/.config/docker/daemon.json" >/dev/null <<'JSON'`,
+    '{"features":{"containerd-snapshotter":false},"storage-driver":"overlay2"}',
+    'as_user dockerd-rootless-setuptool.sh install',
+    `[[ $(as_user docker info --format '{{.Driver}}') == overlay2 ]]`,
+    'as_user docker pull --quiet --platform linux/amd64 "$ref"',
+  ];
+  let previous = -1;
+  for (const command of commands) {
+    const index = provision.indexOf(command);
+    assert.ok(index > previous, command);
+    previous = index;
+  }
+});
+
 void test('#580 A6: build.json keeps the peak runner disk use and the provisioning wall time', () => {
   const builder = source('build.sh');
   const at = (text: string) => {

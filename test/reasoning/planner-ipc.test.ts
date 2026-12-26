@@ -316,3 +316,87 @@ void test('#574 poll releases the abort listener after each elapsed interval', a
   } }, 1, controller.signal, event => assert.fail(event.code));
   assert.deepEqual(listeners, [0, 0, 0, 0]);
 });
+
+// tgp1b-3c.md Q1 at the launcher supervisor's own dispatcher, over a fake database standing in for the 0124 CAS (the first
+// caller per start wins and binds its session; every later caller gets NULL). Two concurrent supervisor requests and a
+// replay after a lost answer spawn the CLI once; the run's receipt and its session-end proof both name that session; the
+// worker seals exactly the observation whose envelope the supervisor recorded. A run with no receipt parks.
+void test('#574 launcher supervisor: one CLI critic session per claimed start, facts bound to it', async () => {
+  const { ClaimedCliDispatch, cliObservation } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const { productionCriticRoute } = await import('../../src/entry/production-planning.ts');
+  const critic = buildClaimedTurn({ receipt, claims, facts, slot: `critique-${'b'.repeat(64)}`, requestDigest: 'b'.repeat(64),
+    route: productionCriticRoute });
+  assert.equal(critic.invocation.route, 'claude_cli');
+  const sessions: string[] = [];
+  const recorded: { fn: string; args: unknown[] }[] = [];
+  let bound: string | undefined;
+  const pool = { end: () => Promise.resolve(), connect: () => Promise.resolve({ release: () => undefined,
+    query: (statement: string, args: unknown[] = []) => {
+      if (statement.includes('dispatch_claimed_cli_turn')) {
+        if (bound !== undefined || args[2] !== critic.tool.manifestId) return Promise.resolve({ rows: [{ dispatched: null }], rowCount: 1 });
+        bound = String(args[3]);
+        return Promise.resolve({ rows: [{ dispatched: { turnId: critic.turnId, invocation: critic.invocation, leaseId,
+          remainingMs: 60_000, sessionId: bound } }], rowCount: 1 });
+      }
+      for (const fn of ['record_telegram_planning_cli_receipt', 'record_telegram_planning_session_end']) {
+        if (statement.includes(fn)) { recorded.push({ fn, args }); return Promise.resolve({ rows: [{ ok: args[1] === bound || args[2] === bound }], rowCount: 1 }); }
+      }
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    } }) };
+  const cliReceipt = { raw: { source: 'claude_result' as const, eventId: 'cli-session-event', usage: { input_tokens: 3 } },
+    served: null, providerRequestId: null, completedTurn: true as const };
+  let gate!: () => void;
+  const opened = new Promise<void>(resolve => { gate = resolve; });
+  let n = 0;
+  const supervisor = new ClaimedCliDispatch(pool, environmentId, critic.tool.manifestId, async ({ sessionId }) => {
+    sessions.push(sessionId);
+    await opened;
+    return { receipt: cliReceipt, output: { findings: [] } };
+  }, () => 'tgp-session-' + String(++n).padStart(32, '0'));
+  const first = supervisor.dispatch(critic, leaseId, 'Critique this plan');
+  const second = supervisor.dispatch(critic, leaseId, 'Critique this plan');
+  assert.deepEqual(await second, { kind: 'refused' });
+  gate();
+  const won = await first;
+  // Replay after a lost answer: the start is dispatched, nothing spawns again.
+  assert.deepEqual(await supervisor.dispatch(critic, leaseId, 'Critique this plan'), { kind: 'refused' });
+  assert.deepEqual(sessions, ['tgp-session-' + '1'.padStart(32, '0')]);
+  assert.equal(won.kind, 'answered');
+  assert.ok(won.kind === 'answered' && won.result.ok && won.result.billedMicros === 0);
+  assert.deepEqual(recorded.map(({ fn, args }) => [fn, args[1] === bound || args[2] === bound]),
+    [['record_telegram_planning_cli_receipt', true], ['record_telegram_planning_session_end', true]]);
+  assert.equal(recorded[0]!.args[2], cliObservation(cliReceipt, { findings: [] }).envelope);
+  const settlementBody = JSON.parse(String(recorded[0]!.args[3])) as { providerRequestId: unknown; outcome: string };
+  assert.deepEqual([settlementBody.providerRequestId, settlementBody.outcome], [null, 'succeeded']);
+  // The supervisor dispatches CLI critic turns under its own launcher pin only: never the planner's API turn.
+  await assert.rejects(supervisor.dispatch(turn, leaseId, 'Plan this objective'), /claimed_turn_binding/u);
+  await assert.rejects(new ClaimedCliDispatch(pool, environmentId, 'reasoning-launcher-openrouter', () => Promise.reject(new Error('spawned')))
+    .dispatch(critic, leaseId, 'Critique this plan'), /claimed_turn_binding/u);
+  // A session that ended with no receipt (the child died): no receipt recorded, its end still proven, the worker parks.
+  bound = undefined; recorded.length = 0;
+  const died = new ClaimedCliDispatch(pool, environmentId, critic.tool.manifestId, () => Promise.reject(new Error('exit 137')));
+  assert.deepEqual(await died.dispatch(critic, leaseId, 'Critique this plan'), { kind: 'parked' });
+  assert.deepEqual(recorded.map(({ fn }) => fn), ['record_telegram_planning_session_end']);
+});
+
+// The worker's critic turn: the CLI dispatch result is sealed with no billed amount (0 micros reserved), parked stays parked.
+void test('#574 claimed critique: worker seals the supervisor answer, never bills, parks on a lost session', async () => {
+  const { runClaimedCritique } = await import('../../src/reasoning/claimed-planning.ts');
+  const { productionCriticRoute } = await import('../../src/entry/production-planning.ts');
+  const critic = buildClaimedTurn({ receipt, claims, facts, slot: `critique-${'b'.repeat(64)}`, requestDigest: 'b'.repeat(64),
+    route: productionCriticRoute });
+  const observed: unknown[] = [];
+  const ports = (outcome: ClaimedDispatchOutcome) => ({
+    start: () => Promise.resolve({ leaseId, deadline: performance.now() + 60_000 }) as never,
+    store: { observe: (value: unknown) => { observed.push(value); return Promise.resolve(); },
+      settle: () => Promise.resolve(undefined), author: () => Promise.reject(new Error('unreachable')) } as never,
+    dispatch: () => Promise.resolve(outcome) });
+  const input = { turn: critic, route: productionCriticRoute, signal: new AbortController().signal } as never;
+  await assert.rejects(runClaimedCritique(input, ports({ kind: 'parked' }), 'Critique this plan'), /claimed_planning_reconciliation_required/u);
+  assert.equal(observed.length, 0);
+  await assert.rejects(runClaimedCritique(input, ports({ kind: 'answered', result: { ok: true, receipt: lost, proposal: { findings: [] },
+    billedMicros: 5 } }), 'Critique this plan'), /claimed_planning_reconciliation_required/u);
+  assert.deepEqual(observed, [{ output: { findings: [] }, receipt: lost }]);
+  await assert.rejects(runClaimedCritique({ turn, route: productionPlannerRoute, signal: new AbortController().signal } as never,
+    ports({ kind: 'parked' }), 'x'), /claimed_turn_binding/u);
+});

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { CliReceipt, hasTerminalReceipt, settlement } from '../reasoning/receipt.ts';
@@ -30,7 +31,9 @@ export function observedSettlement(turn: ClaimedTurn, observation: ClaimedObserv
 
 // The two commissioned identities (0121): the adapter holds only the dispatch CAS and its first-hand bind; the verifier
 // (receipt verifier and reconciler) holds receipt, recovery, stop proof, reconciliation, hold alerts and adjustment.
-export type TrustedRole = 'v2_planner_adapter' | 'v2_planner_verifier';
+export type TrustedRole = 'v2_planner_adapter' | 'v2_planner_verifier' | 'v2_planner_supervisor';
+const roleStatements: Record<TrustedRole, string> = { v2_planner_adapter: 'SET LOCAL ROLE v2_planner_adapter',
+  v2_planner_verifier: 'SET LOCAL ROLE v2_planner_verifier', v2_planner_supervisor: 'SET LOCAL ROLE v2_planner_supervisor' };
 
 function provision<T>(pool: ConnectionPool, role: TrustedRole, turn: ClaimedTurn, environmentId: string, work: (sql: Sql) => Promise<T>) {
   return provisionScope(pool, role, turn.invocation.scope, environmentId, work);
@@ -39,7 +42,7 @@ function provision<T>(pool: ConnectionPool, role: TrustedRole, turn: ClaimedTurn
 function provisionScope<T>(pool: ConnectionPool, role: TrustedRole, scope: Scope, environmentId: string, work: (sql: Sql) => Promise<T>) {
   const [kind, root, workspace, product] = scopeParts(scope);
   return withConnection(pool, client => transaction(client, async sql => {
-    await sql.query(role === 'v2_planner_adapter' ? 'SET LOCAL ROLE v2_planner_adapter' : 'SET LOCAL ROLE v2_planner_verifier');
+    await sql.query(roleStatements[role]);
     await sql.query(`SELECT set_config('v2.root_kind', $1, true), set_config('v2.root_id', $2, true),
       set_config('v2.workspace', $3, true), set_config('v2.product', $4, true), set_config('v2.environment', $5, true)`,
     [kind, root, workspace, product, environmentId]);
@@ -361,5 +364,75 @@ export async function pollClaimedReconciliation(poll: Pick<ClaimedReconcilePoll,
     await poll.tick().catch(() => report({ code: 'claimed_reconciler_tick_failed' }));
     try { await delay(intervalMs, undefined, { signal }); }
     catch (error) { if (!signal.aborted) throw error; }
+  }
+}
+
+
+// tgp1b-3c.md Q1 (0124): a critic slot is a claimed turn on the pinned Claude CLI route, dispatched by the launcher
+// supervisor (its own process, UID and DB role). The supervisor names a fresh session; 0124 binds it to the start in the
+// transaction that wins the CAS, and only then is the CLI spawned, exactly once. Replays and concurrent requests find
+// the start dispatched: no session, no spawn. When the session ends the supervisor records its facts bound to that
+// session: the receipt of the run it supervised (the envelope digest of the observation the worker will seal) and the
+// `session_ended` proof the reconciler consumes if the worker never observes. A critic slot reserves 0 OpenRouter micros.
+export type CliRun = Readonly<{ receipt: CliReceipt; output: unknown }>;
+export type CliSpawn = (input: Readonly<{ sessionId: string; prompt: string; signal: AbortSignal }>) => Promise<CliRun>;
+const CliDispatched = Dispatched.extend({ sessionId: z.string().regex(/^tgp-session-[0-9a-f]{32}$/u) });
+
+// The worker and the supervisor seal the same output bytes: plain JSON of the proposal, or null.
+export function claimedOutputJson(value: unknown) {
+  return z.json().parse(JSON.parse(JSON.stringify(value ?? null)));
+}
+
+// The observation a CLI turn's worker seals from the supervisor's answer, and its envelope digest.
+export function cliObservation(receipt: CliReceipt, output: unknown) {
+  const observation = ClaimedObservation.parse({ output: output === null ? null : claimedOutputJson(output), receipt });
+  return { observation, envelope: sha256(Buffer.from(canonicalize(1, observation))) };
+}
+
+export class ClaimedCliDispatch {
+  constructor(private readonly pool: ConnectionPool, private readonly environmentId: string, private readonly launcherManifestId: string,
+    private readonly spawn: CliSpawn, private readonly newSession = () => 'tgp-session-' + randomBytes(16).toString('hex')) {}
+
+  async dispatch(input: ClaimedTurn, leaseId: string, prompt: string): Promise<ClaimedDispatchOutcome> {
+    const turn = ClaimedTurnSchema.parse(input);
+    const lease = id.parse(leaseId);
+    if (turn.role !== 'challenger' || turn.invocation.route !== 'claude_cli' || turn.tool.manifestId !== this.launcherManifestId) {
+      return deny('claimed_turn_binding');
+    }
+    if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
+    const sessionId = this.newSession();
+    const claimed: unknown = await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => (await sql.query(
+      'SELECT v2.dispatch_claimed_cli_turn($1,$2,$3,$4) AS dispatched', [turn.turnId, lease, this.launcherManifestId, sessionId]))
+      .rows[0]?.dispatched);
+    if (claimed == null) return { kind: 'refused' };
+    const won = CliDispatched.parse(claimed);
+    if (won.turnId !== turn.turnId || won.leaseId !== lease || won.sessionId !== sessionId
+        || canonicalDigest(won.invocation) !== canonicalDigest(turn.invocation)) return deny('claimed_turn_binding');
+    let run: CliRun | undefined;
+    try {
+      run = await this.spawn({ sessionId, prompt, signal: AbortSignal.timeout(Math.max(1, won.remainingMs)) });
+    } catch { run = undefined; }
+    const receipt = run ? CliReceipt.parse(run.receipt) : undefined;
+    const output = run && receipt && !receipt.failure && run.output !== null && run.output !== undefined ? run.output : null;
+    const sealed = receipt ? cliObservation(receipt, output) : undefined;
+    await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => {
+      if (sealed && receipt && hasTerminalReceipt(receipt)) {
+        const record = settlement(turn.invocation, receipt, sealed.observation.output !== null);
+        const ok: unknown = (await sql.query('SELECT v2.record_telegram_planning_cli_receipt($1,$2,$3,$4::jsonb) AS ok',
+          [turn.turnId, sessionId, sealed.envelope, JSON.stringify(record)])).rows[0]?.ok;
+        if (ok !== true) return deny('claimed_planning_stop_unverified');
+      }
+      // The session ended (the child exited, whatever it printed): the supervisor's own confirmation, bound to it.
+      const proofId = 'tgp-proof-' + canonicalDigest(['tgp-session-end-v1', turn.turnId, lease, sessionId]);
+      const evidence = { evidenceId: sessionId, revision: 1, digest: sealed?.envelope ?? canonicalDigest(['tgp-session-lost-v1', sessionId]) };
+      const ended: unknown = (await sql.query('SELECT v2.record_telegram_planning_session_end($1,$2,$3,$4::jsonb) AS ok',
+        [turn.turnId, proofId, sessionId, JSON.stringify(evidence)])).rows[0]?.ok;
+      if (ended !== true) return deny('claimed_planning_stop_unverified');
+    });
+    if (!receipt || !sealed) return { kind: 'parked' };
+    const result: PlannerResult = sealed.observation.output !== null
+      ? { ok: true, receipt, proposal: sealed.observation.output, billedMicros: 0 }
+      : { ok: false, code: 'planner_failed', receipt };
+    return { kind: 'answered', result };
   }
 }

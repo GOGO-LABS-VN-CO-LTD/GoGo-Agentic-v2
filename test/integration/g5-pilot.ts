@@ -272,7 +272,7 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.deepEqual(await readFile(config.custody.witness), witness);
   assert.equal((await stat(log)).ino, inode);
   assert.equal((await inspect(`SELECT count(*)::int AS n FROM pg_roles
-    WHERE left(rolname,3)='v2_' AND NOT rolcanlogin`)).rows[0]?.n, 19);
+    WHERE left(rolname,3)='v2_' AND NOT rolcanlogin`)).rows[0]?.n, 20);
   assert.equal((await inspect(`SELECT count(*)::int AS n FROM pg_auth_members
     WHERE member='v2_owner'::regrole`)).rows[0]?.n, 8);
   assert.deepEqual((await inspect(`SELECT r.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.roleid

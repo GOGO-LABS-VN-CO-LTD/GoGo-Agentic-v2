@@ -580,7 +580,7 @@ void test('#574 claimed critique: completes through runClaimedCritique, replays 
   const cliReceipt = sessionReceipt(critic, uuid(1));
   const output = { findings: [{ note: 'Kiểm tra giờ mở cửa' }] };
   const settledWith = (usage: ReturnType<typeof settlement>, value: unknown = output) => ({ usage, output: value as never,
-    outputDigest: canonicalDigest(value), observationDigest: 'a'.repeat(64), author: undefined });
+    outputDigest: canonicalDigest(value), observationDigest: 'a'.repeat(64), author: undefined, receipt: cliReceipt });
   let stored: ReturnType<typeof settledWith> | undefined;
   const observed: unknown[] = [];
   let dispatches = 0;

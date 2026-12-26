@@ -11,19 +11,46 @@
 # on the same stdout (npm run test:cognee:it) keeps exactly one summary.
 #
 # Usage: run-oracle.sh build <out-dir>
-#        run-oracle.sh models <models-dir>   fetch the pinned weights into <models-dir>, or re-verify a restored one
+#        run-oracle.sh models <models-dir>   re-verify the pinned weights in <models-dir>; a missing directory fails
 #        run-oracle.sh pki <run-dir>         fresh per-run PKI, admission key, secrets and stack.env (refuses reuse)
-#        run-oracle.sh up <run-dir> <images.env> <models-dir> | down <run-dir>
+#        run-oracle.sh up <run-dir> <images.env> <models-dir> | create <run-dir> <images.env> <models-dir> | down <run-dir>
 #        run-oracle.sh run <build-dir> <models-dir>   build, models, pki, up, both suites (one TAP stream), down
+# Connected preparation only (#580; never in the offline guest, which carries both from the protected image build):
+#        run-oracle.sh fetch-models <models-dir>   download the pinned weights into a new <models-dir>
+#        run-oracle.sh pull                        pull every digest-pinned image of the Dockerfile and compose.yml
+# Offline commands never fetch or pull: a missing model cache or image fails instead.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 command=${1:-}
 out=${2:-}
-usage="usage: $0 build <out-dir> | models <models-dir> | pki <run-dir> | up <run-dir> <images.env> <models-dir> | down <run-dir> | run <build-dir> <models-dir>"
+usage="usage: $0 build <out-dir> | models <models-dir> | pki <run-dir> | up|create <run-dir> <images.env> <models-dir> | down <run-dir> | run <build-dir> <models-dir> | fetch-models <models-dir> | pull"
 if [[ "$command" == models && -n "$out" ]]; then
-  if [[ -e "$out" ]]; then exec python3 -I -B "$here/fetch_models.py" verify "$here/models.json" "$out"; fi
+  [[ -d "$out" ]] || { echo "F05 models: $out does not exist; fetching is the explicit connected step fetch-models" >&2; exit 1; }
+  exec python3 -I -B "$here/fetch_models.py" verify "$here/models.json" "$out"
+fi
+if [[ "$command" == fetch-models && -n "$out" ]]; then
   exec python3 -I -B "$here/fetch_models.py" fetch "$here/models.json" "$out"
+fi
+# Every digest-pinned image the stack uses: the two build bases (Dockerfile FROM) and the third-party services.
+pinned_images() {
+  sed -n 's/^FROM \([^ ]*@sha256:[0-9a-f]\{64\}\)\( AS [a-z][a-z0-9_-]*\)\{0,1\} *$/\1/p' "$here/Dockerfile"
+  sed -n 's/^ *image: *\([^ ]*@sha256:[0-9a-f]\{64\}\) *$/\1/p' "$here/compose.yml"
+}
+# The image must already be local and carry the pinned repository digest (no tag resolution, no pull).
+local_digest() {
+  local ref=$1 want="${1%%:*}@${1##*@}"
+  docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" 2>/dev/null | grep -Fxq "$want"
+}
+if [[ "$command" == pull && -z "$out" ]]; then
+  pinned=$(pinned_images)
+  [[ $(wc -l <<< "$pinned") -eq 4 ]] || { echo "F05 pull: expected 4 digest-pinned images" >&2; exit 1; }
+  while read -r ref; do
+    docker pull --quiet --platform linux/amd64 "$ref" >&2
+    local_digest "$ref" || { echo "F05 pull: $ref does not carry its pinned digest" >&2; exit 1; }
+    printf 'F05 pull: %s\n' "$ref" >&2
+  done <<< "$pinned"
+  exit 0
 fi
 
 # The gate's DNS identity. tls-front.conf routes only this SNI; every dialer sends it from its pin (decision 2).
@@ -93,9 +120,12 @@ if [[ "$command" == pki && -n "$out" ]]; then
 fi
 
 compose() { # run-dir, compose args...
-  local run=$1; shift
-  F05_RUN_DIR="$run" docker compose --project-directory "$here" -f "$here/compose.yml" --env-file "$run/stack.env" \
-    --env-file "$run/ports.env" "$@"
+  local run=$1 project; shift
+  # One Compose project per run (#580): concurrent or leftover runs never share containers, volumes or networks.
+  project=$(sed -n 's/^F05_RUN_ID=//p' "$run/stack.env" | tr '[:upper:]' '[:lower:]')
+  [[ $project =~ ^[0-9]{8}t[0-9]{6}z-[0-9]+$ ]] || { echo "F05 compose: stack.env has no valid F05_RUN_ID" >&2; return 1; }
+  F05_RUN_DIR="$run" docker compose --project-name "gogo-f05-$project" --project-directory "$here" -f "$here/compose.yml" \
+    --env-file "$run/stack.env" --env-file "$run/ports.env" "$@"
 }
 # Service logs and the front's attempt lines on stderr, after the TAP stream ended, with every per-run secret value
 # (secrets mount, stack.env JWT secret, gate DSN password) and anything bearer- or JWT-shaped replaced.
@@ -114,9 +144,10 @@ dump_logs() {
     sed "${expressions[@]}" "$run/front/attempts.log" 2>/dev/null | sed 's/^/F05 log: /' || true
   } >&2
 }
-if [[ "$command" == up && -n "$out" && -n "${3:-}" && -n "${4:-}" ]]; then
+if [[ ( "$command" == up || "$command" == create ) && -n "$out" && -n "${3:-}" && -n "${4:-}" ]]; then
   run=$(cd "$out" && pwd)
-  [[ -f "$run/stack.env" && ! -e "$run/ports.env" ]] || { echo "F05 up: needs a fresh pki run dir" >&2; exit 1; }
+  [[ -f "$run/stack.env" && ! -e "$run/ports.env" ]] || { echo "F05 $command: needs a fresh pki run dir" >&2; exit 1; }
+  [[ -d "$4" ]] || { echo "F05 $command: model cache $4 does not exist" >&2; exit 1; }
   models=$(cd "$4" && pwd)
   python3 -I -B "$here/fetch_models.py" verify "$here/models.json" "$models" >/dev/null
   # Images come only from the verified build (no implicit pull or rebuild): tag them for this run.
@@ -125,22 +156,28 @@ if [[ "$command" == up && -n "$out" && -n "${3:-}" && -n "${4:-}" ]]; then
   : "${gate_image:?images.env lacks gate_image}" "${collector_image:?images.env lacks collector_image}"
   # shellcheck disable=SC1091
   . "$run/stack.env"
-  # Third-party images (postgres, front) are fetched only here, each by the exact digest compose.yml pins, and must
-  # carry that digest afterwards; `up` keeps --pull never, so nothing resolves a tag or floats.
+  # Third-party images (postgres, front) must already be local with the exact digest compose.yml pins (#580: the
+  # offline guest preloads them; a connected host runs `pull` first). Nothing is pulled here, and Compose keeps
+  # --pull never, so nothing resolves a tag or floats.
   pinned=$(sed -n 's/^ *image: *\([^ ]*@sha256:[0-9a-f]\{64\}\) *$/\1/p' "$here/compose.yml")
-  [[ $(wc -l <<< "$pinned") -eq 2 ]] || { echo "F05 up: expected 2 digest-pinned images in compose.yml" >&2; exit 1; }
+  [[ $(wc -l <<< "$pinned") -eq 2 ]] || { echo "F05 $command: expected 2 digest-pinned images in compose.yml" >&2; exit 1; }
   while read -r ref; do
-    docker pull --quiet "$ref" >> "$run/pull.log" 2>&1 || { tail -n 20 "$run/pull.log" >&2; exit 1; }
-    want="${ref%%:*}@${ref##*@}"
-    docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" | grep -Fxq "$want" ||
-      { echo "F05 up: $ref does not carry $want" >&2; exit 1; }
-    printf 'F05 up: third-party %s\n' "$want" >&2
+    local_digest "$ref" || { echo "F05 $command: $ref is not local with its pinned digest (run pull when connected)" >&2; exit 1; }
+    printf 'F05 %s: third-party %s\n' "$command" "${ref%%:*}@${ref##*@}" >&2
   done <<< "$pinned"
   docker image tag "$gate_image" "gogo-f05-gate:$F05_RUN_ID"
   docker image tag "$collector_image" "gogo-f05-collector:$F05_RUN_ID"
   free() { python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
   printf 'F05_PG_PORT=%s\nF05_ADMIN_PORT=%s\nF05_FRONT_PORT=%s\nF05_MODELS_DIR=%s\n' "$(free)" "$(free)" "$(free)" "$models" \
     > "$run/ports.env"
+  compose "$run" config --quiet > "$run/compose-config.log" 2>&1 || { tail -n 40 "$run/compose-config.log" >&2; exit 1; }
+  if [[ "$command" == create ]]; then
+    # Containers, network and volumes of every service, resolved offline, without starting anything.
+    compose "$run" create --no-build --pull never postgres collector cognee-gate front \
+      > "$run/compose-create.log" 2>&1 || { tail -n 40 "$run/compose-create.log" >&2; exit 1; }
+    echo "F05 create: $run"
+    exit 0
+  fi
   compose "$run" up --detach --no-build --pull never postgres collector cognee-gate front \
     > "$run/compose-up.log" 2>&1 || { tail -n 40 "$run/compose-up.log" >&2; dump_logs "$run"; exit 1; }
   echo "F05 up: $run"
@@ -158,11 +195,17 @@ fi
 # to stderr or to files under the run directory. The stack is torn down on every exit path.
 if [[ "$command" == run && -n "$out" && -n "${3:-}" ]]; then
   repo=$(cd "$here/../../.." && pwd)
-  "$0" build "$out"
+  # Build output, run PKI, logs and ports live in admission-owned scratch outside the checkout, which stays
+  # read-only (#580). Both directories must already exist; nothing is created inside the checkout.
+  root=${F05_RUN_ROOT:-$(mktemp -d "${TMPDIR:-/tmp}/f05-run.XXXXXXXX")}
+  [[ -d "$root" && -d "$out" ]] || { echo "F05 run: the build directory and F05_RUN_ROOT must exist" >&2; exit 1; }
+  root=$(cd "$root" && pwd)
   build=$(cd "$out" && pwd)
+  for dir in "$root" "$build"; do
+    [[ "$dir/" != "$repo/"* ]] || { echo "F05 run: $dir is inside the checkout" >&2; exit 1; }
+  done
+  "$0" build "$build"
   "$0" models "$3" >&2
-  root=${F05_RUN_ROOT:-$repo/.f05-run}
-  mkdir -p "$root"
   run="$root/$(date -u +%Y%m%dT%H%M%SZ)-$$"
   "$0" pki "$run" >&2
   trap '"$0" down "$run" >&2 || echo "F05 run: compose down failed" >&2' EXIT
@@ -179,7 +222,8 @@ run_id=$(date -u +%Y%m%dT%H%M%SZ)-$$
 log="$out/build-$run_id.log"
 
 for target in gate collector; do
-  docker build --pull=false --network=none --target "$target" --tag "gogo-f05-$target:$run_id" \
+  # No cache (#580): every verifier stage runs again and prints its evidence line; a cached step would print none.
+  docker build --pull=false --network=none --no-cache --target "$target" --tag "gogo-f05-$target:$run_id" \
     --iidfile "$out/$target.iid" --progress=plain "$here" >> "$log" 2>&1 ||
     { echo "F05 build failed for $target; last lines of $log:" >&2; tail -n 40 "$log" >&2; exit 1; }
 done

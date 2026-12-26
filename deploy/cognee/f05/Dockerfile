@@ -1,9 +1,9 @@
-# syntax=docker/dockerfile:1.7
 # #576 B1 F-05: derived Cognee image with the admission gate, the C/E hooks and the recorder, plus the collector.
 # Build context: deploy/cognee/f05. Every RUN that checks something fails the build on mismatch; the CI build is
 # where the entry map is proved against the pinned image (it was mapped from the 1.6.10 sdist, not from a pull).
-#   docker build --target gate      -t gogo-f05-gate      deploy/cognee/f05
-#   docker build --target collector -t gogo-f05-collector deploy/cognee/f05
+# #580: no `# syntax=` line. The bundled frontend of the locked engine parses this file, so the offline guest never
+# resolves a frontend image; tools/trusted-admission/guest-image/lock.ts refuses the directive and any FROM that is
+# not <repo>:<tag>@sha256:<digest>. Build only through `run-oracle.sh build` (no cache, no pull, no network).
 
 FROM cognee/cognee:1.6.10@sha256:b000b272e7216d55e8e961b1badf8961d9f978d5d84b20e69a7757bac21d6906 AS gate
 USER root

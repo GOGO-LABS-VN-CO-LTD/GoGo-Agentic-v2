@@ -27,7 +27,7 @@ export type ClaimedObservation = z.infer<typeof ClaimedObservation>;
 // request, same served model, same outcome) before the reply is used. Cost and units come only from the verifier.
 export function observedSettlement(turn: ClaimedTurn, observation: ClaimedObservation) {
   const { receipt, output, billedUsd } = ClaimedObservation.parse(observation);
-  return settlement(turn.invocation, receipt, output !== null && billedUsd !== undefined, billedUsd);
+  return settlement(turn.invocation, receipt, output !== null && (turn.invocation.route === 'claude_cli' || billedUsd !== undefined), billedUsd);
 }
 
 // The two commissioned identities (0121): the adapter holds only the dispatch CAS and its first-hand bind; the verifier
@@ -547,7 +547,7 @@ export class ClaimedCliDispatch {
     const admitted = await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => {
       let receipt = false;
       if (accepted && sealed) {
-        const facts = settlement(turn.invocation, accepted.receipt, accepted.output !== null);
+        const facts = settlement(turn.invocation, accepted.receipt, accepted.output !== null, undefined, record.exitedAt);
         receipt = (await sql.query('SELECT v2.record_telegram_planning_cli_receipt($1,$2,$3,$4::jsonb) AS ok',
           [turn.turnId, sessionId, sealed.envelope, JSON.stringify(facts)])).rows[0]?.ok === true;
       }

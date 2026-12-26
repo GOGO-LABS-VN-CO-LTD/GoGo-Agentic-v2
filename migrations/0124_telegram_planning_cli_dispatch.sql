@@ -525,9 +525,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
       AND st.observation IS NULL AND st.dispatch_state = 'dispatched' AND st.lease_expires_at <= clock_timestamp()) entries
 $$;
 
--- F-06: the worker's observation, admitted under the start-row lock. When the supervisor already bound a receipt to this
--- start, an observation with another envelope digest is refused and not stored (the worker may retry the right bytes);
--- the same envelope is recorded as before. Lost-ACK and API paths are unchanged (no receipt precedes them).
+-- Under the start-row lock, only the API route may seal an observation before its receipt.
+-- Any existing receipt must match the envelope.
 CREATE OR REPLACE FUNCTION v2.record_telegram_planning_observation(target_turn text, envelope jsonb) RETURNS text
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE
@@ -554,8 +553,10 @@ BEGIN
   IF st.dispatch_state = 'absent' OR st.reconciliation IS NOT NULL THEN
     RAISE EXCEPTION 'telegram_planning_observation_conflict' USING ERRCODE = '23505';
   END IF;
-  IF EXISTS (SELECT 1 FROM v2.telegram_planning_receipts r WHERE (r.scope_id, r.turn_id) = (s, target_turn)
-      AND r.envelope_digest::text IS DISTINCT FROM envelope->>'digest') THEN
+  IF NOT EXISTS (SELECT 1 FROM v2.telegram_planning_turns t
+      LEFT JOIN v2.telegram_planning_receipts r ON (r.scope_id, r.turn_id) = (t.scope_id, t.turn_id)
+      WHERE (t.scope_id, t.turn_id) = (s, target_turn)
+        AND (r.envelope_digest::text = envelope->>'digest' OR (r.turn_id IS NULL AND t.body#>>'{invocation,route}' = 'api'))) THEN
     RETURN 'mismatch';
   END IF;
   UPDATE v2.telegram_planning_starts SET observation = envelope WHERE (scope_id, turn_id) = (s, target_turn);

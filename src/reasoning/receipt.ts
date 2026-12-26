@@ -114,7 +114,8 @@ export function hasTerminalReceipt(receipt: CliReceipt): boolean {
     && receipt.failure?.class === 'auth' && receipt.failure.exitCode === PRE_TURN_AUTH_EXIT;
 }
 
-export function settlement(invocation: UsageInvocation, receipt: CliReceipt = lost, ok = false, billedUsd?: number): UsageSettlement {
+export function settlement(invocation: UsageInvocation, receipt: CliReceipt = lost, ok = false, billedUsd?: number,
+  recordedAt = new Date().toISOString()): UsageSettlement {
   const raw: RawUsage = receipt.raw;
   const unknown = { status: 'unknown', reason: raw.source === 'unavailable' ? raw.reason : 'not_reported' } as const;
   const unit = (value?: number): UsageUnit => value === undefined ? unknown : { status: 'reported', value };
@@ -129,7 +130,6 @@ export function settlement(invocation: UsageInvocation, receipt: CliReceipt = lo
     inputTokens: unknown, outputTokens: unknown, cacheReadTokens: unknown, cacheWriteTokens: unknown,
     reasoningTokens: unknown, cliMilliseconds: unknown, inputAccounting: 'unknown', outputAccounting: 'unknown',
   } : normalizeCliUsage([raw]);
-  const recordedAt = new Date().toISOString();
   const cost = raw.source === 'unavailable' ? { kind: 'unknown', reason: raw.reason }
     : raw.source === 'provider' ? billedUsd === undefined ? { kind: 'unknown', reason: 'not_reported' } : {
       kind: 'provider_billed', amount: billedUsd.toFixed(12).replace(/\.?0+$/, '') || '0', currency: 'USD',

@@ -1,5 +1,5 @@
-import { mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import type { Scope } from '../../../src/contracts/scope.ts';
 import type { ConnectionPool } from '../../../src/persistence/postgres.ts';
 import { ClaimedCliDispatch, CliExitRecord } from '../../../src/persistence/telegram-planning-trusted.ts';
@@ -31,8 +31,13 @@ const recordName = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9
 
 // Exit records on the supervisor's own disk: one file per session, written atomically (temporary file, fsync, rename,
 // directory fsync) before any database write, removed only after the session's end is recorded.
-export async function fileCliJournal(directory: string): Promise<CliJournal> {
+export async function fileCliJournal(directoryPath: string): Promise<CliJournal> {
+  const directory = resolve(directoryPath);
   await mkdir(directory, { recursive: true, mode: 0o700 });
+  const metadata = await lstat(directory);
+  if (!metadata.isDirectory() || metadata.uid !== process.geteuid?.() || (metadata.mode & 0o7777) !== 0o700) {
+    throw new Error('claimed_cli_journal_directory_invalid');
+  }
   const syncDirectory = async () => {
     const handle = await open(directory, 'r');
     try { await handle.sync(); } finally { await handle.close(); }

@@ -11,6 +11,7 @@ import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import { productionCriticRoute } from '../../src/entry/production-planning.ts';
+import { deny } from '../../src/contracts/scope.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
@@ -21,7 +22,10 @@ import type { ClaimedStart } from '../../src/persistence/telegram-planning-start
 import { ClaimedCliDispatch, ClaimedPlannerDispatch, ClaimedProviderRequests, ClaimedReceiptVerifier, ClaimedReconcilePoll,
   ClaimedReconciler, claimedDispatchCorrelation } from '../../src/persistence/telegram-planning-trusted.ts';
 import type { ClaimedDispatchOutcome, CliJournal } from '../../src/persistence/telegram-planning-trusted.ts';
+import { resolveClaimedPlanBindings } from '../../src/persistence/telegram-planning-authority.ts';
 import { buildClaimedTurn, TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
+import { claimedRuntimeDigestVersion } from '../../src/planning/telegram-claimed-authority.ts';
+import { modelIdentity } from '../../src/reasoning/routes.ts';
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { runClaimedCritique } from '../../src/reasoning/claimed-planning.ts';
@@ -134,6 +138,54 @@ export async function telegramPlanningCliDispatchCases(input: {
   await setExportExpiry("issued_at + interval '1 millisecond'");
   assert.equal(await publishGate('tgp-publish-1', publishHash, headRevision, canonicalDigest(candidate)), 'grant_expired');
   await setExportExpiry(`'${exportGrant.expiresAt}'::timestamptz`);
+  // Slice B §2 (tgp1b-sliceb-design.md): one live resolver before a plan row exists, on each caller's own transaction
+  // (assembly and critic handoff under `reason`, Commands under `planning`). Equal bindings through every path; the
+  // three digests are the versioned formulas over authoritative rows.
+  const planPath = { ...live.goal, planId: live.claimRef.planId };
+  const resolverPorts = { binding: () => binding, readEvidence: () => deny('claimed_review_reader_unused') };
+  const resolveAs = (purpose: 'reason' | 'planning', path = planPath) => workerBroker.transactions.run(worker, { purpose, action: 'read' },
+    sql => resolveClaimedPlanBindings(sql, worker, path, resolverPorts));
+  const digestsOf = (value: Awaited<ReturnType<typeof resolveAs>>) => value && { effectiveConfigDigest: value.effectiveConfigDigest,
+    grantSnapshotDigest: value.grantSnapshotDigest, budgetPolicyDigest: value.budgetPolicyDigest };
+  const resolved = await resolveAs('reason');
+  assert.ok(resolved);
+  assert.deepEqual(digestsOf(await resolveAs('planning')), digestsOf(resolved));
+  assert.equal(resolved.grantSnapshotDigest, live.claimRef.grantSetDigest);
+  const windowRow = await one(`SELECT starts_at, ends_at, max_calls, openrouter_cap_micros FROM v2.reasoning_windows
+    WHERE scope_id = $1 AND window_id = $2`, [scope, windowId]);
+  assert.ok(windowRow);
+  assert.equal(resolved.budgetPolicyDigest, canonicalDigest(['tgp-budget-v1', scope, environmentId, binding.route.routeId, windowId,
+    claims.budget.billingAccountId, claims.budget.costCenterId, 'g3', new Date(windowRow.starts_at as string).toISOString(),
+    new Date(windowRow.ends_at as string).toISOString(), windowRow.max_calls, claims.budget.capMicros, windowRow.openrouter_cap_micros]));
+  const manifestDigest = (await one(`SELECT manifest_digest FROM v2.telegram_planning_attempts WHERE scope_id = $1 AND attempt_id = $2`,
+    [scope, live.receipt.attemptId]))?.manifest_digest;
+  assert.equal(resolved.effectiveConfigDigest, canonicalDigest(['tgp-config-v1', manifestDigest, claims.routeDigest, claimedRuntimeDigestVersion,
+    modelIdentity(claims.models.planner), modelIdentity(claims.models.critic), claims.providerGrantPolicy.launchers.synthesis,
+    claims.providerGrantPolicy.launchers.challenger, claims.skillDigests]));
+  assert.deepEqual(resolved.review.requirements, claims.requirements);
+  assert.deepEqual(resolved.review.ownerQuestions, []);
+  // Not a claimed plan ID: the generic authority applies. A claimed plan ID with no attempt of this worker denies.
+  assert.equal(await resolveAs('planning', { ...planPath, planId: 'plan-generic' }), undefined);
+  await assert.rejects(resolveAs('planning', { ...planPath, planId: 'tgp-plan-' + '0'.repeat(64) }), denied('claimed_plan_attempt_missing'));
+  await assert.rejects(resolveAs('planning', { ...planPath, goalId: 'tg-' + '0'.repeat(64) }), denied('claimed_plan_attempt_missing'));
+  // A grant epoch moved (expired export grant): the fence denies, never a stale digest.
+  await setExportExpiry("issued_at + interval '1 millisecond'");
+  await assert.rejects(resolveAs('planning'), denied('planning_grant_expired'));
+  await setExportExpiry(`'${exportGrant.expiresAt}'::timestamptz`);
+  // A window policy field changed: a different budget digest (Commands then refuses stale_plan_binding); restored, equal.
+  await superuser('UPDATE v2.reasoning_windows SET max_calls = max_calls - 1 WHERE scope_id = $1 AND window_id = $2', [scope, windowId]);
+  assert.notEqual((await resolveAs('planning'))?.budgetPolicyDigest, resolved.budgetPolicyDigest);
+  await superuser('UPDATE v2.reasoning_windows SET max_calls = max_calls + 1 WHERE scope_id = $1 AND window_id = $2', [scope, windowId]);
+  assert.deepEqual(digestsOf(await resolveAs('planning')), digestsOf(resolved));
+  // A pinned launcher no longer registered and enabled: no facts, denied.
+  const launcher = claims.providerGrantPolicy.launchers.challenger;
+  await superuser('UPDATE v2.tool_enablement SET enabled = false WHERE scope_id = $1 AND manifest_id = $2 AND manifest_version = $3',
+    [scope, launcher.manifestId, launcher.manifestVersion]);
+  await assert.rejects(resolveAs('planning'), (error: unknown) => error instanceof Error
+    && /claimed_plan_binding_unavailable|planning_manifest_launchers|planning_manifest_mismatch/u.test(error.message));
+  await superuser('UPDATE v2.tool_enablement SET enabled = true WHERE scope_id = $1 AND manifest_id = $2 AND manifest_version = $3',
+    [scope, launcher.manifestId, launcher.manifestVersion]);
+  assert.deepEqual(digestsOf(await resolveAs('planning')), digestsOf(resolved));
   const critics = requests.map(requestDigest => buildClaimedTurn({ receipt: live.receipt, claims, facts, slot: `critique-${requestDigest}`,
     requestDigest, route: productionCriticRoute }));
   for (const critic of critics) {
@@ -341,6 +393,8 @@ export async function telegramPlanningCliDispatchCases(input: {
     [scope, invocations]))).rows, [lostTurn, answeredTurn].map(turn => turn.invocation.invocationId).sort()
       .map(invocation_id => ({ invocation_id, n: 1 })));
     assert.deepEqual(await window(), { calls: before.calls + 3, micros: before.micros });
+    // Three critic starts consumed window calls and two settled: the candidate's bindings are unchanged.
+    assert.deepEqual(digestsOf(await resolveAs('planning')), digestsOf(resolved));
   } finally {
     release();
     await Promise.all(runs);

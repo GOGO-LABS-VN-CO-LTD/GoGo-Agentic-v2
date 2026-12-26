@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { GrantSchema } from '../../src/contracts/expansion.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
-import { workflowKey } from '../../src/persistence/commands.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/postgres.ts';
 import { claimTelegramPlanning, TelegramPlanningAttempts } from '../../src/persistence/telegram-planning-claim.ts';
@@ -16,6 +14,7 @@ import { PolicyGate } from '../../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../../src/persistence/policy.ts';
 import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { fixtureDeployment, provision } from './pg-fixture.ts';
+import { projectGoalCreate } from './fixtures/telegram-planning-lane.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
 
@@ -33,19 +32,7 @@ export async function telegramPlanningClaimCases({ admin, goal, other, owner, co
     install: (revision: number) => Promise<unknown> };
 }) {
   const scope = scopeKey(goal.scope);
-  // Project the create (sequence 1) on a fresh lineage, as TemporalStore.commit does.
-  const project = async (path: GoalPath) => {
-    const key = workflowKey(fixtureDeployment.environmentId, path);
-    const lineage = randomUUID();
-    const token = canonicalDigest({ fixture: 'create-projection', goal: path.goalId });
-    await withConnection(admin, async sql => {
-      await sql.query(`INSERT INTO v2.workflow_steps (scope_id,goal_id,sequence,lineage,token,fingerprint,phase,wait,approval_requested)
-        VALUES ($1,$2,1,$3,$4,$4,'intake',NULL,false)`, [scope, path.goalId, lineage, token]);
-      await sql.query(`UPDATE v2.goal_heads SET workflow_key=$3, workflow_lineage=$4, workflow_sequence=1, workflow_token=$5,
-        workflow_phase='intake' WHERE scope_id=$1 AND goal_id=$2`, [scope, path.goalId, key, lineage, token]);
-    });
-    return { path, logicalRunId: `goal-${key}`, createCursor: { sequence: 1, token } };
-  };
+  const project = (path: GoalPath) => projectGoalCreate(admin, path);
   const input = await project(goal);
   const token = input.createCursor.token;
   const { workerBroker, worker, readerBroker, reader, binding } = commission;

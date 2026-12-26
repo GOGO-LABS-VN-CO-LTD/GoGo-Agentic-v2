@@ -11,7 +11,6 @@ import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/diges
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
-import { deny } from '../../src/contracts/scope.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { ArtifactDecryptor } from '../../src/persistence/brain.ts';
 import { goalArtifactCollector } from '../../src/context/artifacts.ts';
@@ -39,7 +38,7 @@ import { ClaimedCliDispatch, ClaimedPlannerDispatch, ClaimedProviderRequests, Cl
 import type { ClaimedDispatchOutcome, CliJournal } from '../../src/persistence/telegram-planning-trusted.ts';
 import { resolveClaimedPlanBindings } from '../../src/persistence/telegram-planning-authority.ts';
 import { readClaimedAssemblyFacts } from '../../src/persistence/telegram-claimed-assembly.ts';
-import { assembleClaimedCandidate, claimedCritique, claimedCritiqueRequests, claimedResolverReader } from '../../src/reasoning/claimed-assembly.ts';
+import { assembleClaimedCandidate, claimedCritique, claimedCritiqueRequests } from '../../src/reasoning/claimed-assembly.ts';
 import { buildClaimedTurn, TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
 import { claimedRuntimeDigestVersion } from '../../src/planning/telegram-claimed-authority.ts';
 import { modelIdentity } from '../../src/reasoning/routes.ts';
@@ -272,7 +271,7 @@ export async function telegramPlanningCliDispatchCases(input: {
   assert.equal(canonicalDigest(assemblyFacts.turn), canonicalDigest(live.turn));
   const assemblyPath = { ...live.goal, planId: live.claimRef.planId };
   const assemblyDigests = await workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read' }, sql =>
-    resolveClaimedPlanBindings(sql, worker, assemblyPath, { binding: () => binding, reader: () => deny('claimed_review_reader_unused') }));
+    resolveClaimedPlanBindings(sql, worker, assemblyPath, { binding: () => binding, open: () => Promise.reject(new Error('claimed_review_open_unused')) }));
   assert.ok(assemblyDigests);
   const digests = { effectiveConfigDigest: assemblyDigests.effectiveConfigDigest,
     grantSnapshotDigest: assemblyDigests.grantSnapshotDigest, budgetPolicyDigest: assemblyDigests.budgetPolicyDigest };
@@ -313,17 +312,21 @@ export async function telegramPlanningCliDispatchCases(input: {
   assert.deepEqual(built.requests.map(request => [request.profile, request.slot]),
     ['ba', 'architecture', 'qa', 'security'].map(slot => ['dependencies', slot]));
   assert.deepEqual(assemblyDenials, []);
-  // The publish review reader is built per call from the attempt the resolver verified and the caller's own context: a
-  // citation read of the candidate's evidence equals the export manifest; an equal but distinct context is refused.
-  const reviewPorts = { binding: () => binding, reader: claimedResolverReader({ broker: workerBroker, binding: () => binding, claims,
-    planning: input.planning, open: snapshotOnly }) };
-  const reviewed = await workerBroker.transactions.run(worker, { purpose: 'planning', action: 'read' }, sql =>
-    resolveClaimedPlanBindings(sql, worker, assemblyPath, reviewPorts));
-  assert.ok(reviewed);
-  const reviewEvidence = (context: TenantContext) => reviewed.review.readEvidence(context, assemblyPath, [live.turn.input, ...live.turn.evidence],
-    new AbortController().signal);
+  // TGP-P1b I4 (tgp1b-i3a-decisions.md ruling 4): the publish review reads on the caller's own transaction, as the
+  // worker's publish runs it (purpose planning, the shared recovery lock): a citation read of the candidate's evidence
+  // equals the export manifest; an equal but distinct context, or no transaction, is refused.
+  const reviewPorts = { binding: () => binding, open: snapshotOnly };
+  const reviewEvidence = (context: TenantContext, onTransaction = true) => workerBroker.transactions.run(worker,
+    { purpose: 'planning', action: 'read', recoveryShared: true }, async sql => {
+      const reviewed = await resolveClaimedPlanBindings(sql, worker, assemblyPath, reviewPorts);
+      assert.ok(reviewed);
+      return reviewed.review.readEvidence(context, assemblyPath, [live.turn.input, ...live.turn.evidence], new AbortController().signal,
+        'citation', onTransaction ? sql : undefined);
+    });
   assert.equal((await reviewEvidence(worker)).manifestDigest, canonicalDigest(exportedManifest));
   await assert.rejects(reviewEvidence({ ...worker }), (error: unknown) => error instanceof Error && error.message === 'claimed_evidence_binding');
+  await assert.rejects(reviewEvidence(worker, false),
+    (error: unknown) => error instanceof Error && error.message === 'claimed_review_transaction_required');
   // Assembly and request building wrote nothing: no turn, start, handoff or usage row.
   assert.deepEqual(await writes(), writesBefore);
 
@@ -433,7 +436,7 @@ export async function telegramPlanningCliDispatchCases(input: {
   // (assembly and critic handoff under `reason`, Commands under `planning`). Equal bindings through every path; the
   // three digests are the versioned formulas over authoritative rows.
   const planPath = { ...live.goal, planId: live.claimRef.planId };
-  const resolverPorts = { binding: () => binding, reader: () => deny('claimed_review_reader_unused') };
+  const resolverPorts = { binding: () => binding, open: () => Promise.reject(new Error('claimed_review_open_unused')) };
   const resolveAs = (purpose: 'reason' | 'planning', path = planPath) => workerBroker.transactions.run(worker, { purpose, action: 'read' },
     sql => resolveClaimedPlanBindings(sql, worker, path, resolverPorts));
   const digestsOf = (value: Awaited<ReturnType<typeof resolveAs>>) => value && { effectiveConfigDigest: value.effectiveConfigDigest,

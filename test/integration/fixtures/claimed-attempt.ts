@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { canonicalDigest } from '../../../src/contracts/digests.ts';
 import type { TenantContext } from '../../../src/contracts/identity.ts';
-import { deny } from '../../../src/contracts/scope.ts';
 import type { GoalPath } from '../../../src/contracts/scope.ts';
 import { productionPlannerRoute } from '../../../src/entry/production-planning.ts';
 import type { PlannerTurn } from '../../../src/entry/production-planning.ts';
@@ -10,7 +9,7 @@ import { ArtifactEncryption } from '../../../src/persistence/brain.ts';
 import type { ArtifactDecryptor } from '../../../src/persistence/brain.ts';
 import { PolicyGate } from '../../../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../../../src/persistence/policy.ts';
-import type { ConnectionPool } from '../../../src/persistence/postgres.ts';
+import type { ConnectionPool, Sql } from '../../../src/persistence/postgres.ts';
 import { readClaimedAssemblyFacts } from '../../../src/persistence/telegram-claimed-assembly.ts';
 import { resolveClaimedPlanBindings } from '../../../src/persistence/telegram-planning-authority.ts';
 import { TelegramPlanningAttempts } from '../../../src/persistence/telegram-planning-claim.ts';
@@ -35,7 +34,6 @@ import { buildClaimedTurn, criticSlot } from '../../../src/persistence/telegram-
 import type { TelegramPlanningTurns } from '../../../src/persistence/telegram-planning-turns.ts';
 import { PlanCritic } from '../../../src/planning/critique.ts';
 import { PostgresCritiqueLedger } from '../../../src/planning/critique-ledger.ts';
-import { claimedResolverReader } from '../../../src/reasoning/claimed-assembly.ts';
 import { claimedCritiqueDispatch } from '../../../src/reasoning/claimed-critique.ts';
 import { runClaimedCritique } from '../../../src/reasoning/claimed-planning.ts';
 import { emptyGoalIntake } from '../../fixtures/goal-artifacts.ts';
@@ -108,7 +106,7 @@ export async function assembleClaimedAttempt(attempt: ClaimedAttempt, store: Pic
   const facts = await readClaimedAssemblyFacts(workerBroker.transactions, worker, binding, claimRef, goal);
   const path = { ...goal, planId: claimRef.planId };
   const resolved = await workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read' }, sql =>
-    resolveClaimedPlanBindings(sql, worker, path, { binding: () => binding, reader: () => deny('claimed_review_reader_unused') }));
+    resolveClaimedPlanBindings(sql, worker, path, { binding: () => binding, open: () => Promise.reject(new Error('claimed_review_open_unused')) }));
   assert.ok(resolved);
   const reader = (exportUse: 'synthesis' | 'challenger') => claimedEvidenceReader({ broker: workerBroker, worker, binding: () => binding,
     claims: facts.claims, planning, claim: claimRef, goal, turn: facts.turn, exportUse, open: snapshotOnly(attempt.decrypt) });
@@ -173,12 +171,11 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
 }
 
 // The worker's Commands as the reasoning worker composes it: the attempt's publish grant for `plan.publish` and the claimed
-// resolver wired into claimedCommandAuthority, the claimed reader opening the snapshot key only.
-export function claimedWorkerCommands(attempt: ClaimedAttempt) {
-  const { workerBroker, binding, claims, receipt, decrypt } = attempt;
-  const { planning } = claimedAttemptPorts(attempt);
+// resolver wired into claimedCommandAuthority, its review reading on the publish transaction with the snapshot key only.
+// `afterFence`: a test barrier once the publish transaction holds the attempt's fences and Goal head.
+export function claimedWorkerCommands(attempt: ClaimedAttempt, afterFence?: (sql: Sql) => Promise<void>) {
+  const { workerBroker, binding, receipt, decrypt } = attempt;
   return new Commands(workerBroker.transactions, { gate: new PolicyGate(workerBroker),
     grant: (_caller, { operation }) => Promise.resolve(operation === 'plan.publish' ? receipt.grant : undefined) }, emptyGoalIntake,
-  claimedCommandAuthority(undefined, { binding: () => binding, reader: claimedResolverReader({ broker: workerBroker, binding: () => binding,
-    claims, planning, open: snapshotOnly(decrypt) }) }));
+  claimedCommandAuthority(undefined, { binding: () => binding, open: snapshotOnly(decrypt), ...(afterFence && { afterFence }) }));
 }

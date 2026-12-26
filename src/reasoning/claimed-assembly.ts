@@ -13,9 +13,6 @@ import type { CritiqueAuthority } from '../planning/critique.ts';
 import { buildClaimedPlanningAuthority } from '../planning/telegram-claimed-authority.ts';
 import type { ClaimedAuthorityInput } from '../planning/telegram-claimed-authority.ts';
 import type { TelegramPlanningClaims } from '../planning/telegram-planning-manifest.ts';
-import type { ClaimedPlanPorts } from '../persistence/telegram-planning-authority.ts';
-import { claimedEvidenceReader } from './claimed-evidence.ts';
-import type { ClaimedEvidenceInput } from './claimed-evidence.ts';
 
 type Reader = Pick<ContextCollector, 'use'>;
 
@@ -88,12 +85,4 @@ export async function claimedCritiqueRequests(context: TenantContext, goal: Goal
   const built = critiqueRequests(plan, critique.policy, critique.requirements, inputs, manifestDigest);
   if (built.some(request => !meets(request.profile, profile))) return { kind: 'parked', code: 'claimed_critique_profile' } as const;
   return { kind: 'ready', requests: built, requestDigests: built.map(request => canonicalDigest(request)) } as const;
-}
-
-// Production reader factory for the claimed resolver (publish review): one claimed reader per verified attempt and
-// caller context. Review reads are citations (the resolver forces the stage), so the export slot is never used.
-export function claimedResolverReader(base: Omit<ClaimedEvidenceInput, 'worker' | 'claim' | 'goal' | 'turn' | 'exportUse'>):
-  ClaimedPlanPorts['reader'] {
-  return ({ context, goal, claim, turn }) => claimedEvidenceReader({ ...base, worker: context, claim, goal, turn,
-    exportUse: 'challenger' });
 }

@@ -22,6 +22,8 @@ import type { ClaimedAttempt } from './fixtures/claimed-attempt.ts';
 import { telegramProductionLaneFixture, telegramText } from './fixtures/telegram-lane.ts';
 import { commissionTelegramPlanning, projectGoalCreate } from './fixtures/telegram-planning-lane.ts';
 import { prepareClaimedSynthesis } from './telegram-planning-start.ts';
+import { revokeTelegramPlanningDirectInput } from '../../src/persistence/telegram-planning-manifest.ts';
+import { blockedBy, holderPid, holdInTransaction, pending } from './fixtures/lock-barrier.ts';
 import { telegramSnapshotTestKey } from './telegram-planning-turns.ts';
 
 // TGP-P1b I3b (#574, tgp1b-i3a-decisions.md rulings 3 and 5) on its own database, commissioned at the fixture default cap
@@ -29,11 +31,14 @@ import { telegramSnapshotTestKey } from './telegram-planning-turns.ts';
 // candidate and the exact critique requests from durable inputs; the four dependencies-profile critic slots as claimed
 // Claude CLI turns through the real launcher supervisor and claimedCritiqueDispatch; PlanCritic attesting each verdict
 // through PostgresCritiqueLedger; bind at candidate.revision - 1; publish through the worker's Commands with
-// claimedCommandAuthority; an ACK-loss resubmission; a row-5 restart after a blocked slot with durable zero-effect counts.
+// claimedCommandAuthority, its review read on the publish transaction (I4, 0129); both orders against the Owner's
+// direct-input revoke proven with pg_blocking_pids; an ACK-loss resubmission; a row-5 restart after a blocked slot with
+// durable zero-effect counts.
 // Test qualification: the attesting writer is the fixture `runtime_admin` login (fixtureBroker, assumeAppRole). It proves
 // the flow, not the production critique-writer login of the claimed worker (an I6 composition item).
-export async function telegramPublishCase(t: TestContext, { admin, app, runtimeAdmin, journal, owner }: {
-  admin: ConnectionPool; app: ConnectionPool; runtimeAdmin: ConnectionPool; journal: DenialAuthority; owner: TenantContext }) {
+export async function telegramPublishCase(t: TestContext, { admin, app, runtimeAdmin, journal, owner, race }: {
+  admin: ConnectionPool; app: ConnectionPool; runtimeAdmin: ConnectionPool; journal: DenialAuthority; owner: TenantContext;
+  race: ConnectionPool }) {
   const began = performance.now();
   const signal = new AbortController().signal;
   const lane = await telegramProductionLaneFixture(admin, app, journal, owner, 'pg-publish');
@@ -56,6 +61,7 @@ export async function telegramPublishCase(t: TestContext, { admin, app, runtimeA
   const attempt: ClaimedAttempt = { admin, workerBroker, worker, binding, claims, goal, receipt, claimRef, decrypt, ...prepared };
   const { planning } = claimedAttemptPorts(attempt);
   const scope = scopeKey(goal.scope);
+  const environmentId = binding.environmentId;
   const one = async (statement: string, values: unknown[] = []) => withConnection(admin, async sql => (await sql.query(statement, values)).rows[0]);
 
   // Synthesis, then the candidate and its four requests; the handoff seals them.
@@ -143,24 +149,52 @@ export async function telegramPublishCase(t: TestContext, { admin, app, runtimeA
   assert.equal(sessions.length, 4);
   assert.equal(new Set(verdicts.map(item => item.sessionId)).size, 4);
 
-  // Bind once at candidate.revision - 1, then the identical envelope through the worker's Commands with the claimed
-  // resolver wired in. The publish grant is the attempt's.
-  // Needs I4 (tgp1b-i3a-decisions.md ruling 4): until every claimed evidence read in requirePlanCritique runs on the publish
-  // transaction, the nested collector transaction's grant lookup needs a third worker connection on the two-connection
-  // app pool and times out (transaction_authority_timeout, 5 s), so this publish denies.
+  // Bind once at candidate.revision - 1; the identical envelope then goes through the worker's Commands with the claimed
+  // resolver wired in (the publish grant is the attempt's). I4 (tgp1b-i3a-decisions.md ruling 4): the publish reads its
+  // review evidence on its own transaction (0129), so it needs no other worker connection behind its fences, and both
+  // orders against the Owner's direct-input revoke serialize on the route-manifest key.
   const commands = claimedWorkerCommands(attempt);
   const head = async () => z.object({ revision: z.coerce.number(), plan_id: z.string().nullable(), admission_open: z.boolean(), sequence: z.coerce.number() })
     .parse(await one('SELECT revision, plan_id, admission_open, sequence FROM v2.goal_heads WHERE scope_id = $1 AND goal_id = $2', [scope, goal.goalId]));
   const before = await head();
   assert.equal(before.revision, again.candidate.plan.revision - 1);
-  const published = await publishClaimedCandidate(publishPorts(commands), claimRef, again.candidate);
-  assert.equal(published.kind, 'published', JSON.stringify(published));
-  if (published.kind !== 'published') throw new Error('unreachable');
-  assert.deepEqual(published.command, claimedPublishCommand(claimRef, again.candidate).command);
+  const { command, requestHash } = claimedPublishCommand(claimRef, again.candidate);
+  assert.deepEqual(await turns.bindPublish(claimRef, { commandId: command.commandId, requestHash, expectedRevision: command.expectedRevision }),
+    { kind: 'bound', commandId: command.commandId, expectedRevision: command.expectedRevision });
+  const boundEffects = { ...afterBlock, starts: 4, sessions: 4, verdicts: 4, bound: command.commandId };
+  assert.deepEqual(await effects(), boundEffects);
+  const restoreAuthorization = async () => assert.equal(await withConnection(admin, async sql => (await sql.query(
+    `UPDATE v2.telegram_planning_input_authorizations SET revoked_at = NULL WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)`,
+    [environmentId, binding.route.routeId, 'direct-input-1'])).rowCount), 1);
+  // Revoke first: the revoke holds the route-manifest key exclusive and is paused before commit; the publish waits on it
+  // (pg_blocking_pids), then sees the revoked authorization and denies with zero publish effects.
+  const revokeHeld = holdInTransaction('publish revoke-first');
+  const revoking = pending(revokeTelegramPlanningDirectInput(race, binding, 'direct-input-1', revokeHeld.hook));
+  const revokePid = await holderPid(revokeHeld, [revoking]);
+  const blockedPublish = pending(commands.execute(worker, command));
+  assert.equal((await blockedBy(admin, revokeHeld, revokePid, [revoking, blockedPublish], 'publish waits on revoke')).length, 1);
+  revokeHeld.release();
+  assert.equal(await revoking, true);
+  await assert.rejects(blockedPublish, (error: unknown) => error instanceof Error && error.message === 'claimed_review_direct_input');
+  assert.deepEqual(await head(), before);
+  assert.deepEqual(await effects(), boundEffects);
+  await restoreAuthorization();
+  // Publish first: the publish holds its fences and the Goal head (paused once the resolver holds them); the revoke waits
+  // on it, the publish commits once, then the revoke commits.
+  const publishHeld = holdInTransaction('publish-first');
+  const publishing = pending(claimedWorkerCommands(attempt, publishHeld.hook).execute(worker, command));
+  const publishPid = await holderPid(publishHeld, [publishing]);
+  const revokeAfter = pending(revokeTelegramPlanningDirectInput(race, binding, 'direct-input-1'));
+  assert.equal((await blockedBy(admin, publishHeld, publishPid, [publishing, revokeAfter], 'revoke waits on publish')).length, 1);
+  publishHeld.release();
+  const event = await publishing;
+  assert.equal(await revokeAfter, true);
+  const published = { kind: 'published' as const, command, event };
   const after = await head();
   assert.deepEqual([after.plan_id, after.admission_open, after.sequence], [claimRef.planId, false, before.sequence + 1]);
-  const publishedEffects = { ...afterBlock, starts: 4, sessions: 4, verdicts: 4, plans: 1, inbox: 1, bound: published.command.commandId };
+  const publishedEffects = { ...boundEffects, plans: 1, inbox: 1 };
   assert.deepEqual(await effects(), publishedEffects);
+  await restoreAuthorization();
   // ACK loss: the same worker rebuilds and resubmits the identical bound envelope; the complete receipt equals the
   // original, and nothing moves.
   const replayed = await publishClaimedCandidate(publishPorts(commands), claimRef, again.candidate);

@@ -1166,11 +1166,16 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await telegramProductionLaneCase(suite, { admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo, race });
     });
 
-  await t.test('#574 TGP-P1b I3b a fresh claimed attempt is critiqued, attested, bound and published once through Commands',
+  await t.test('#574 TGP-P1b I3b/I4 a fresh claimed attempt is critiqued, attested, bound and published once; revoke and publish serialize',
     { timeout: 60_000 }, async suite => {
       const { db, caseJournal } = await telegramDatabase(suite, 'v2_telegram_publish');
+      // I4 (tgp1b-i3a-decisions.md ruling 4): the revoke-vs-publish orders need a revoke connection apart from the worker's
+      // app pool and the one-connection admin pool, which observes `pg_blocking_pids`.
+      const race = pool('v2_telegram_publish', undefined, 2);
+      suite.after(() => close(race));
       const { telegramPublishCase } = await import('./telegram-publish.ts');
-      await telegramPublishCase(suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, journal: caseJournal, owner: contexts.gogo });
+      await telegramPublishCase(suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, journal: caseJournal, owner: contexts.gogo,
+        race });
     });
 
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {

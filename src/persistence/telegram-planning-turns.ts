@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ScopedEvidence } from '../context/collection.ts';
-import { canonicalDigest, planDigest } from '../contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest } from '../contracts/digests.ts';
 import { PlanVersionSchema } from '../contracts/domain.ts';
 import type { PlanVersion } from '../contracts/domain.ts';
 import { GrantRefSchema } from '../contracts/expansion.ts';
@@ -177,7 +177,8 @@ export class TelegramPlanningTurns {
 
   // tgp1b-storage.md commit 2: the sealed candidate of the attempt and its exact critique requests, recorded once after
   // the planner turn's authorship (0125). The candidate's revision is the fenced create head's + 1; the database checks
-  // it, the Goal and plan ID, and that the planner turn is authored. Same bytes again return the stored handoff.
+  // it, the exact scoped path, the canonical digest of the bytes sent and that the planner turn is authored; it also takes
+  // these same fence and Goal locks itself. Same bytes again return the stored handoff.
   handoff(claim: PlanningClaimRef, candidateInput: PlanVersion, requestDigests: readonly string[], signal?: AbortSignal):
     Promise<ClaimedHandoffOutcome> {
     const candidate = PlanVersionSchema.parse(candidateInput);
@@ -189,7 +190,7 @@ export class TelegramPlanningTurns {
       await lockGoal(sql, goal, 'metadata');
       const { rows } = await sql.query('SELECT v2.record_telegram_planning_handoff($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb) AS handoff',
         [id.parse(claim.attemptId), id.parse(claim.planId), id.parse(claim.grantId), digest.parse(claim.grantSetDigest),
-          candidate.revision, planDigest(candidate), JSON.stringify(candidate), JSON.stringify(requests)]);
+          candidate.revision, planDigest(candidate), planBytes(candidate), JSON.stringify(requests)]);
       const stored = Handoff.parse(rows[0]?.handoff);
       if (typeof stored === 'string') return { kind: 'parked', code: stored } as const;
       if (stored.candidateRevision !== candidate.revision || stored.candidateDigest !== planDigest(candidate)) {

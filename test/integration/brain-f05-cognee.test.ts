@@ -42,7 +42,7 @@
 // - Equality at D / token expiry tick, clock step, suspend/resume, deployed-topology route inventory: mini lane
 //   (brain-real) on the isolated deployment; CI only checks fail-closed on missing evidence.
 import assert from 'node:assert/strict';
-import { createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
+import { createPrivateKey, generateKeyPairSync, randomUUID, X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -56,7 +56,6 @@ import type { AdmissionIssuer, AdmissionScope } from '../../src/brain/receiver-t
 import { searchBodyBytes } from '../../src/brain/receiver-wire.ts';
 import type { ReceiverFrame } from '../../src/brain/receiver-wire.ts';
 import { sha256 } from '../../src/contracts/digests.ts';
-import { withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
 import { f05BarrierPool, gateApplication, LockHold, receiverLogin, statementGone, waitFor, withHolds } from './brain-f05-barrier.ts';
@@ -202,68 +201,6 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       assert.equal(evidence.includes(jwt), false, file);
     }
   });
-  await t.test('B1 F-05 direct route: forged, mis-bound and unreserved admission tokens at the gate admit and read nothing',
-    async () => {
-      assert.ok(seed, 'seed step ran');
-      // Setup reads (register, cognify, export) end below an acknowledged boundary; only the window after it counts.
-      const boundary = await collectorBoundary(stack);
-      const attemptsBefore = frontAttempts(stack).length;
-      const issuer: AdmissionIssuer = { issuer: stack.issuer, kid: stack.kid, privateKey: createPrivateKey(stack.admissionKey) };
-      const peer = (pem: { cert: Buffer }) => sha256(new X509Certificate(pem.cert).raw);
-      const scope = (topK = 1): AdmissionScope => ({ environmentId: 'dev-fixture', callerScopeId: 'f05/gogo/brain',
-        brainScopeId: 'f05-brain-scope', brainId: 'f05-brain', datasetId: seed!.datasetId, action: 'search',
-        actorId: 'f05-actor', principalId: 'f05-principal', role: 'service', scopeEpoch: 1, grantId: 'f05-grant',
-        grantRevision: 1, grantEpoch: 1, credentialEpoch: 1, registryIncarnation: 1, searchMode: 'CHUNKS', topK });
-      const body = (topK = 1) => searchBodyBytes({ datasetIds: [seed!.datasetId], searchType: 'CHUNKS', queryText: 'ferry', topK });
-      const mint = (overrides: Partial<{ issuer: AdmissionIssuer; audience: string; peer: string; bytes: Buffer;
-        scope: AdmissionScope; deadline: number }> = {}) => mintAdmissionToken(overrides.issuer ?? issuer, {
-        audience: overrides.audience ?? stack.audience, reservationId: randomUUID(), dispatchId: randomUUID(),
-        requestDigest: sha256(overrides.bytes ?? body()), peerDigest: overrides.peer ?? peer(stack.receivers[0]),
-        deadline: overrides.deadline ?? Date.now() + 20_000, scope: overrides.scope ?? scope(),
-      }, Date.now()).token;
-      const otherKey = generateKeyPairSync('ed25519').privateKey;
-      const expiring = mint({ deadline: Date.now() + 1_200 });
-      await new Promise(resolve => setTimeout(resolve, 2_500));
-      // [label, token or null, presenting receiver leaf, body]. Every case is one connection through the front.
-      const cases: [string, string | null, { cert: Buffer; key: Buffer }, Buffer][] = [
-        ['unreserved, otherwise valid', mint(), stack.receivers[0], body()],
-        ['signature by another key', mint({ issuer: { ...issuer, privateKey: otherKey } }), stack.receivers[0], body()],
-        ['unknown kid', mint({ issuer: { ...issuer, kid: 'f05-other-kid' } }), stack.receivers[0], body()],
-        ['other issuer', mint({ issuer: { ...issuer, issuer: 'urn:gogo:f05:other' } }), stack.receivers[0], body()],
-        ['other audience', mint({ audience: 'urn:gogo:f05:other-gate' }), stack.receivers[0], body()],
-        ['bound to the other receiver leaf', mint({ peer: peer(stack.receivers[1]) }), stack.receivers[0], body()],
-        ['bytes differ from the bound digest', mint(), stack.receivers[0], body(2)],
-        ['body scope differs from the token scope', mint({ bytes: body(2) }), stack.receivers[0], body(2)],
-        ['expired at the gate clock', expiring, stack.receivers[0], body()],
-        ['no admission header', null, stack.receivers[0], body()],
-        ['unpinned same-CA receiver leaf', mint({ peer: peer(stack.unpinnedReceiver) }), stack.unpinnedReceiver, body()],
-      ];
-      for (const [label, token, client, bytes] of cases) {
-        const response = await front('/api/v1/search', { method: 'POST', client, body: bytes,
-          headers: { 'content-type': 'application/json', ...(token ? { [admissionHeader]: token } : {}) } });
-        assert.equal(response.status, 403, label);
-        assert.equal(response.body.length, 0, label + ': nothing released');
-      }
-      // A = 0: no spend row. E = 0: no gate-listener request reached Cognee and no dataset read happened.
-      const spends = await withConnection(admin, client => client.query('SELECT count(*)::int AS n FROM v2.brain_admission_spends'));
-      assert.equal(spends.rows[0]?.n, 0);
-      const end = await collectorBoundary(stack);
-      const window = collectorWindow(stack, boundary);
-      assert.equal(window.complete, true, 'collector window has no gap or restart');
-      assert.deepEqual(window.entries.filter(event => event.listener === 'gate'), [], 'no request reached Cognee');
-      assert.deepEqual(window.reads, [], 'no dataset read, correlated or not');
-      assert.ok(end > boundary);
-      // Zero resend: exactly one front attempt per request, each on the gate route.
-      const deadline = Date.now() + 15_000;
-      while (frontAttempts(stack).length < attemptsBefore + cases.length && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 250));
-      }
-      const attempts = frontAttempts(stack).slice(attemptsBefore);
-      assert.equal(attempts.length, cases.length);
-      for (const line of attempts) assert.match(line, new RegExp(`sni=${stack.gateIdentity.replaceAll('.', '\\.')} upstream=\\S+:8443`));
-      t.diagnostic(`f05 direct-route cases=${cases.length} A=0 E=0 attempts=${attempts.length}`);
-    });
-
   await t.test('B1 F-05 direct route: the admin listener never runs a search, even for the dataset owner', async () => {
     assert.ok(seed, 'seed step ran');
     const boundary = await collectorBoundary(stack);
@@ -388,6 +325,106 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
   const arrivedLine = (label: string, arrival: Arrival) =>
     `f05 barrier ${label} pid=${arrival.pid} user=${arrival.user} app=${arrival.application} waits_on=${arrival.waitingOn} `
     + `blockers=${arrival.blockers.join('/')} at=${new Date(arrival.observedAt).toISOString()}`;
+
+  // F-05: every negative differs from an admissible request in exactly one thing. The chain reserves and mints a real
+  // admission (the receiver's request to the gate is withheld before any byte leaves, so R stands minted and unspent);
+  // the oracle then presents that admission with one defect at a time, each with the genuine bearer, body and pinned
+  // receiver leaf unless the defect is that very input. A = 0 and no gate-listener entry across all negatives, then the
+  // genuine admission itself admits once (R/A/E = 1/1/1): each refusal came from the check its defect targets, not from
+  // a missing reservation.
+  let admissible: ReceiverFrame | undefined;
+  await t.test('B1 F-05 direct route: forged, mis-bound and unreserved admission tokens at the gate admit and read nothing',
+    async () => {
+      assert.ok(chain && seed, 'chain built by the control step');
+      const built = chain;
+      const tap = tapAdmissionTokens({ withhold: true });
+      let result: Dispatched;
+      try {
+        result = await built.dispatch('direct-route', { mode: 'CHUNKS', topK: 1, query }, new Date(Date.now() + 40_000));
+      } finally {
+        tap.restore();
+      }
+      const frame = result.frame;
+      assert.ok(frame, 'frame observed');
+      admissible = frame;
+      assert.deepEqual(result.outcome, { kind: 'error', error: 'unavailable' }, 'the withheld forward is an unknown outcome');
+      assert.equal(tap.tokens.length, 1, 'one admission minted');
+      const [genuine] = tap.tokens;
+      assert.ok(genuine);
+      assert.ok(genuine.cert.equals(stack.receivers[0].cert), 'minted for the pinned receiver leaf');
+      const row = await ledgerRow(built, frame.dispatchId);
+      assert.ok(row && row.spend === null, 'R minted, not spent');
+      const claims = JSON.parse(Buffer.from(genuine.token.split('.')[1] ?? '', 'base64url').toString('utf8')) as {
+        jti: string; rsv: string; dsp: string; rqd: string; cnf: string; ddl: number; scp: AdmissionScope };
+      const issuer: AdmissionIssuer = { issuer: stack.issuer, kid: stack.kid, privateKey: createPrivateKey(stack.admissionKey) };
+      const peer = (pem: { cert: Buffer }) => sha256(new X509Certificate(pem.cert).raw);
+      const otherBody = searchBodyBytes({ datasetIds: [seed.datasetId], searchType: 'CHUNKS', queryText: query, topK: 2 });
+      // Same reservation, dispatch and jti as the genuine admission unless the override is the defect.
+      const remint = (overrides: Partial<{ issuer: AdmissionIssuer; audience: string; peer: string; bytes: Uint8Array;
+        reservationId: string; deadline: number }> = {}) => mintAdmissionToken(overrides.issuer ?? issuer, {
+        audience: overrides.audience ?? stack.audience, reservationId: overrides.reservationId ?? claims.rsv,
+        dispatchId: claims.dsp, requestDigest: overrides.bytes ? sha256(overrides.bytes) : claims.rqd,
+        peerDigest: overrides.peer ?? claims.cnf, deadline: overrides.deadline ?? claims.ddl, scope: claims.scp,
+      }, Date.now(), claims.jti).token;
+      const otherKey = generateKeyPairSync('ed25519').privateKey;
+      const expiring = remint({ deadline: Date.now() + 1_200 });
+      await new Promise(resolve => setTimeout(resolve, 2_500));
+      const body = Buffer.from(frame.body);
+      // [label, token or null, presenting leaf, body, authorization or null].
+      const cases: [string, string | null, { cert: Buffer; key: Buffer }, Buffer, string | null][] = [
+        ['unreserved, otherwise valid', remint({ reservationId: randomUUID() }), stack.receivers[0], body, frame.bearer],
+        ['signature by another key', remint({ issuer: { ...issuer, privateKey: otherKey } }), stack.receivers[0], body, frame.bearer],
+        ['unknown kid', remint({ issuer: { ...issuer, kid: 'f05-other-kid' } }), stack.receivers[0], body, frame.bearer],
+        ['other issuer', remint({ issuer: { ...issuer, issuer: 'urn:gogo:f05:other' } }), stack.receivers[0], body, frame.bearer],
+        ['other audience', remint({ audience: 'urn:gogo:f05:other-gate' }), stack.receivers[0], body, frame.bearer],
+        ['bound to the other receiver leaf', remint({ peer: peer(stack.receivers[1]) }), stack.receivers[0], body, frame.bearer],
+        ['presented by the other pinned receiver leaf', genuine.token, stack.receivers[1], body, frame.bearer],
+        ['bytes differ from the bound digest', genuine.token, stack.receivers[0], otherBody, frame.bearer],
+        ['body scope differs from the token scope', remint({ bytes: otherBody }), stack.receivers[0], otherBody, frame.bearer],
+        ['expired at the gate clock', expiring, stack.receivers[0], body, frame.bearer],
+        ['no admission header', null, stack.receivers[0], body, frame.bearer],
+        ['unpinned same-CA receiver leaf', remint({ peer: peer(stack.unpinnedReceiver) }), stack.unpinnedReceiver, body, frame.bearer],
+        // F-01: the bearer is part of the admission. Missing, or another native credential, burns nothing.
+        ['no bearer', genuine.token, stack.receivers[0], body, null],
+        ['another native bearer', genuine.token, stack.receivers[0], body, 'Bearer f05.other.native-jwt'],
+      ];
+      const attemptsBefore = frontAttempts(stack).length;
+      const before = await built.totals();
+      const boundary = await collectorBoundary(stack);
+      for (const [label, token, client, bytes, bearer] of cases) {
+        const response = await front('/api/v1/search', { method: 'POST', client, body: bytes, headers: {
+          'content-type': 'application/json', ...(token ? { [admissionHeader]: token } : {}),
+          ...(bearer ? { authorization: bearer } : {}) } });
+        assert.equal(response.status, 403, label);
+        assert.equal(response.body.length, 0, label + ': nothing released');
+      }
+      await collectorBoundary(stack);
+      const window = collectorWindow(stack, boundary);
+      const after = await built.totals();
+      assert.deepEqual([after.reservations - before.reservations, after.spends - before.spends,
+        after.receipts - before.receipts], [0, 0, 0], 'negatives add R/A/E = 0/0/0');
+      assert.equal(window.complete, true, 'collector window has no gap or restart');
+      assert.deepEqual(window.entries.filter(event => event.listener === 'gate'), [], 'no negative reached Cognee');
+      assert.deepEqual(window.reads, [], 'no dataset read, correlated or not');
+      assert.equal((await ledgerRow(built, frame.dispatchId))?.spend, null, 'the admission is still unspent');
+      // The genuine admission, as the receiver would have sent it, admits exactly once.
+      const control = await measured(built, () => front('/api/v1/search', { method: 'POST', client: stack.receivers[0], body,
+        headers: { 'content-type': 'application/json', [admissionHeader]: genuine.token, authorization: frame.bearer } }));
+      assert.equal(control.value.status, 200, 'the otherwise admissible request is admitted');
+      assert.deepEqual([control.R, control.A, control.E, control.searches], [0, 1, 1, 1], 'one A, one E, one search');
+      const spent = await ledgerRow(built, frame.dispatchId);
+      assert.deepEqual([spent?.spend, spent?.execution, spent?.backend_operation], ['admitted', 'timely', f05Operations.CHUNKS]);
+      assert.equal(observedReads(control.window, frame.dispatchId, 'CHUNKS', 'direct-route control'), f05Operations.CHUNKS);
+      // Zero resend: exactly one front attempt per request, each on the gate route.
+      const deadline = Date.now() + 15_000;
+      while (frontAttempts(stack).length < attemptsBefore + cases.length + 1 && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      const attempts = frontAttempts(stack).slice(attemptsBefore);
+      assert.equal(attempts.length, cases.length + 1);
+      for (const line of attempts) assert.match(line, new RegExp(`sni=${stack.gateIdentity.replaceAll('.', '\\.')} upstream=\\S+:8443`));
+      t.diagnostic(`f05 direct-route negatives=${cases.length} A=0 E=0, admissible control A/E=1/1 attempts=${attempts.length}`);
+    });
 
   // ---- Decision 4: real U (brain-f05-use.ts). The production Brain composition inside an Activity context; U is the
   // gateway's use event for this invocation, correlated with the dispatch (frame), the sealed result the receiver
@@ -734,15 +771,21 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     });
 
   await t.test('B1 F-05 restart with the ledger intact: the frame replayed through receivers adds R/A/E/U = 0/0/0/0', async () => {
-    assert.ok(chain && raced && replica, 'chain built and the replica race ran');
+    assert.ok(chain && raced && replica && admissible, 'chain built, the direct-route issuance exists and the replica race ran');
     const built = chain;
     const { frame } = raced;
     const restarted = await built.restartReceiver();
+    // F-05: the dispatch collision is a second legitimate issuance (the direct-route issuance) sent as its own frame
+    // (its handle, claim, bearer, body and deadline) with the raced dispatch ID, not random bytes, so the refusal is
+    // not "unknown handle". R rebuilds the request binding from that issuance's claim and refuses the borrowed
+    // dispatch ID there (reserve_brain_receiver: f.request_id = dispatch), before UNIQUE (dispatch_id) is reached;
+    // that issuance is already reserved by now, so the ledger catalog case is what asserts the constraint exists.
     const replays: [string, ReceiverFrame, number][] = [
       ['restarted receiver, same frame', frame, restarted.port],
       ['replica, same frame', frame, replica.port],
       ['restarted receiver, same handle, another dispatch ID', { ...frame, dispatchId: randomUUID() }, restarted.port],
-      ['restarted receiver, same dispatch ID, another handle', { ...frame, handle: randomBytes(32) }, restarted.port],
+      ['restarted receiver, another legitimate issuance with the same dispatch ID', { ...admissible, dispatchId: raced.dispatchId },
+        restarted.port],
     ];
     const cell = await measured(built, async () => {
       const outcomes: string[] = [];

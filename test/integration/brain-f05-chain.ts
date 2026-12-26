@@ -63,8 +63,11 @@ export type F05Chain = Awaited<ReturnType<typeof startF05Chain>>;
  * Oracle observation of the admission tokens receivers send to the gate: wraps node:https `request` (and re-syncs the
  * builtin ESM bindings the receiver imported) to copy the `x-gogo-brain-admission` header and the client leaf, then
  * calls the original with the same arguments. Nothing is altered; `restore` puts the original property back.
+ * With `withhold`, the request carrying a token is refused before any byte leaves (the receiver sees a failed
+ * forward): the reservation stays minted and unspent, so the oracle can present that exact admission itself (F-05:
+ * negatives that differ from an admissible request in one thing only).
  */
-export function tapAdmissionTokens() {
+export function tapAdmissionTokens({ withhold = false }: { withhold?: boolean } = {}) {
   const https = createRequire(import.meta.url)('node:https') as typeof import('node:https');
   const descriptor = Object.getOwnPropertyDescriptor(https, 'request');
   assert.ok(descriptor && typeof descriptor.value === 'function', 'node:https request');
@@ -75,7 +78,10 @@ export function tapAdmissionTokens() {
       if (!arg || typeof arg !== 'object' || arg instanceof URL) continue;
       const options = arg as { headers?: Record<string, unknown>; cert?: unknown };
       const token = options.headers?.[admissionHeader];
-      if (typeof token === 'string' && Buffer.isBuffer(options.cert)) tokens.push({ token, cert: options.cert, at: Date.now() });
+      if (typeof token === 'string' && Buffer.isBuffer(options.cert)) {
+        tokens.push({ token, cert: options.cert, at: Date.now() });
+        if (withhold) throw new Error('f05 oracle: admission withheld before any byte was sent');
+      }
     }
     return Reflect.apply(original, https, args) as ReturnType<typeof https.request>;
   };

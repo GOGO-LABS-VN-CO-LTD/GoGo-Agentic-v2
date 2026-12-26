@@ -131,7 +131,8 @@ export async function resolveClaimedPlanBindings(sql: Sql, worker: TenantContext
     // The review reads every ref as a citation: under the direct input's citation authorization and the files'
     // `caller_evidence_read/read/reason`, never a disclosure use (tgp1b-intake-design.md §3).
     review: { requirements: claims.requirements, ownerQuestions: claimedOwnerQuestions(attempt.request_revision),
-      readEvidence: critiqueEvidenceReader(ports.reader({ context: worker, goal, claim, turn }), 'citation') },
+      // Lazy: resolving bindings reads no evidence; the reader is built only when the review actually reads.
+      readEvidence: (...args) => critiqueEvidenceReader(ports.reader({ context: worker, goal, claim, turn }), 'citation')(...args) },
   };
 }
 

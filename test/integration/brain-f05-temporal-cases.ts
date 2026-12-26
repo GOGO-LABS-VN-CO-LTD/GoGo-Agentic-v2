@@ -14,6 +14,7 @@ import { gateApplication, LockHold, receiverLogin, statementGone, withHolds } fr
 import type { Arrival } from './brain-f05-barrier.ts';
 import type { F05Chain } from './brain-f05-chain.ts';
 import type { D2Reader } from './brain-d2-fixture.ts';
+import { observedReads } from './brain-f05-stack.ts';
 import type { collectorWindow, F05Stack } from './brain-f05-stack.ts';
 import { startF05Temporal } from './brain-f05-temporal.ts';
 import type { F05Execution, F05Temporal } from './brain-f05-temporal.ts';
@@ -200,8 +201,8 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
         assert.equal(cell.window.complete, true, `${label}: collector window complete`);
         assert.equal(cell.window.entries.find(event => event.listener === 'gate' && event.path === '/api/v1/search')?.dispatch,
           row.dispatch_id, `${label}: recorder dispatch = ledger dispatch`);
-        assert.deepEqual(cell.window.reads.filter(event => event.dispatch && event.dispatch !== row.dispatch_id), [],
-          `${label}: no read attributed to another dispatch`);
+        assert.equal(observedReads(cell.window, row.dispatch_id, mode, label), row.backend_operation,
+          `${label}: E names the observed operation`);
         t.diagnostic(`f05 temporal ${label} R/A/E/U=1/1/1/1 dispatch=${row.dispatch_id} run=${execution.runId}`);
       } finally {
         await execution?.close();

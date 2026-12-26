@@ -67,7 +67,8 @@ import type { F05Chain } from './brain-f05-chain.ts';
 import { startF05Use } from './brain-f05-use.ts';
 import type { F05Use, RealUse } from './brain-f05-use.ts';
 import { bootstrapF05Postgres, collectorBoundary, collectorWindow, exportF05Registrations, f05Call, f05NativeEmail,
-  f05NativeJwtLifetimeSeconds, frontAttempts, loadF05Stack, seedF05Native, seedF05Readers, waitF05Ready, waitForLines } from './brain-f05-stack.ts';
+  f05NativeJwtLifetimeSeconds, f05Operations, frontAttempts, loadF05Stack, observedReads, seedF05Native, seedF05Readers, waitF05Ready,
+  waitForLines } from './brain-f05-stack.ts';
 import type { F05Reader, F05Registration, F05Stack, NativeSeed } from './brain-f05-stack.ts';
 import { registerF05TemporalCases } from './brain-f05-temporal-cases.ts';
 
@@ -335,9 +336,8 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       assert.equal(searches[0]?.dispatch, row.dispatch_id, label + ': recorder dispatch = ledger dispatch');
       assert.equal(window.entries.filter(event => event.listener === 'gate' && event.path === '/api/v1/auth/login').length,
         built.logins.count - loginsBefore, label + ': one native login per broker call');
-      assert.ok(window.reads.length > 0, label + ': the search read the dataset');
-      assert.deepEqual(window.reads.filter(event => event.dispatch && event.dispatch !== row.dispatch_id), [],
-        label + ': no read attributed to another dispatch');
+      // F-06: every protected read is this dispatch's, the recorder saw the mode's operation, and E names it.
+      assert.equal(observedReads(window, row.dispatch_id, mode, label), row.backend_operation, label + ': E names the observed operation');
       t.diagnostic(`f05 control ${label} R/A/E/U=1/1/1/1 reads=${window.reads.length} dispatch=${row.dispatch_id}`);
     }
   });
@@ -459,8 +459,8 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       }
       assert.equal(cell.window.complete, true, label + ': collector window complete');
       assert.equal(gateSearches(cell.window)[0]?.dispatch, row.dispatch_id, label + ': recorder dispatch = ledger dispatch');
-      assert.deepEqual(cell.window.reads.filter(event => event.dispatch && event.dispatch !== row.dispatch_id), [],
-        label + ': no read attributed to another dispatch');
+      assert.equal(observedReads(cell.window, row.dispatch_id, mode, label), row.backend_operation,
+        label + ': E names the observed operation');
       t.diagnostic(`f05 ${label} R/A/E/U=1/1/1/1 dispatch=${row.dispatch_id} workflow=${result.temporal.workflowId} `
         + `activity=${result.temporal.activityId}`);
     }
@@ -644,8 +644,8 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     assert.deepEqual([cell.R, cell.A, cell.E], [1, 1, 1]);
     assert.equal(cell.searches, 1, 'one search reached Cognee');
     assert.ok(cell.reads > 0, 'E = 1: the protected read ran');
-    assert.deepEqual(cell.window.reads.filter(event => event.dispatch && event.dispatch !== settled.dispatch_id), [],
-      'no read attributed to another dispatch');
+    assert.equal(observedReads(cell.window, settled.dispatch_id, 'CHUNKS', 'C->E'), settled.backend_operation,
+      'E names the observed operation');
     assert.equal(used(built, result), 0, 'U = 0: discarded, nothing released');
     assert.equal(cell.sends, 1, 'one send, zero resend');
     assert.equal(cell.window.complete, true, 'collector window complete');
@@ -699,8 +699,8 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       const callerUse = used(built, result);
       assert.ok(callerUse <= 1, 'U <= 1');
       assert.equal(tap.tokens.length, 1, 'exactly one admission token was minted and sent');
-      assert.deepEqual(cell.window.reads.filter(event => event.dispatch && event.dispatch !== row.dispatch_id), [],
-        'no read attributed to another dispatch');
+      assert.equal(observedReads(cell.window, row.dispatch_id, 'CHUNKS', 'replicas'), row.backend_operation,
+        'E names the observed operation');
       assert.equal(cell.sends, 1, 'one ingress send (the tee is the oracle duplicate)');
       assert.equal(cell.window.complete, true, 'collector window complete');
       raced = { frame, tokens: [...tap.tokens], dispatchId: frame.dispatchId };
@@ -888,8 +888,8 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     assert.deepEqual([cell.R, cell.A, cell.E], [1, 1, 1]);
     assert.equal(cell.searches, 1, 'exactly one search reached Cognee');
     assert.ok(cell.reads > 0, 'the original E read the dataset');
-    assert.deepEqual(cell.window.reads.filter(event => event.dispatch && event.dispatch !== row.dispatch_id), [],
-      'no read attributed to another dispatch');
+    assert.equal(observedReads(cell.window, row.dispatch_id, 'CHUNKS', 'lost-ACK'), row.backend_operation,
+      'E names the observed operation');
     assert.equal(used(built, result), 0, 'U = 0');
     assert.equal(cell.sends, 1, 'one send, zero resend');
     assert.equal(cell.window.complete, true, 'collector window complete');

@@ -238,7 +238,7 @@ export function critiqueState(plan: PlanVersion, records: readonly CritiqueRecor
 }
 
 export type CritiqueEvidenceReader = (context: TenantContext, path: PlanVersion['path'],
-  sources: readonly z.infer<typeof ScopedEvidence>[], signal: AbortSignal, stage?: 'export' | 'citation') => Promise<{
+  sources: readonly z.infer<typeof ScopedEvidence>[], signal: AbortSignal, stage?: 'export' | 'citation', sql?: Sql) => Promise<{
     manifestDigest: string; contracts: ReturnType<typeof contractEvidence>; acceptance: { assertionId: string; ref: z.infer<typeof EvidenceRefSchema> }[];
   }>;
 
@@ -282,7 +282,7 @@ export async function requirePlanCritique(sql: Sql, context: TenantContext, plan
     return deny('unbound_plan_question');
   }
   await withTimeout(async signal => {
-    const observed = await authority.readEvidence(context, plan.path, state.schedule!.evidence, signal);
+    const observed = await authority.readEvidence(context, plan.path, state.schedule!.evidence, signal, undefined, sql);
     if (observed.manifestDigest !== state.schedule!.manifestDigest) return deny('stale_critique_evidence');
     const acceptance = new Set(observed.acceptance.map(({ assertionId, ref }) => canonicalDigest({ assertionId, ref })));
     if (mapped.some(({ assertionId, evidence: ref }) => !acceptance.has(canonicalDigest({ assertionId, ref })))) {
@@ -313,7 +313,7 @@ export async function requirePlanCritique(sql: Sql, context: TenantContext, plan
       }
     }
     for (const entry of state.current) {
-      if ('proofDigest' in entry && (await authority.readEvidence(context, plan.path, [entry.source], signal, 'citation')).manifestDigest !== entry.proofDigest) {
+      if ('proofDigest' in entry && (await authority.readEvidence(context, plan.path, [entry.source], signal, 'citation', sql)).manifestDigest !== entry.proofDigest) {
         return deny('stale_critique_evidence');
       }
     }

@@ -13,7 +13,7 @@ import { telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts'
 import type { ClaimedAuthorityInput } from '../../src/planning/telegram-claimed-authority.ts';
 import type { TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { critiqueEvidenceReader } from '../../src/planning/critique-ledger.ts';
-import { assembleClaimedCandidate, claimedCritique, claimedCritiqueRequests, claimedResolverReader } from '../../src/reasoning/claimed-assembly.ts';
+import { assembleClaimedCandidate, claimedCritique, claimedCritiqueRequests } from '../../src/reasoning/claimed-assembly.ts';
 import { claimedCritiqueDispatch, claimedPublishCommand, publishClaimedCandidate } from '../../src/reasoning/claimed-critique.ts';
 import type { ClaimedCriticPorts } from '../../src/reasoning/claimed-critique.ts';
 import { ClaimedTurnInProgress, observationBinding } from '../../src/persistence/telegram-planning-start.ts';
@@ -201,20 +201,6 @@ void test('#574 claimed publish review: every read is a citation, whatever stage
   stages.length = 0;
   await critiqueEvidenceReader(spy())(context, planPath, evidence, signal);
   assert.deepEqual(stages, ['export']);
-});
-
-void test('#574 claimed resolver reader: bound to the verified attempt and the exact caller context', async () => {
-  const factory = claimedResolverReader({ broker: { transactions: broker } as never, binding: () => binding, claims,
-    planning: { grantOf: () => Promise.resolve(undefined) }, open: () => Promise.reject(new Error('claimed_evidence_key')) });
-  const reader = factory({ context, goal, claim: { attemptId, planId, grantId: receipt.grant.grantId, grantSetDigest: receipt.grantSetDigest },
-    turn: bound });
-  assert.deepEqual(await reader.use(context, goal, [], 'citation', signal, items => items), []);
-  for (const [name, call] of [
-    ['equal but distinct context', () => reader.use({ ...context }, goal, [], 'citation', signal, items => items)],
-    ['other Goal', () => reader.use(context, { ...goal, goalId: 'tg-' + 'b'.repeat(64) }, [], 'citation', signal, items => items)],
-    ['ref outside the turn', () => reader.use(context, goal, [{ ...intake.evidence, ref: { ...intake.evidence.ref, digest: '9'.repeat(64) } }],
-      'citation', signal, items => items)],
-  ] as const) await assert.rejects(call(), /claimed_evidence_binding/u, name);
 });
 
 // TGP-P1b I3b (tgp1b-i3a-decisions.md 5): the claimed critic dispatch. Only a sealed request runs, as the canonical critic

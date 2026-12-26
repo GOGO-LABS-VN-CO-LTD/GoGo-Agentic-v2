@@ -23,6 +23,22 @@ import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../../src
 import { assembleClaimedCandidate, claimedCritique, claimedCritiqueRequests } from '../../../src/reasoning/claimed-assembly.ts';
 import { claimedEvidenceReader } from '../../../src/reasoning/claimed-evidence.ts';
 import { claimedPromptOf } from './claimed-prompts.ts';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { fileCliJournal } from '../../../deploy/g5/host/g5-cli-supervisor.ts';
+import type { ContextCollector } from '../../../src/context/collection.ts';
+import { productionCriticRoute } from '../../../src/entry/production-planning.ts';
+import { Commands } from '../../../src/persistence/commands.ts';
+import { claimedCommandAuthority } from '../../../src/persistence/telegram-planning-authority.ts';
+import { ClaimedCliDispatch } from '../../../src/persistence/telegram-planning-trusted.ts';
+import { buildClaimedTurn, criticSlot } from '../../../src/persistence/telegram-planning-turns.ts';
+import type { TelegramPlanningTurns } from '../../../src/persistence/telegram-planning-turns.ts';
+import { PlanCritic } from '../../../src/planning/critique.ts';
+import { PostgresCritiqueLedger } from '../../../src/planning/critique-ledger.ts';
+import { claimedResolverReader } from '../../../src/reasoning/claimed-assembly.ts';
+import { claimedCritiqueDispatch } from '../../../src/reasoning/claimed-critique.ts';
+import { runClaimedCritique } from '../../../src/reasoning/claimed-planning.ts';
+import { emptyGoalIntake } from '../../fixtures/goal-artifacts.ts';
 
 // TGP-P1b (#574): one claimed attempt driven down its positive path on real roles, reusable by the publish, I6 and
 // Temporal cases. The planner is a counting fake behind the real provider adapter (ClaimedPlannerDispatch), the provider
@@ -113,4 +129,56 @@ export async function assembleClaimedAttempt(attempt: ClaimedAttempt, store: Pic
   assert.equal(built.kind, 'ready', JSON.stringify(built));
   if (built.kind !== 'ready') throw new Error('unreachable');
   return { candidate: assembled.candidate, critique, requests: built.requests, requestDigests: built.requestDigests, challenger, facts };
+}
+
+// The claimed critic of one attempt: the real launcher supervisor (exit records under `directory`) over a fake Claude CLI
+// that answers each request's own review disciplines with a clear verdict citing the first supplied evidence ref, on the
+// bound session and the pinned model. `compose` builds a fresh worker composition each call (a restart): the claimed
+// dispatch over the sealed request digests and PlanCritic attesting through PostgresCritiqueLedger with `attestor`.
+// Test qualification: `attestor` is a fixture writer; the production critique-writer login is an I6 composition item.
+export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, facts, directory, attestor }: {
+  turns: TelegramPlanningTurns; facts: NonNullable<Awaited<ReturnType<TelegramPlanningTurns['facts']>>>; directory: string;
+  attestor: ConstructorParameters<typeof PostgresCritiqueLedger>[1] }) {
+  const { admin, workerBroker, worker, binding, claims, receipt } = attempt;
+  const { planning, policy } = claimedAttemptPorts(attempt);
+  const criticTurn = (requestDigest: string) => buildClaimedTurn({ receipt, claims, facts, slot: criticSlot(requestDigest), requestDigest,
+    route: productionCriticRoute });
+  const sample = criticTurn('0'.repeat(64));
+  const served = sample.invocation.requested;
+  const sessions: string[] = [];
+  const Prompt = z.object({ review: z.array(z.object({ discipline: z.string() })), evidence: z.array(z.object({ ref: z.unknown() })) });
+  const supervisor = new ClaimedCliDispatch(admin, binding.environmentId, sample.tool.manifestId, ({ sessionId, prompt }) => {
+    sessions.push(sessionId);
+    const asked = Prompt.parse(JSON.parse(prompt));
+    return Promise.resolve({ receipt: { raw: { source: 'claude_result' as const, eventId: sessionId, usage: { input_tokens: 4, output_tokens: 2 } },
+      served, servedSource: 'provider_reported' as const, providerRequestId: null, completedTurn: true as const },
+    output: { reviews: asked.review.map(({ discipline }) => ({ discipline, verdict: 'clear', citations: [asked.evidence[0]!.ref], objections: [] })) } });
+  }, await fileCliJournal(join(directory, 'exits')));
+  const observationKey = randomBytes(32);
+  const criticStore = (turn: ClaimedTurn) => new ClaimedPlanningStore(workerBroker.transactions, worker, turn,
+    new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',
+    new ClaimedReceiptVerifier(admin, binding.environmentId, () => Promise.resolve({ kind: 'missing' })));
+  const ledger = new PostgresCritiqueLedger(workerBroker.transactions, attestor);
+  const compose = (sealed: readonly string[], challenger: Pick<ContextCollector, 'use'>,
+    beforePrepare: (turn: ClaimedTurn) => Promise<void> = () => Promise.resolve()) => {
+    const dispatch = claimedCritiqueDispatch({ worker, sealed, reader: challenger, turn: criticTurn,
+      prepare: async (turn, stop) => { await beforePrepare(turn); return turns.prepare(turn, stop); },
+      critique: (turn, prompt, stop) => runClaimedCritique({ broker: workerBroker.transactions, policy, context: worker, planning, turn,
+        turnDigest: canonicalDigest(turn), route: productionCriticRoute, leaseMs: CLAIMED_SYNTHESIS_LEASE_MS, signal: stop },
+      { start: startClaimedPlanningTurn, store: criticStore(turn), dispatch: (bound, leaseId, text) => supervisor.dispatch(bound, leaseId, text) }, prompt),
+      queueAndNotify: () => assert.fail('a claimed critic slot is never queued here') });
+    return { dispatch, critic: new PlanCritic(ledger, challenger, dispatch, () => Promise.reject(new Error('finding_closure_unused'))) };
+  };
+  return { sessions, criticTurn, compose };
+}
+
+// The worker's Commands as the reasoning worker composes it: the attempt's publish grant for `plan.publish` and the claimed
+// resolver wired into claimedCommandAuthority, the claimed reader opening the snapshot key only.
+export function claimedWorkerCommands(attempt: ClaimedAttempt) {
+  const { workerBroker, binding, claims, receipt, decrypt } = attempt;
+  const { planning } = claimedAttemptPorts(attempt);
+  return new Commands(workerBroker.transactions, { gate: new PolicyGate(workerBroker),
+    grant: (_caller, { operation }) => Promise.resolve(operation === 'plan.publish' ? receipt.grant : undefined) }, emptyGoalIntake,
+  claimedCommandAuthority(undefined, { binding: () => binding, reader: claimedResolverReader({ broker: workerBroker, binding: () => binding,
+    claims, planning, open: snapshotOnly(decrypt) }) }));
 }

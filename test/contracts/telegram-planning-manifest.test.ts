@@ -8,7 +8,7 @@ import { telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts'
 import { launcherTool, modelIdentity } from '../../src/reasoning/routes.ts';
 import { telegramPlanningManifestBytes, verifyTelegramPlanningManifest } from '../../src/planning/telegram-planning-manifest.ts';
 import type { SignedTelegramPlanningManifest, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
-import { planningLauncherRows, planningTestClaims, planningTestKey, planningTestNow, signPlanningManifest } from '../fixtures/telegram-planning-manifest.ts';
+import { planningLauncherRows, planningTestClaims, planningTestDirectInput, planningTestKey, planningTestNow, signPlanningManifest } from '../fixtures/telegram-planning-manifest.ts';
 import { gogo, workspace } from './fixtures.ts';
 
 const environmentId = 'tg-production';
@@ -229,4 +229,30 @@ void test('#574 TGP-P1b the installer verifies against the pinned Owner key, app
     assert.throws(() => verifyTelegramPlanningManifest({ claims: draft, signature: signed.signature }, verifying),
       { message: 'planning_manifest_invalid' });
   }
+});
+
+void test('#574 TGP-P1b the direct-input authorization is optional, versioned and bound to the pinned destinations', () => {
+  // Absent: the manifest still verifies, byte-identical to before; every claimed turn parks on the missing authorization.
+  assert.equal(verifyTelegramPlanningManifest(signed, verifying).claims.directInputUse, undefined);
+  const authorized = planningTestClaims({ environmentId, scope: gogo, route, signerKeyId: key.signerKeyId, directInput: true });
+  assert.deepEqual(verifyTelegramPlanningManifest(signPlanningManifest(authorized, key.privateKey), verifying).claims.directInputUse,
+    planningTestDirectInput);
+  const change = (mutate: (direct: Record<string, unknown>) => void) => {
+    const draft = structuredClone(authorized) as unknown as { directInputUse: Record<string, unknown> };
+    mutate(draft.directInputUse);
+    return signPlanningManifest(draft as unknown as TelegramPlanningClaims, key.privateKey);
+  };
+  for (const mutate of [
+    (direct: Record<string, unknown>) => { direct.destinations = { synthesis: 'claude', challenger: 'claude' }; },
+    (direct: Record<string, unknown>) => { direct.destinations = { synthesis: 'openrouter', challenger: 'openrouter' }; },
+    (direct: Record<string, unknown>) => { direct.uses = ['synthesis', 'synthesis']; },
+  ]) assert.throws(() => verifyTelegramPlanningManifest(change(mutate), verifying), { message: 'planning_manifest_direct_input' });
+  for (const mutate of [
+    (direct: Record<string, unknown>) => { direct.version = 2; },
+    (direct: Record<string, unknown>) => { direct.requestRevision = 2; },
+    (direct: Record<string, unknown>) => { direct.uses = []; },
+    (direct: Record<string, unknown>) => { direct.uses = ['publish']; },
+    (direct: Record<string, unknown>) => { direct.subject = 'owner'; },
+    (direct: Record<string, unknown>) => { delete direct.authorizationId; },
+  ]) assert.throws(() => verifyTelegramPlanningManifest(change(mutate), verifying), { message: 'planning_manifest_invalid' });
 });

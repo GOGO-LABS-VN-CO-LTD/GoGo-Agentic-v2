@@ -29,6 +29,7 @@ export async function installTelegramPlanningManifest(pool: ConnectionPool, sign
     if (saved.rows.length) {
       if (saved.rows[0]?.manifest_digest !== verified.digest) throw new Error('planning_manifest_conflict');
       await bindRouteWindow(sql, claims);
+      await recordDirectInputAuthorization(sql, claims, verified.digest);
       return verified;
     }
     try {
@@ -43,7 +44,41 @@ export async function installTelegramPlanningManifest(pool: ConnectionPool, sign
       throw error;
     }
     await bindRouteWindow(sql, claims);
+    await recordDirectInputAuthorization(sql, claims, verified.digest);
     return verified;
+  }));
+}
+
+// tgp1b-intake-design.md §1: the live record of a signed direct-input authorization, appended once by the first
+// manifest that signs it. A later revision signing the same authorization ID for another worker or request revision
+// is a conflict; a revoked record stays revoked (0128 policies).
+async function recordDirectInputAuthorization(sql: Sql, claims: TelegramPlanningClaims, manifestDigest: string) {
+  const direct = claims.directInputUse;
+  if (!direct) return;
+  await sql.query(`INSERT INTO v2.telegram_planning_input_authorizations (environment_id, route_id, authorization_id, scope_id,
+      manifest_digest, worker_actor, worker_principal, request_revision) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+    ON CONFLICT (environment_id, route_id, authorization_id) DO NOTHING`,
+  [claims.environmentId, claims.routeId, direct.authorizationId, scopeKey(claims.scope), manifestDigest, claims.worker.actorId,
+    claims.worker.principalId, direct.requestRevision]);
+  const row = (await sql.query(`SELECT scope_id, worker_actor, worker_principal, request_revision::int AS request_revision
+    FROM v2.telegram_planning_input_authorizations WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)`,
+  [claims.environmentId, claims.routeId, direct.authorizationId])).rows[0];
+  if (!row || row.scope_id !== scopeKey(claims.scope) || row.worker_actor !== claims.worker.actorId
+      || row.worker_principal !== claims.worker.principalId || row.request_revision !== direct.requestRevision) {
+    throw new Error('planning_manifest_conflict');
+  }
+}
+
+// The Owner's independent revocation of a direct-input authorization (v2_provision). True when this call revoked it;
+// false when it was already revoked or never recorded. Nothing re-enables it.
+export async function revokeTelegramPlanningDirectInput(pool: ConnectionPool, binding: Pick<PlanningClaimsBinding, 'environmentId' | 'route'>,
+  authorizationId: string) {
+  return withConnection(pool, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL ROLE v2_provision');
+    const result = await sql.query(`UPDATE v2.telegram_planning_input_authorizations SET revoked_at = clock_timestamp()
+      WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3) AND revoked_at IS NULL`,
+    [binding.environmentId, binding.route.routeId, authorizationId]);
+    return result.rowCount === 1;
   }));
 }
 

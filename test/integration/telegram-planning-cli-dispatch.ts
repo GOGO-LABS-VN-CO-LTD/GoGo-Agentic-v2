@@ -38,6 +38,8 @@ import { ClaimedCliDispatch, ClaimedPlannerDispatch, ClaimedProviderRequests, Cl
   ClaimedReconciler, claimedDispatchCorrelation } from '../../src/persistence/telegram-planning-trusted.ts';
 import type { ClaimedDispatchOutcome, CliJournal } from '../../src/persistence/telegram-planning-trusted.ts';
 import { resolveClaimedPlanBindings } from '../../src/persistence/telegram-planning-authority.ts';
+import { readClaimedAssemblyFacts } from '../../src/persistence/telegram-claimed-assembly.ts';
+import { assembleClaimedCandidate, claimedCritique, claimedCritiqueRequests, claimedResolverReader } from '../../src/reasoning/claimed-assembly.ts';
 import { buildClaimedTurn, TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
 import { claimedRuntimeDigestVersion } from '../../src/planning/telegram-claimed-authority.ts';
 import { modelIdentity } from '../../src/reasoning/routes.ts';
@@ -67,6 +69,8 @@ export async function telegramPlanningCliDispatchCases(input: {
   binding: PlanningClaimsBinding; policy: ClaimedStart['policy']; planning: ClaimedStart['planning'];
   live: { goal: GoalPath; receipt: PlanningClaimReceipt; claimRef: PlanningClaimRef; turn: ClaimedTurn };
   decrypt?: ArtifactDecryptor | undefined;
+  // The winner's synthesis store (start cases): its settled, authored reply is what I3 assembles.
+  synthesis?: Pick<ClaimedPlanningStore, 'settle'> | undefined;
 }) {
   const { admin, claims, worker, workerBroker, binding, live } = input;
   const scope = scopeKey(live.goal.scope);
@@ -258,6 +262,71 @@ export async function telegramPlanningCliDispatchCases(input: {
   }
   assert.deepEqual(await writes(), writesBefore);
 
+  // I3 (tgp1b-sliceb-design.md §1, tgp1b-intake-design.md §1/§3) on real roles: the candidate is assembled from the sealed
+  // planner draft through the claimed reader. The durable inputs come from one worker transaction under the full live
+  // check; the settlement and author from the synthesis store; the digests from the one live resolver.
+  assert.ok(input.synthesis, 'claimed assembly needs the winner synthesis store');
+  const settledSynthesis = await input.synthesis.settle();
+  assert.ok(settledSynthesis?.author && settledSynthesis.observationDigest);
+  const assemblyFacts = await readClaimedAssemblyFacts(workerBroker.transactions, worker, binding, live.claimRef, live.goal);
+  assert.equal(canonicalDigest(assemblyFacts.turn), canonicalDigest(live.turn));
+  const assemblyPath = { ...live.goal, planId: live.claimRef.planId };
+  const assemblyDigests = await workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read' }, sql =>
+    resolveClaimedPlanBindings(sql, worker, assemblyPath, { binding: () => binding, reader: () => deny('claimed_review_reader_unused') }));
+  assert.ok(assemblyDigests);
+  const digests = { effectiveConfigDigest: assemblyDigests.effectiveConfigDigest,
+    grantSnapshotDigest: assemblyDigests.grantSnapshotDigest, budgetPolicyDigest: assemblyDigests.budgetPolicyDigest };
+  const assemblyDenials: DenialReceipt[] = [];
+  const synthesisReader = claimedEvidenceReader({ broker: workerBroker, worker, binding: () => binding, claims, planning: input.planning,
+    claim: live.claimRef, goal: live.goal, turn: live.turn, exportUse: 'synthesis', open: snapshotOnly,
+    denials: denial => assemblyDenials.push(denial) });
+  const assemblyInput = { claims: assemblyFacts.claims, manifestDigest: assemblyFacts.manifestDigest, binding, receipt: live.receipt,
+    request: { revision: live.receipt.requestRevision, digest: live.receipt.requestDigest }, goal: live.goal, head: assemblyFacts.head,
+    worker: worker.principal.subject, membershipEpoch: worker.scopeEpoch, scopeEpoch: worker.scopeEpoch, turn: assemblyFacts.turn,
+    facts: assemblyFacts.facts, route: productionPlannerRoute, settlement: settledSynthesis.usage, outputDigest: settledSynthesis.outputDigest,
+    observationDigest: settledSynthesis.observationDigest, author: settledSynthesis.author, replyDigest: canonicalDigest(settledSynthesis.output),
+    ownerQuestions: [], digests, context: worker, reply: settledSynthesis.output, signal: new AbortController().signal };
+  // RED: the generic goal-artifact collector cannot read the direct input (no grant on the intake Brain).
+  receipts.length = 0;
+  await assert.rejects(assembleClaimedCandidate({ ...assemblyInput, reader: collector }),
+    (error: unknown) => error instanceof Error && error.message === 'evidence_denied');
+  // GREEN: the claimed reader. The candidate is the fenced head's revision + 1, the attempt's plan, authored by the worker,
+  // citing the direct input and the snapshot file; a restart builds the same bytes.
+  const assembled = await assembleClaimedCandidate({ ...assemblyInput, reader: synthesisReader });
+  assert.equal(assembled.kind, 'assembled', JSON.stringify(assembled));
+  if (assembled.kind !== 'assembled') throw new Error('unreachable');
+  const claimedCandidate = assembled.candidate;
+  assert.equal(claimedCandidate.plan.revision, assemblyFacts.head.revision + 1);
+  assert.deepEqual(claimedCandidate.plan.path, assemblyPath);
+  assert.deepEqual(claimedCandidate.plan.requestedBy, worker.principal.subject);
+  assert.deepEqual(claimedCandidate.plan.planning.provenance.map(item => item.kind).sort(), ['file', 'input']);
+  const reassembled = await assembleClaimedCandidate({ ...assemblyInput, reader: synthesisReader });
+  assert.ok(reassembled.kind === 'assembled' && reassembled.candidate.canonicalBytes === claimedCandidate.canonicalBytes);
+  // The exact critique requests the handoff seals: the signed minimum profile (standard) is met by this medium-floor
+  // route's dependencies review, four slots, over the evidenceId-sorted export under the challenger slot.
+  const critique = claimedCritique({ candidate: claimedCandidate, authority: assembled.authority, claims: assemblyFacts.claims,
+    owner: assemblyFacts.owner, settlement: settledSynthesis.usage });
+  const built = await claimedCritiqueRequests(worker, live.goal, reader, critique, assemblyFacts.claims.critique.profile,
+    new AbortController().signal);
+  assert.equal(built.kind, 'ready');
+  assert.ok(built.kind === 'ready');
+  assert.deepEqual(built.requests.map(request => [request.profile, request.slot]),
+    ['ba', 'architecture', 'qa', 'security'].map(slot => ['dependencies', slot]));
+  assert.deepEqual(assemblyDenials, []);
+  // The publish review reader is built per call from the attempt the resolver verified and the caller's own context: a
+  // citation read of the candidate's evidence equals the export manifest; an equal but distinct context is refused.
+  const reviewPorts = { binding: () => binding, reader: claimedResolverReader({ broker: workerBroker, binding: () => binding, claims,
+    planning: input.planning, open: snapshotOnly }) };
+  const reviewed = await workerBroker.transactions.run(worker, { purpose: 'planning', action: 'read' }, sql =>
+    resolveClaimedPlanBindings(sql, worker, assemblyPath, reviewPorts));
+  assert.ok(reviewed);
+  const reviewEvidence = (context: TenantContext) => reviewed.review.readEvidence(context, assemblyPath, [live.turn.input, ...live.turn.evidence],
+    new AbortController().signal);
+  assert.equal((await reviewEvidence(worker)).manifestDigest, canonicalDigest(exportedManifest));
+  await assert.rejects(reviewEvidence({ ...worker }), (error: unknown) => error instanceof Error && error.message === 'claimed_evidence_binding');
+  // Assembly and request building wrote nothing: no turn, start, handoff or usage row.
+  assert.deepEqual(await writes(), writesBefore);
+
   // The sealed handoff carrying exactly these critique requests, recorded by the worker through the 0125 writer (the
   // planner turn was authored by the start cases). Its candidate revision is the fenced create head's + 1.
   // The fourth slot is the fresh pending start the revoked authorization refuses (tgp1b-revoke-cas-design.md, CAS first).
@@ -329,7 +398,7 @@ export async function telegramPlanningCliDispatchCases(input: {
   // (assembly and critic handoff under `reason`, Commands under `planning`). Equal bindings through every path; the
   // three digests are the versioned formulas over authoritative rows.
   const planPath = { ...live.goal, planId: live.claimRef.planId };
-  const resolverPorts = { binding: () => binding, readEvidence: () => deny('claimed_review_reader_unused') };
+  const resolverPorts = { binding: () => binding, reader: () => deny('claimed_review_reader_unused') };
   const resolveAs = (purpose: 'reason' | 'planning', path = planPath) => workerBroker.transactions.run(worker, { purpose, action: 'read' },
     sql => resolveClaimedPlanBindings(sql, worker, path, resolverPorts));
   const digestsOf = (value: Awaited<ReturnType<typeof resolveAs>>) => value && { effectiveConfigDigest: value.effectiveConfigDigest,

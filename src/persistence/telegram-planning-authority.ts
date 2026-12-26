@@ -3,8 +3,10 @@ import type { PlanDigests } from '../contracts/admission.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, id, sameScope, sameSubject } from '../contracts/scope.ts';
-import type { PlanPath } from '../contracts/scope.ts';
-import type { CritiqueEvidenceReader, PlanReviewAuthority } from '../planning/critique-ledger.ts';
+import type { GoalPath, PlanPath } from '../contracts/scope.ts';
+import type { ContextCollector } from '../context/collection.ts';
+import { critiqueEvidenceReader } from '../planning/critique-ledger.ts';
+import type { PlanReviewAuthority } from '../planning/critique-ledger.ts';
 import { claimedRuntimeDigestVersion } from '../planning/telegram-claimed-authority.ts';
 import { claimedOwnerQuestions } from '../planning/telegram-synthesis-prompt.ts';
 import type { PlanningClaimsBinding } from '../planning/telegram-planning-manifest.ts';
@@ -16,6 +18,7 @@ import { requireTelegramPlanningLive } from './telegram-planning-claim.ts';
 import type { PlanningClaimRef } from './telegram-planning-claim.ts';
 import { readTelegramPlanningManifest } from './telegram-planning-manifest.ts';
 import { ClaimedTurnSchema } from './telegram-planning-turns.ts';
+import type { ClaimedTurn } from './telegram-planning-turns.ts';
 
 // TGP-P1b slice B §2 (#574, tgp1b-sliceb-design.md): the one live resolver of a claimed attempt's plan bindings before a
 // plan row exists. Assembly, the critic handoff and the publishing worker's Commands all call it, each on its own
@@ -31,9 +34,13 @@ import { ClaimedTurnSchema } from './telegram-planning-turns.ts';
 //   challenger launcher, skill digests]) of the resolved release models and the registered launchers, each equal to
 //   the signed commission first.
 export type ClaimedPlanBindings = PlanDigests & { review: PlanReviewAuthority };
+// The attempt the resolver just verified, for the per-attempt claimed evidence reader (src/reasoning/claimed-evidence.ts).
+export type VerifiedClaimedAttempt = Readonly<{ context: TenantContext; goal: GoalPath; claim: PlanningClaimRef; turn: ClaimedTurn }>;
 export type ClaimedPlanPorts = Readonly<{
   binding: () => PlanningClaimsBinding;
-  readEvidence: CritiqueEvidenceReader;
+  // TGP-P1b I3: built per call from the attempt this resolver verified and the caller's own context (the reader binds
+  // that exact context), never one reader shared across attempts or callers.
+  reader: (attempt: VerifiedClaimedAttempt) => Pick<ContextCollector, 'use'>;
 }>;
 
 // Claimed plan IDs are derived by the claim (0115); one never resolves through the generic authority.
@@ -121,8 +128,10 @@ export async function resolveClaimedPlanBindings(sql: Sql, worker: TenantContext
       claimedRuntimeDigestVersion, planner, critic, launchers.synthesis, launchers.challenger, [...claims.skillDigests]]),
     // tgp1b-intake-design.md §4: the versioned channel contract of the attempt's bound request revision (the supported
     // Telegram revision carries zero Owner questions; any other revision denies).
+    // The review reads every ref as a citation: under the direct input's citation authorization and the files'
+    // `caller_evidence_read/read/reason`, never a disclosure use (tgp1b-intake-design.md §3).
     review: { requirements: claims.requirements, ownerQuestions: claimedOwnerQuestions(attempt.request_revision),
-      readEvidence: ports.readEvidence },
+      readEvidence: critiqueEvidenceReader(ports.reader({ context: worker, goal, claim, turn }), 'citation') },
   };
 }
 

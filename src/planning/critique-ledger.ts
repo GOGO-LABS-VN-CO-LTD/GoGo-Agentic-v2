@@ -242,8 +242,12 @@ export type CritiqueEvidenceReader = (context: TenantContext, path: PlanVersion[
     manifestDigest: string; contracts: ReturnType<typeof contractEvidence>; acceptance: { assertionId: string; ref: z.infer<typeof EvidenceRefSchema> }[];
   }>;
 
-export function critiqueEvidenceReader(collector: ContextCollector): CritiqueEvidenceReader {
-  return (context, path, sources, signal, stage = 'export') => collector.use(context, path, sources, stage, signal, items => ({
+// `citation`: every read is a citation read, never a disclosure (TGP-P1b: the claimed publish review reads the direct
+// input under its citation authorization, whatever stage the caller names).
+export function critiqueEvidenceReader(collector: Pick<ContextCollector, 'use'>, read: 'as_requested' | 'citation' = 'as_requested'):
+  CritiqueEvidenceReader {
+  return (context, path, sources, signal, stage = 'export') => collector.use(context, path, sources,
+    read === 'citation' ? 'citation' : stage, signal, items => ({
     manifestDigest: canonicalDigest(provenanceManifest(items)),
     acceptance: acceptanceEvidence(items), contracts: contractEvidence(items),
   }));

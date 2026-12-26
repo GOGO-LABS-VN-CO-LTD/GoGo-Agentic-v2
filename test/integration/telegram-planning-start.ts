@@ -362,7 +362,16 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   const requestId = 'gen-' + winner.turn.turnId.slice(-16);
   const receipt = { raw: { source: 'provider', eventId: requestId, sourceVersion: 'openrouter-chat-v1', usage: { input_tokens: 10, output_tokens: 5 } },
     served: winner.turn.invocation.requested, servedSource: 'provider_reported', providerRequestId: requestId } as const;
-  const output = { candidate: { title: 'Kế hoạch' } };
+  // TGP-P1b I3: the planner's reply is a real draft over the winner's own evidence (the direct input and one snapshot
+  // file), on the route's commissioned command and check, so the CLI cases assemble the candidate from what was sealed.
+  const output = { alternatives: [], candidate: {
+    interpretation: 'Thêm kiểm tra đầu vào cho tệp nguồn', estimate: { minutes: 10, costMicrodollars: 1000 }, risk: 'medium',
+    riskNotes: [], claims: [{ kind: 'assumption', statement: 'The existing unit runner covers the new test',
+      validationMethod: 'Run the unit command on the snapshot commit' }], ownerQuestions: [], evidence: [winner.turn.input.ref],
+    tasks: [{ taskId: 'task-1', title: 'Thêm kiểm tra đầu vào', repositoryId: claims.repositories[0]!.repositoryId, risk: 'medium',
+      dependencies: [], allowedPaths: ['src'], commands: ['unit'], checks: ['unit-green'], actions: [],
+      evidence: [winner.turn.evidence[0]!.ref], produces: [], consumes: [] }],
+  } };
   let posts = 0;
   const planner: PlannerTurn = async () => {
     posts += 1;
@@ -468,9 +477,10 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   assert.deepEqual(settled.output, output);
   assert.equal(canonicalDigest((await store.settle())?.usage), canonicalDigest(settled.usage));
   // Row 6: the author is sealed only for a verified served model equal to the pinned route.
-  await assert.rejects(store.author('d'.repeat(64), settled, productionCriticRoute), denied('claimed_planning_author_unavailable'));
-  // tgp1b-storage.md commit 2: on the pinned planner route the authorship is sealed (the handoff writer requires it).
-  assert.equal((await store.author('d'.repeat(64), settled, productionPlannerRoute)).replyDigest, 'd'.repeat(64));
+  await assert.rejects(store.author(canonicalDigest(output), settled, productionCriticRoute), denied('claimed_planning_author_unavailable'));
+  // tgp1b-storage.md commit 2: on the pinned planner route the authorship is sealed (the handoff writer requires it), with
+  // the digest of the reply the claimed path seals (runClaimedSynthesis: canonicalDigest of the settled output).
+  assert.equal((await store.author(canonicalDigest(output), settled, productionPlannerRoute)).replyDigest, canonicalDigest(output));
   const winnerSettled = { ...both, settled: 1 };
   assert.deepEqual(await ledger(), winnerSettled);
   // Settled: a retry of the start is refused and starts nothing.
@@ -512,7 +522,7 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   // (one spawn per start, the session bound in the winning transaction). Four slots (three dispatched, one refused under a
   // revoked authorization), one window call each, 0 micros.
   await telegramPlanningCliDispatchCases({ admin, race, claims, worker, workerBroker, binding, policy, planning: attempts, decrypt: commissioned.decrypt,
-    live: { goal: winner.goal, receipt: winner.receipt, claimRef: winner.claimRef, turn: winner.turn } });
+    live: { goal: winner.goal, receipt: winner.receipt, claimRef: winner.claimRef, turn: winner.turn }, synthesis: store });
   const afterCritique = { ...after, calls: after.calls + 4 };
   assert.deepEqual(await ledger(), afterCritique);
 

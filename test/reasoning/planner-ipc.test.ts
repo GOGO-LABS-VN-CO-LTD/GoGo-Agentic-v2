@@ -374,6 +374,8 @@ function memoryJournal(fail = new Set<string>()) {
 }
 const criticTurn = () => buildClaimedTurn({ receipt, claims, facts, slot: `critique-${'b'.repeat(64)}`, requestDigest: 'b'.repeat(64),
   route: CLI_CRITIC_ROUTE });
+const spawnFor = (critic: ClaimedTurn) => ({ sessionId }: { sessionId: string }) =>
+  Promise.resolve({ receipt: sessionReceipt(critic, sessionId), output: { findings: [] } });
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const sessionReceipt = (critic: ClaimedTurn, sessionId: string, served: unknown = critic.invocation.requested) => ({
   raw: { source: 'claude_result' as const, eventId: sessionId, usage: { input_tokens: 3 } },
@@ -474,6 +476,19 @@ void test('#574 launcher supervisor: another session or an unpinned model is nev
     () => Promise.reject(new Error('exit 137')), memoryJournal().journal, () => uuid(3)).dispatch(critic, leaseId, 'Critique this plan'),
   { kind: 'parked' });
   assert.deepEqual([died.receipt, died.proof?.session], [undefined, uuid(3)]);
+  // A launch the database refuses (lease ended, an end recorded): nothing is spawned, the session is proven never launched.
+  const refusedLaunch: CliDb = { launched: true, fail: new Set(), calls: [] };
+  let spawned = 0;
+  assert.deepEqual(await new ClaimedCliDispatch(cliDbPool(critic, refusedLaunch), environmentId, critic.tool.manifestId,
+    () => { spawned += 1; return Promise.reject(new Error('spawned')); }, memoryJournal().journal, () => uuid(5)).dispatch(critic, leaseId, 'Critique this plan'),
+  { kind: 'parked' });
+  assert.deepEqual([spawned, refusedLaunch.proof?.session, refusedLaunch.receipt], [0, uuid(5), undefined]);
+  // A receipt the database no longer admits never blocks the session's end: recorded, the record removed, parked.
+  const late: CliDb = { launched: false, fail: new Set(), calls: [], receipt: { session: uuid(4), envelope: 'f'.repeat(64), settlement: '{}' } };
+  const lateJournal = memoryJournal();
+  assert.deepEqual(await new ClaimedCliDispatch(cliDbPool(critic, late), environmentId, critic.tool.manifestId, spawnFor(critic),
+    lateJournal.journal, () => uuid(4)).dispatch(critic, leaseId, 'Critique this plan'), { kind: 'parked' });
+  assert.deepEqual([late.proof?.session, lateJournal.records.size], [uuid(4), 0]);
 });
 
 // F-05: restart-safe recovery keyed to the CAS-bound session. A DB failure after the child exited is replayed from the
@@ -576,4 +591,29 @@ void test('#574 launcher supervisor: file exit records survive a restart and are
   assert.deepEqual(readdirSync(directory).sort(), ['notes.txt']);
   await assert.rejects(reopened.write({ ...record, sessionId: '../escape' }), /invalid|session/iu);
   await assert.rejects(reopened.remove('../escape'), /claimed_cli_session_invalid/u);
+});
+
+// F-01/F-06 seam: the answer the worker receives over the mTLS wire seals to exactly the envelope the supervisor bound
+// its receipt to (the worker's observe() digest), so an answered critique never lands on 'mismatch'.
+void test('#574 launcher supervisor: the wired answer seals to the receipt envelope', async t => {
+  const { ClaimedCliDispatch } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const { canonicalize, sha256 } = await import('../../src/contracts/digests.ts');
+  const { ClaimedObservation } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const critic = criticTurn();
+  const db: CliDb = { launched: false, fail: new Set(), calls: [] };
+  const directory = mkdtempSync(join(tmpdir(), 'cli-wire-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const certs = brokerFixtureCertificates(directory);
+  const path = join(directory, 'rpc.sock');
+  // Output with keys out of order and a nested array: the supervisor's canonical JSON must survive the wire.
+  const output = { summary: 'Ổn', findings: [{ severity: 'minor', note: 'Kiểm tra giờ mở cửa', refs: [2, 1] }], z: null, a: 1.5 };
+  const supervisor = new ClaimedCliDispatch(cliDbPool(critic, db), environmentId, critic.tool.manifestId,
+    ({ sessionId }) => Promise.resolve({ receipt: sessionReceipt(critic, sessionId), output }), memoryJournal().journal, () => uuid(11));
+  const server = await listenPlannerAdapter({ ...certs.trust, ...certs.broker, workerUri, path }, supervisor);
+  t.after(() => server.close());
+  const client = createPlannerDispatchClient({ ...certs.trust, ...certs.worker, adapterUri, path });
+  const answer = await client(critic, leaseId, 'Critique this plan', AbortSignal.timeout(10_000));
+  assert.ok(answer.kind === 'answered' && answer.result.ok);
+  const observed = ClaimedObservation.parse({ output: answer.result.proposal, receipt: answer.result.receipt });
+  assert.equal(sha256(Buffer.from(canonicalize(1, observed))), db.receipt?.envelope);
 });

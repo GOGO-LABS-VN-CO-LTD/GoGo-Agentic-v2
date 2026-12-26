@@ -19,7 +19,7 @@ import type { PlanningClaimReceipt, PlanningClaimRef } from '../../src/persisten
 import { ClaimedPlanningStore, CLAIMED_SYNTHESIS_LEASE_MS, startClaimedPlanningTurn } from '../../src/persistence/telegram-planning-start.ts';
 import type { ClaimedStart } from '../../src/persistence/telegram-planning-start.ts';
 import { ClaimedCliDispatch, ClaimedPlannerDispatch, ClaimedProviderRequests, ClaimedReceiptVerifier, ClaimedReconcilePoll,
-  ClaimedReconciler } from '../../src/persistence/telegram-planning-trusted.ts';
+  ClaimedReconciler, claimedDispatchCorrelation } from '../../src/persistence/telegram-planning-trusted.ts';
 import type { ClaimedDispatchOutcome, CliJournal } from '../../src/persistence/telegram-planning-trusted.ts';
 import { buildClaimedTurn, TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
@@ -211,7 +211,8 @@ export async function telegramPlanningCliDispatchCases(input: {
       [lostTurn.turnId, 'tgp-proof-generic', lostTurn.tool.manifestId, 'session_ended', evidence]), (error: unknown) => sqlState(error) === '22023');
     // F-03: the verifier's recovery of a provider request ID refuses a CLI turn.
     assert.equal((await asRole('v2_planner_verifier', 'SELECT v2.recover_telegram_planning_provider_request($1,$2,$3,$4::jsonb) AS ok',
-      [heldTurn.turnId, heldStart.leaseId, 'gen-cli-forged', JSON.stringify({ correlation: 'x', matches: 1, providerRequestId: 'gen-cli-forged',
+      [heldTurn.turnId, heldStart.leaseId, 'gen-cli-forged', JSON.stringify({ correlation: claimedDispatchCorrelation(heldTurn.invocation.invocationId,
+        heldStart.leaseId), matches: 1, providerRequestId: 'gen-cli-forged',
         evidence: { evidenceId: 'gen-cli-forged', revision: 1, digest: 'e'.repeat(64) } })]))?.ok, false);
 
     // The reconciler poll: the held CLI start is alerted (route claude_cli); the lost one is not (its end is recorded) and
@@ -228,7 +229,15 @@ export async function telegramPlanningCliDispatchCases(input: {
     await poll.tick();
     assert.deepEqual(delivered.filter(alert => [lostTurn.turnId, heldTurn.turnId].includes(alert.turnId))
       .map(alert => [alert.turnId, alert.route]), [[heldTurn.turnId, 'claude_cli']]);
-    assert.deepEqual(lookups, []);
+    // No OpenRouter correlation lookup for either CLI start (API rows elsewhere in the scope may still be looked up).
+    const cliCorrelations = [[lostTurn, lostStart], [heldTurn, heldStart]].map(([turn, started]) =>
+      claimedDispatchCorrelation((turn as ClaimedTurn).invocation.invocationId, (started as { leaseId: string }).leaseId));
+    assert.deepEqual(lookups.filter(entry => cliCorrelations.includes(entry)), []);
+    // The tick itself closed the lost start from its recorded end: reconciled before any manual call, gone from the queue.
+    const closed = async (turn: ClaimedTurn) => (await one(`SELECT reconciliation IS NOT NULL AS done FROM v2.telegram_planning_starts
+      WHERE scope_id = $1 AND turn_id = $2`, [scope, turn.turnId]))?.done;
+    assert.deepEqual([await closed(lostTurn), await closed(heldTurn)], [true, false]);
+    assert.deepEqual((await reconciler.queue(live.goal.scope)).filter(row => row.turnId === lostTurn.turnId), []);
     assert.equal(await reconciler.reconcile(lostTurn, stop.proof_id), 'reconciled');
     const lostSettled = await store(lostTurn).settle();
     assert.ok(lostSettled);

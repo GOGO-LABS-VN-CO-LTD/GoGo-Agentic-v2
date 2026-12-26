@@ -147,8 +147,15 @@ printf '%s = 10000 32767\n' "$port_range" > /etc/sysctl.d/99-rootless-docker-por
 sysctl -p /etc/sysctl.d/99-rootless-docker-ports.conf
 
 echo '== rootless docker user service'
+# Docker 29 defaults to retaining compressed registry blobs alongside unpacked layers.
+# Select the classic single-platform store before the daemon first sees any images.
+as_user mkdir -p "/home/$user/.config/docker"
+as_user tee "/home/$user/.config/docker/daemon.json" >/dev/null <<'JSON'
+{"features":{"containerd-snapshotter":false},"storage-driver":"overlay2"}
+JSON
 as_user dockerd-rootless-setuptool.sh install
 wait_for 120 "[[ -S /run/user/$uid/docker.sock ]]"
+[[ $(as_user docker info --format '{{.Driver}}') == overlay2 ]]
 info=$(as_user docker info --format '{{.CgroupVersion}}|{{.CgroupDriver}}|{{json .SecurityOptions}}')
 echo "docker info: $info"
 [[ $info == 2\|systemd\|*rootless* ]]

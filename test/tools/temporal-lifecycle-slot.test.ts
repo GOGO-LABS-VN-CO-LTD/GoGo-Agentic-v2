@@ -163,7 +163,7 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
     '#377 replays pre-patch approve, stop and resume from the HEAD fixture',
     '#377 status and Owner review have distinct purpose-bound goal.read grants',
     'duplicate wake waits for the Workflow Task consuming the idle poll',
-    'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
+    'production reasoning worker entry refuses missing Brain config, credential binding and required adapters before connecting',
     '#244 Temporal schema resume and frontend readiness',
     suite,
   ]);

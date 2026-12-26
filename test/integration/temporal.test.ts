@@ -159,7 +159,7 @@ async function eventually<T>(signal: AbortSignal, description: string, read: () 
   return assert.fail('Timed out waiting for ' + description + (timeoutDiagnostic ? `; ${timeoutDiagnostic()}` : ''));
 }
 
-void test('production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
+void test('production reasoning worker entry refuses missing Brain config, credential binding and required adapters before connecting',
   { timeout: 15_000 }, workerEntryStartupCase);
 
 void test('#244 Temporal schema resume and frontend readiness', {

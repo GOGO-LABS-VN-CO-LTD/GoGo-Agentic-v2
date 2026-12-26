@@ -167,7 +167,7 @@ const caseLabels = {
     '#354 feedback rejects stale and unbound reviews',
   ],
   'integration-temporal-lifecycle': [
-    'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
+    'production reasoning worker entry refuses missing Brain config, credential binding and required adapters before connecting',
     '#244 Temporal schema resume and frontend readiness',
     'owner cancellation immediately after the first workflow projection reaches cancelled',
   ],

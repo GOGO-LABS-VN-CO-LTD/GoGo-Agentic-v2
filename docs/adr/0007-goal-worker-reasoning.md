@@ -14,15 +14,17 @@ Caller có thể tự dựng reasoning Activity hoặc dùng production root. Ch
 
 ## Quyết định
 
-Process entry `src/entry/reasoning-worker.ts` do `worker-entry` triển khai. Đây là đường dẫn
-[guard C1](../../test/brain/closed-ports-imports.test.ts#L19) cho phép import closed ports.
-Entry dựng các dependency thật và gọi:
+Process entry `src/entry/reasoning-worker.ts` do `worker-entry` triển khai. Từ #576 (Owner 2026-12-25)
+đây là file duy nhất ngoài adapter được một static named import `createCogneeBrainRoutes` từ
+`../brain/adapters/cognee.ts` ([guard](../../tools/check-brain-boundary.ts),
+[pin](../../test/brain/entry-brain-routes-import.test.ts)). Dynamic import, re-export, raw transport và mọi caller
+khác vẫn bị cấm. Entry dựng các dependency thật và gọi:
 
 ```ts
 const worker = await createGoalWorker(config, await createProductionReasoning(reasoningConfig));
 ```
 
-Hoàn tất validation C1 và đợi reasoning khởi tạo trước khi gọi `Worker.create`. Thiếu bất kỳ
+Hoàn tất validation G8 và đợi reasoning khởi tạo trước khi gọi `Worker.create`. Thiếu bất kỳ
 port bắt buộc nào hoặc khởi tạo thất bại thì process thoát lỗi trước poll đầu tiên.
 Chỉ gọi `runGoalWorkers` sau khi tạo worker thành công.
 
@@ -31,19 +33,33 @@ Chỉ gọi `runGoalWorkers` sau khi tạo worker thành công.
 | `executions` | [`createBrainExecutions`](../../src/brain/executions.ts#L75) xác thực Activity hiện hành qua `PrincipalBroker` trên channel `worker`, đối chiếu workflow, Goal và participant được phân công. |
 | `policy` | [`createBrainAuthority`](../../src/brain/authority.ts#L41) gọi `PolicyGate` với `evidence.read` trên Brain, ghi read receipt theo correlation ID khi mint và reauthorize. Deny dừng trước provider I/O. Nếu registrations từ chối trong transaction của allow, allow receipt rollback cùng transaction. |
 | `snapshots` | [`PostgresBrainSnapshots`](../../src/persistence/brain-snapshots.ts#L99) đọc partition đã đóng băng và provenance đã lưu cho turn. Brain-derived ref thiếu snapshot bao phủ thì dừng. Origin thiếu, bị ẩn hoặc lệch digest mặc định là Brain-derived. |
-| `routes`, `credentials` | Trong cửa sổ C1, [`providerNotBound`](../../src/brain/closed-ports.ts#L37) trả `[]` cho routes và từ chối credentials với `brain_provider_not_bound`. |
-| `registrations` | Truyền port từ chối của C1 vào `createBrainAuthority`. [`BrainPorts`](../../src/reasoning/root.ts#L19) giữ đúng năm port: executions, policy, snapshots, credentials, routes. |
+| `routes` | [`createCogneeBrainRoutes`](../../src/brain/adapters/cognee.ts) với route pins, image digest và audience của deployment, qua [`createBrainIngressClient`](../../src/brain/ingress-ipc-client.ts) (mTLS IPC). Pin lỗi thì startup trả `brain_route_pin_invalid`. |
+| `credentials` | [`createBrainCredentialProvider`](../../src/brain/issuance.ts) trên [`createBrainBrokerClient`](../../src/brain/broker-ipc-client.ts): read ticket đổi lấy JWT và handle qua broker. Worker không giữ password hay JWT ngoài một turn. |
+| `registrations` | `createBrainAuthority` dùng reader mặc định [`readBrainRegistrations`](../../src/brain/registrations.ts) và inventory digest đọc từ inventory pin. [`BrainPorts`](../../src/reasoning/root.ts#L19) giữ đúng năm port: executions, policy, snapshots, credentials, routes. |
 | `collector`, audit | Cấp [`ContextCollector`](../../src/context/collection.ts#L103) thật. Production root dựng [`PostgresBrainAudit`](../../src/persistence/brain-audit.ts#L32) từ `reasoning.broker` và `reasoning.store.context`. Audit phải ghi thành công trước khi dùng kết quả turn. |
 
-C1 yêu cầu `V2_PILOT_C1_NOT_AFTER` dạng `YYYY-MM-DD`, tính hết ngày theo UTC, không có default.
-Thiếu, sai ngày hoặc hết hạn thì startup trả `closed_ports_window_expired`. Cả ba port C1
-kiểm lại hạn mỗi lần gọi. Entry phải giữ trần ngày **31/12/2026 UTC**. C1 kết thúc sớm hơn
-nếu S1 kết thúc hoặc có route G8 thật, tùy mốc đến trước.
+C1 (closed ports, hạn 31/12/2026) đã bỏ ở #576; không còn biến ngày. Preload tin cậy cấp
+`deployment.brain` ([`ReasoningWorkerBrain`](../../src/entry/reasoning-worker-brain.ts)). Trước pool, đọc env
+Temporal hay poll, [`verifiedBrainConfig`](../../src/entry/reasoning-worker-brain.ts) từ chối với đúng một lý do:
+`reasoning_worker_brain_config_required`, `brain_credential_binding_required` (thiếu broker pin),
+`brain_ingress_binding_required`, `brain_route_pin_required` (không có pin khớp image và audience),
+`brain_route_pin_unusable` (mọi pin khớp đã hết hạn hoặc endpoint không phải https origin; dispatch vẫn kiểm lại hạn),
+`brain_<broker|ingress>_ca_invalid` (sai fingerprint hoặc CA ngoài hạn), `_uri_required`, `_socket_invalid`,
+`_client_uri_required`, `_client_identity_invalid` (cert không do CA pin cấp, thiếu clientAuth, URI SAN không đúng bằng
+`clientUri` của binding, key không khớp, hết hạn), `brain_inventory_pin_unavailable`,
+`brain_inventory_environment_mismatch`. Lỗi không kèm cause nên không lộ key, password hay JWT.
+Inventory pin không nằm trong `deployment.brain`: entry chỉ đọc `/etc/gogo/brain/inventory-pin.json` với kiểm tra
+owner/mode của root; test worker-entry đổi module đọc pin bằng resolve hook trong process con, ngoài `src`.
+Doctor kiểm custody qua broker chưa có: broker IPC chỉ có opcode đổi ticket, chưa có probe custody.
 
 Chỉ [turn `none`](../../src/brain/activity.ts#L115) có snapshot rỗng và tất cả evidence refs
 có provenance `direct` khớp digest được đi tiếp. Cấm `NO_BRAIN`, hạ Brain-derived thành
-`direct` hoặc fallback sang model khi Brain gate từ chối. C1 phục vụ kiểm thử fail-closed trong
-DEV và không cấp bằng chứng mở S1.
+`direct` hoặc fallback sang model khi Brain gate từ chối. Search thật vẫn theo
+[ADR 0006](0006-brain-dispatch-transport.md): `refuse-to-arm` tới khi có bằng chứng F-05 và Owner duyệt arm.
+Cổng cụ thể ở phía receiver: [`listenBrainIngress`](../../src/brain/ingress-ipc-server.ts) không có `search` thì từ
+chối opcode search (`denied`); `src` chưa có `prepare` (sender tới Cognee) và `DispatchClock` mà
+[`createBrainIngress`](../../src/brain/ingress.ts) cần, cũng chưa có process entry nào dựng listener. Worker đã nối client
+thật nhưng một search Brain-derived vẫn kết thúc `denied`/`unavailable`, không tới Cognee.
 
 ## Kiểm chứng và AC
 
@@ -65,12 +81,12 @@ app role và forced RLS thật. Chỉ stub model tại provider boundary để k
    Với mỗi attempt đã gọi model trước hoặc sau restart, phải có đúng một row khớp `scope_id`,
    `goal_id`, `workflow_id`, `run_id`, `activity_id`, `attempt`, `participant_id` và
    `delivery_attempt_id` của Goal đang test, với `outcome = 'none'`.
-3. Gửi Goal khác qua cùng production entry với C1 còn hạn và đủ port. Dùng một Brain-derived ref
+3. Gửi Goal khác qua cùng production entry với cấu hình G8 hợp lệ và đủ port. Dùng một Brain-derived ref
    có provenance `brain_retrieval` đã lưu nhưng thiếu snapshot bao phủ. Đọc audit của đúng Goal
    và Activity như bước 2, xác nhận `context_recovery_required` với `body.reason = 'invalid'`.
    Turn phải dừng trước khi gọi model. Counter tại provider boundary phải ghi 0 lần gọi model
    cho Goal này.
-4. Chạy lại qua cùng entry với C1 hết hạn hoặc thiếu port bắt buộc. Process phải thoát lỗi
+4. Chạy lại qua cùng entry khi thiếu Brain config, thiếu credential binding hoặc thiếu port bắt buộc. Process phải thoát lỗi
    trước poll đầu tiên. Lưu SHA, exit reason và bằng chứng trên reasoning task queue.
 
 | AC · Acceptance criteria · gate core | Receipt còn thiếu |
@@ -86,7 +102,7 @@ receipt CI đúng head. Log fixture không dùng làm bằng chứng production.
 ## Triển khai và rollback
 
 `worker-entry` sở hữu process entry và test restart. `handoff-bind` sở hữu test recipient/epoch.
-Khi hết hạn hoặc mất điều kiện C1, dừng reasoning worker và giữ Goal/checkpoint để khôi phục
-qua composition đủ điều kiện. Khi G8 bind route thật, bỏ closed ports C1 và dùng các port G8
-được duyệt. Real-route Q4, credential/secret, Docker local, proof và sign-off cần Owner,
+Mất điều kiện G8 (pin, inventory, client identity) thì reasoning worker không khởi động; giữ Goal/checkpoint
+để khôi phục khi cấu hình đủ. Rollback #576 là revert commit: C1 không quay lại vì đã hết hạn 31/12/2026 và
+Owner không gia hạn. Arm search thật (F-05, receiver D2b-2), credential/secret production và sign-off cần Owner,
 hiện **BLOCKED**.

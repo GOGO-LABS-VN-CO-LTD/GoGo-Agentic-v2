@@ -4,7 +4,7 @@ import type { Product } from '../../src/contracts/scope.ts';
 import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
 import type { TelegramIntakeRoute } from '../../src/persistence/telegram-intake.ts';
 import { launcherTool, modelIdentity } from '../../src/reasoning/routes.ts';
-import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { ToolManifest } from '../../src/contracts/expansion.ts';
 import { tool } from '../contracts/fixtures.ts';
 import { g5OwnerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
@@ -43,8 +43,10 @@ export const planningTestDirectInput = { version: 1, authorizationId: 'direct-in
 
 export function planningTestClaims(input: { environmentId: string; scope: Product; route: TelegramIntakeRoute; signerKeyId: string;
   worker?: { actorId: string; principalId: string }; grantor?: { actorId: string; principalId: string }; policyVersion?: string;
-  capMicros?: number; privacyReviewId?: string; brainId?: string; directInput?: boolean }): TelegramPlanningClaims {
+  capMicros?: number; privacyReviewId?: string; brainId?: string; directInput?: boolean;
+  acceptance?: string[] }): TelegramPlanningClaims {
   const owner = { actorId: 'owner', principalId: 'owner' };
+  const acceptance = input.acceptance ?? ['AC-1'];
   return {
     version: 1, kind: 'telegram-planning-manifest', environmentId: input.environmentId, scope: input.scope,
     routeId: input.route.routeId, routeDigest: telegramPlanningRouteDigest(input.route), revision: 1,
@@ -56,11 +58,11 @@ export function planningTestClaims(input: { environmentId: string; scope: Produc
     catalog: {
       commands: [{ commandId: 'unit', argv: ['npm', 'test'] }],
       checks: [{ checkId: 'unit-green', commandId: 'unit', requiredCommands: ['unit'], owner, environmentId: input.environmentId,
-        acceptance: ['AC-1'], dod: { version: 1, dodId: 'unit-green', assertion: 'Unit tests pass', verificationCheckId: 'unit-green',
+        acceptance, dod: { version: 1, dodId: 'unit-green', assertion: 'Unit tests pass', verificationCheckId: 'unit-green',
           evidenceRequired: true } }],
       actions: [],
     },
-    requirements: { acceptance: ['AC-1'], contracts: [] },
+    requirements: { acceptance, contracts: [] },
     rollback: 'Revert the merge commit.',
     approvalCapabilityId: 'approval-capability-1', grantPolicyRef: 'grant-policy-1',
     publishGrantPolicy: { grantor: input.grantor ?? owner, policyVersion: input.policyVersion ?? 'role-policy-1', maxTtlSeconds: 1800,
@@ -90,4 +92,11 @@ export function planningLauncherRows(scope: Product, args: readonly unknown[],
   const body = planningLauncherManifest(scope, destination);
   const row = change({ digest: canonicalDigest(body), body, enabled: true });
   return row ? [row] : [];
+}
+
+// A synthesis turn's bound context (tgp1b-intake-design.md §1) for tests that dispatch a fixed prompt: the prompt's
+// SHA-256 and a stand-in manifest digest.
+export const planningTestPrompt = 'Plan this objective';
+export function planningTestTurnContext(prompt = planningTestPrompt) {
+  return { manifestDigest: sha256(Buffer.from(`manifest:${prompt}`, 'utf8')), promptDigest: sha256(Buffer.from(prompt, 'utf8')) };
 }

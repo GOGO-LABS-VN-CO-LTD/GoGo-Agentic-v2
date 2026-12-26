@@ -6,6 +6,7 @@ import { deny, digest, id, sameScope, sameSubject } from '../contracts/scope.ts'
 import type { PlanPath } from '../contracts/scope.ts';
 import type { CritiqueEvidenceReader, PlanReviewAuthority } from '../planning/critique-ledger.ts';
 import { claimedRuntimeDigestVersion } from '../planning/telegram-claimed-authority.ts';
+import { claimedOwnerQuestions } from '../planning/telegram-synthesis-prompt.ts';
 import type { PlanningClaimsBinding } from '../planning/telegram-planning-manifest.ts';
 import { modelIdentity } from '../reasoning/routes.ts';
 import type { CommandAuthority } from './commands.ts';
@@ -39,7 +40,7 @@ export type ClaimedPlanPorts = Readonly<{
 export const claimedPlanId = /^tgp-plan-[0-9a-f]{64}$/u;
 
 const Attempt = z.object({ attempt_id: id, goal_id: id, plan_id: id, grant_id: id, manifest_digest: digest,
-  worker_actor: id, worker_principal: id });
+  worker_actor: id, worker_principal: id, request_revision: z.coerce.number().int().positive() });
 const Launcher = z.strictObject({ manifestId: id, manifestVersion: id, manifestHash: digest,
   destination: z.enum(['openrouter', 'claude']) });
 const Facts = z.strictObject({
@@ -68,7 +69,7 @@ export async function resolveClaimedPlanBindings(sql: Sql, worker: TenantContext
       || !sameScope(worker.principal.scope, planPath.scope)) return deny('claimed_plan_binding_worker');
   const binding = ports.binding();
   if (!sameScope(binding.scope, planPath.scope)) return deny('claimed_plan_binding_worker');
-  const { rows } = await sql.query(`SELECT attempt_id, goal_id, plan_id, grant_id, manifest_digest, worker_actor, worker_principal
+  const { rows } = await sql.query(`SELECT attempt_id, goal_id, plan_id, grant_id, manifest_digest, worker_actor, worker_principal, request_revision
     FROM v2.telegram_planning_attempts WHERE scope_id = $1 AND plan_id = $2`, [scopeKey(planPath.scope), planPath.planId]);
   if (rows.length !== 1) return deny('claimed_plan_attempt_missing');
   const attempt = Attempt.parse(rows[0]);
@@ -118,8 +119,10 @@ export async function resolveClaimedPlanBindings(sql: Sql, worker: TenantContext
       budget.maxCalls, budget.signedCapMicros, budget.provisionedCapMicros]),
     effectiveConfigDigest: canonicalDigest(['tgp-config-v1', manifest.digest, claims.routeDigest,
       claimedRuntimeDigestVersion, planner, critic, launchers.synthesis, launchers.challenger, [...claims.skillDigests]]),
-    // Telegram intake carries no planner questions: the bound request revision's verified question set is empty.
-    review: { requirements: claims.requirements, ownerQuestions: [], readEvidence: ports.readEvidence },
+    // tgp1b-intake-design.md §4: the versioned channel contract of the attempt's bound request revision (the supported
+    // Telegram revision carries zero Owner questions; any other revision denies).
+    review: { requirements: claims.requirements, ownerQuestions: claimedOwnerQuestions(attempt.request_revision),
+      readEvidence: ports.readEvidence },
   };
 }
 

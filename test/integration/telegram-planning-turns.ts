@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
 import { z } from 'zod';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
@@ -82,14 +83,18 @@ export async function telegramPlanningTurnCases({ admin, goal, receipt, claimRef
   const facts = await turns.facts(claimRef);
   assert.ok(facts);
   assert.equal(facts.snapshot.commit, first);
-  const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute });
+  const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute,
+  context: planningTestTurnContext('Plan') });
   const prepared = await turns.prepare(turn);
   assert.equal(prepared.kind, 'prepared');
   assert.equal(prepared.kind === 'prepared' && prepared.turnDigest, canonicalDigest(turn));
   assert.deepEqual(await turns.prepare(turn), prepared);
-  // Other bytes for the same slot roll back.
+  // Other bytes for the same slot roll back (the definer's 23505) and park: a restart whose re-export changed the evidence,
+  // or bound another prompt, never replaces the stored turn (tgp1b-intake-design.md §1).
   const other = { ...turn, evidence: turn.evidence.map((item, index) => index ? item : { ...item, ref: { ...item.ref, revision: 2 } }) };
-  await assert.rejects(turns.prepare(other), (error: unknown) => sqlState(error) === '23505');
+  assert.deepEqual(await turns.prepare(other), { kind: 'parked', code: 'turn_context_changed' });
+  assert.deepEqual(await turns.prepare({ ...turn, context: planningTestTurnContext('Plan, and more') }),
+    { kind: 'parked', code: 'turn_context_changed' });
   assert.deepEqual(await turns.read(claimRef, 'synthesis'), turn);
   // No policy allow for this lease, no reservation: the 0117 start entry refuses and writes nothing (tgp1b-budget.md §1).
   const started = await workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read', recoveryShared: true }, async sql =>

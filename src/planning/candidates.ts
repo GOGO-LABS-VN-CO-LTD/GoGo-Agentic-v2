@@ -368,7 +368,7 @@ async function assemble(context: TenantContext, authority: PlanningAuthority, ra
 // Signed bytes remain readable after erasure. Dereference always uses the
 // current principal and grant, and the exact provenance fixed at synthesis.
 export async function revalidateCandidateEvidence(context: TenantContext, candidate: PlanCandidate,
-  registered: readonly ScopedEvidence[], collector: ContextCollector, signal: AbortSignal): Promise<void> {
+  registered: readonly ScopedEvidence[], collector: PlanningCollector, signal: AbortSignal): Promise<void> {
   const verified = artifact(candidate.plan);
   const planning = verified.plan.planning;
   if (verified.canonicalBytes !== candidate.canonicalBytes || verified.digest !== candidate.digest) {

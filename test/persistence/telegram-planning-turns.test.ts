@@ -9,7 +9,7 @@ import { planningGrantBindings } from '../../src/persistence/telegram-planning-c
 import { buildClaimedTurn, claimedInvocationId, claimedTurnId, ClaimedTurnSchema, criticSlot }
   from '../../src/persistence/telegram-planning-turns.ts';
 import { telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts';
-import { planningTestClaims, planningTestKey } from '../fixtures/telegram-planning-manifest.ts';
+import { planningTestClaims, planningTestKey, planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
 import { gogo } from '../contracts/fixtures.ts';
 
 const environmentId = 'tg-production';
@@ -40,7 +40,8 @@ const facts = { goalId: 'tg-' + 'a'.repeat(64), createCursor: { lineage: '000000
 input: { scope: gogo, brain: 'telegram-intake', ref: { evidenceId: 'tg-' + 'a'.repeat(64), revision: 1, digest: '9'.repeat(64) } } };
 
 void test('claimed synthesis turn: IDs derive from (attempt, slot) only and match the 0116 derivation', () => {
-  const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute });
+  const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute,
+  context: planningTestTurnContext() });
   assert.equal(turn.turnId, claimedTurnId(attemptId, 'synthesis'));
   assert.equal(turn.invocation.invocationId, claimedInvocationId(attemptId, 'synthesis'));
   assert.match(turn.turnId, /^tgp-turn-[0-9a-f]{64}$/u);
@@ -50,11 +51,13 @@ void test('claimed synthesis turn: IDs derive from (attempt, slot) only and matc
   assert.equal(turn.tool.destination, 'openrouter');
   assert.deepEqual(turn.businessGrant, { grantId: pins[1]!.grantId, revision: 1, revokeEpoch: 0 });
   // A retry builds the same bytes: one canonical turn, one invocation.
-  assert.equal(canonicalDigest(buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute })),
+  assert.equal(canonicalDigest(buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute,
+  context: planningTestTurnContext() })),
     canonicalDigest(turn));
   // Another attempt never shares a turn or an invocation, even on the same worker and tool.
   const other = buildClaimedTurn({ receipt: { ...receipt, attemptId: 'tgp-attempt-' + '7'.repeat(64) }, claims, facts,
-    slot: 'synthesis', route: productionPlannerRoute });
+    slot: 'synthesis', route: productionPlannerRoute,
+  context: planningTestTurnContext() });
   assert.notEqual(other.turnId, turn.turnId);
   assert.notEqual(other.invocation.invocationId, turn.invocation.invocationId);
 });
@@ -62,7 +65,8 @@ void test('claimed synthesis turn: IDs derive from (attempt, slot) only and matc
 void test('#574 claimed reservation ceiling: the 0117 price rule equals the TypeScript reserve of the pinned planner', () => {
   // tgp1b-budget.md §1: PostgreSQL prices the reservation from the prepared turn. The SQL rule pins the exact model and
   // ceiling; a route or price change that is not made in both places fails here.
-  const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute });
+  const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute,
+  context: planningTestTurnContext() });
   const sql = readFileSync(new URL('../../migrations/0117_telegram_planning_budget.sql', import.meta.url), 'utf8');
   const rule = /invocation#>>'\{requested,model\}' = '([^']+)' AND invocation#>>'\{requested,family\}' = '([^']+)' THEN (\d+)/u.exec(sql);
   assert.ok(rule);
@@ -98,7 +102,8 @@ void test('#574 claimed start lock order: no window row lock before lock_budget,
 });
 
 void test('claimed turn schema refuses rebinding, a synthesis request digest and evidence out of snapshot order', () => {
-  const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute });
+  const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute,
+  context: planningTestTurnContext() });
   const refused = (value: unknown) => assert.equal(ClaimedTurnSchema.safeParse(value).success, false);
   refused({ ...turn, turnId: claimedTurnId(attemptId, criticSlot('8'.repeat(64))) });
   refused({ ...turn, invocation: { ...turn.invocation, invocationId: claimedInvocationId('tgp-attempt-' + '7'.repeat(64), 'synthesis') } });

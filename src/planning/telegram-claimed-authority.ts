@@ -70,7 +70,8 @@ export function buildClaimedPlanningAuthority(input: ClaimedAuthorityInput): Pla
   if (canonicalDigest(modelIdentity(input.route)) !== canonicalDigest(modelIdentity(claims.models.planner))) {
     refuse('claimed_authority_turn');
   }
-  const rebuilt = buildClaimedTurn({ receipt, claims, facts: input.facts, slot: 'synthesis', route: input.route });
+  const rebuilt = buildClaimedTurn({ receipt, claims, facts: input.facts, slot: 'synthesis', route: input.route,
+    ...(turn.context ? { context: turn.context } : {}) });
   if (canonicalDigest(rebuilt) !== canonicalDigest(turn) || input.facts.goalId !== goal.goalId
       || !sameScope(turn.invocation.scope, goal.scope)) {
     refuse('claimed_authority_turn');

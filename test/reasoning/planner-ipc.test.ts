@@ -321,7 +321,7 @@ void test('#574 poll releases the abort listener after each elapsed interval', a
 // caller per start wins and binds its session; every later caller gets NULL). Two concurrent supervisor requests and a
 // replay after a lost answer spawn the CLI once; the run's receipt and its session-end proof both name that session; the
 // worker seals exactly the observation whose envelope the supervisor recorded. A run with no receipt parks.
-void test('#574 launcher supervisor: one CLI critic session per claimed start, facts bound to it', async () => {
+void test('#574 launcher supervisor: one CLI critic session per claimed start, facts bound to it', async t => {
   const { ClaimedCliDispatch, cliObservation } = await import('../../src/persistence/telegram-planning-trusted.ts');
   const { productionCriticRoute } = await import('../../src/entry/production-planning.ts');
   const critic = buildClaimedTurn({ receipt, claims, facts, slot: `critique-${'b'.repeat(64)}`, requestDigest: 'b'.repeat(64),
@@ -372,6 +372,37 @@ void test('#574 launcher supervisor: one CLI critic session per claimed start, f
   await assert.rejects(supervisor.dispatch(turn, leaseId, 'Plan this objective'), /claimed_turn_binding/u);
   await assert.rejects(new ClaimedCliDispatch(pool, environmentId, 'reasoning-launcher-openrouter', () => Promise.reject(new Error('spawned')))
     .dispatch(critic, leaseId, 'Critique this plan'), /claimed_turn_binding/u);
+  // The same supervisor behind the adapter's mTLS wire: a challenger turn crosses it; two concurrent requests and a replay
+  // after the winner's lost ACK spawn one session.
+  bound = undefined; recorded.length = 0; sessions.length = 0;
+  const directory = mkdtempSync(join(tmpdir(), 'cli-supervisor-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const certs = brokerFixtureCertificates(directory);
+  const path = join(directory, 'rpc.sock');
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const runs: Promise<unknown>[] = [];
+  const wired = new ClaimedCliDispatch(pool, environmentId, critic.tool.manifestId, async ({ sessionId }) => {
+    sessions.push(sessionId); await hold; return { receipt: cliReceipt, output: { findings: [] } };
+  });
+  const server = await listenPlannerAdapter({ ...certs.trust, ...certs.broker, workerUri, path }, {
+    dispatch: (claimed: ClaimedTurn, lease: string, prompt: string) => { const run = wired.dispatch(claimed, lease, prompt); runs.push(run.catch(() => 0)); return run; } });
+  t.after(() => server.close());
+  const client = createPlannerDispatchClient({ ...certs.trust, ...certs.worker, adapterUri, path });
+  const aborts = [new AbortController(), new AbortController()];
+  const replies = aborts.map((abort, index) => client(critic, leaseId, 'Critique this plan', abort.signal)
+    .then(value => ({ index, value }), (error: unknown) => ({ index, value: error })));
+  const loser = await Promise.race(replies);
+  assert.deepEqual(loser.value, { kind: 'refused' });
+  for (let waited = 0; sessions.length === 0 && waited < 5_000; waited += 10) await new Promise(resolve => setTimeout(resolve, 10));
+  aborts[1 - loser.index]!.abort();
+  assert.ok((await replies[1 - loser.index]!).value instanceof Error);
+  release();
+  await Promise.all(runs);
+  assert.deepEqual(await client(critic, leaseId, 'Critique this plan', AbortSignal.timeout(10_000)), { kind: 'refused' });
+  assert.equal(sessions.length, 1);
+  assert.deepEqual(recorded.map(({ fn }) => fn), ['record_telegram_planning_cli_receipt', 'record_telegram_planning_session_end']);
+
   // A session that ended with no receipt (the child died): no receipt recorded, its end still proven, the worker parks.
   bound = undefined; recorded.length = 0;
   const died = new ClaimedCliDispatch(pool, environmentId, critic.tool.manifestId, () => Promise.reject(new Error('exit 137')));

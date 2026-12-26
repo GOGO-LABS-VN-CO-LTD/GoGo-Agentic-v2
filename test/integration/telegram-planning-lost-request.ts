@@ -140,8 +140,8 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
           JSON.stringify({ ...evidence, digest: null })])), (error: unknown) => sqlState(error) === '22023');
 
       // 0121: the adapter, and the old provisioning identity, cannot attest recovery, a stop, a reconciliation or a bill;
-      // the verifier cannot dispatch.
-      for (const role of ['v2_provision', 'v2_planner_adapter']) {
+      // the verifier cannot dispatch. 0124: neither can the CLI launcher supervisor attest an API turn or dispatch one.
+      for (const role of ['v2_provision', 'v2_planner_adapter', 'v2_planner_supervisor']) {
         for (const statement of [`SELECT v2.recover_telegram_planning_provider_request('${first.turn.turnId}', 'l', 'gen-x', '{}'::jsonb)`,
           `SELECT v2.record_telegram_planning_stop_proof('${first.turn.turnId}', 'p', 'l', 'gen-x', 'provider_terminal', '{}'::jsonb)`,
           `SELECT v2.reconcile_claimed_start('${first.turn.turnId}', 'p')`, 'SELECT v2.raise_claimed_hold_alerts()',
@@ -150,7 +150,7 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
           await assert.rejects(asRole(role, () => client.query(statement)), (error: unknown) => sqlState(error) === '42501', `${role}: ${statement}`);
         }
       }
-      for (const role of ['v2_provision', 'v2_planner_verifier']) {
+      for (const role of ['v2_provision', 'v2_planner_verifier', 'v2_planner_supervisor']) {
         await assert.rejects(asRole(role, () => client.query(`SELECT v2.dispatch_claimed_turn('${first.turn.turnId}', '${first.leaseId}')`)),
           (error: unknown) => sqlState(error) === '42501', role);
       }
@@ -296,7 +296,7 @@ export async function telegramPlanningLostRequestCases({ admin, environmentId, b
   });
 }
 
-const tenantRoles = ['v2_provision', 'v2_app', 'v2_planner_adapter', 'v2_planner_verifier'] as const;
+const tenantRoles = ['v2_provision', 'v2_app', 'v2_planner_adapter', 'v2_planner_verifier', 'v2_planner_supervisor'] as const;
 async function tenant(sql: Sql, scope: ClaimedTurn['invocation']['scope'], environmentId: string, role: string) {
   const [kind, root, workspace, product] = scopeParts(scope);
   const known = tenantRoles.find(name => name === role) ?? 'v2_provision';

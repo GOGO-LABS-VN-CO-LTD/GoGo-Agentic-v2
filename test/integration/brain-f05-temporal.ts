@@ -27,7 +27,7 @@ import { sha256 } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath, Scope } from '../../src/contracts/scope.ts';
 import { workerExternalDigest } from '../../src/brain/executions.ts';
-import { registerGoalArtifact } from '../../src/context/artifacts.ts';
+import { bindExistingGoalArtifact } from '../../src/context/artifacts.ts';
 import { freezePartition, recordOrigin } from '../../src/persistence/brain-snapshots.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
@@ -299,8 +299,12 @@ export async function startF05Temporal(t: TestContext, stack: F05Stack, chain: F
     await addGrant('evidence.export', 'export', purposes.export, goalBrain);
     readerGrant(options.reader);
     await fixture.begin();
-    // The cited company artifact is bound to this Goal; the Goal proof is direct, the seed Brain-derived (frozen).
-    await provision(admin, sql => registerGoalArtifact(sql, path, seedEvidence, seedOrigin));
+    // The cited company artifact is bound to this Goal the way goal intake binds it (commands.ts #finishIntake): the
+    // service's tenant transaction under the read grant's purpose, then bindExistingGoalArtifact, whose v2_provision
+    // write passes goal_evidence_provision only with the Goal scope owned and a live company grant (can_artifact).
+    // The Goal proof is direct, the seed Brain-derived (frozen).
+    await services.run(serviceContext, { purpose: serviceCompanyGrant.capability.purpose, action: 'read' },
+      sql => bindExistingGoalArtifact(admin, sql, path, seedEvidence, seedOrigin));
     await services.run(serviceContext, access, sql => recordOrigin(sql, path, fixture.input, 'direct'));
     await withConnection(admin, client => transaction(client, async sql => {
       await sql.query('SET LOCAL session_replication_role = replica');

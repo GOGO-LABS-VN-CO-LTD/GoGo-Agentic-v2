@@ -1158,8 +1158,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('#574 TGP-P1 one production lane serves bound Goal Topics, accepts new Topics and relays a Goal left behind',
     { timeout: 60_000 }, async suite => {
       const { db, caseJournal } = await telegramDatabase(suite, 'v2_telegram_production');
+      // tgp1b-revoke-cas-design.md: the revoke-vs-dispatch races need concurrent role connections (a holder and its
+      // waiters) apart from the one-connection admin pool, which observes `pg_blocking_pids`.
+      const race = pool('v2_telegram_production', undefined, 3);
+      suite.after(() => close(race));
       const { telegramProductionLaneCase } = await import('./telegram-production.ts');
-      await telegramProductionLaneCase(suite, { admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo });
+      await telegramProductionLaneCase(suite, { admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo, race });
     });
 
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {

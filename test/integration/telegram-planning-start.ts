@@ -30,7 +30,7 @@ import { telegramPlanningCliDispatchCases } from './telegram-planning-cli-dispat
 import { telegramSnapshotTestKey } from './telegram-planning-turns.ts';
 import { telegramPlanningLostRequestCases } from './telegram-planning-lost-request.ts';
 import { bindClaimedPrompt, claimedPromptOf } from './fixtures/claimed-prompts.ts';
-import { blockedBy, holdInTransaction } from './fixtures/lock-barrier.ts';
+import { blockedBy, holderPid, holdInTransaction, pending } from './fixtures/lock-barrier.ts';
 import { revokeTelegramPlanningDirectInput } from '../../src/persistence/telegram-planning-manifest.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
@@ -38,7 +38,9 @@ const denied = (code: string) => (error: unknown) => error instanceof Error && e
 
 type Live = { goal: GoalPath; receipt: PlanningClaimReceipt; claimRef: PlanningClaimRef };
 type Commissioned = { admin: ConnectionPool; claims: TelegramPlanningClaims; worker: TenantContext;
-  workerBroker: PrincipalBroker<unknown>; binding: PlanningClaimsBinding; decrypt?: ArtifactDecryptor };
+  workerBroker: PrincipalBroker<unknown>; binding: PlanningClaimsBinding; decrypt?: ArtifactDecryptor;
+  // The revoke-vs-dispatch racers' own pool (tgp1b-revoke-cas-design.md); `admin` (one connection) only observes.
+  race?: ConnectionPool };
 
 // The canonical synthesis turn of another live attempt, prepared as the turn cases prepare goal(501)'s: snapshot pin
 // written by the trusted writer, facts read by the worker, one stored turn.
@@ -376,12 +378,16 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   const authorization = [binding.environmentId, binding.route.routeId, 'direct-input-1'];
   const restoreAuthorization = async () => assert.equal(await superuser(`UPDATE v2.telegram_planning_input_authorizations
     SET revoked_at = NULL WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)`, authorization, true), 1);
+  // Every racer runs on `race`; the one-connection `admin` pool only observes, so no racer ever waits for its pool.
+  const { race } = commissioned;
+  assert.ok(race, 'the revoke-vs-dispatch races need their own pool');
+  const raceDispatcher = new ClaimedPlannerDispatch(race, environmentId, planner);
   // Revoke first: paused after its update, before commit. The dispatch blocks on it, then refuses: no POST, still pending.
-  const revokeHeld = holdInTransaction();
-  const revoking = revokeTelegramPlanningDirectInput(admin, binding, 'direct-input-1', revokeHeld.hook);
-  const revokePid = await revokeHeld.pid;
-  const blockedDispatch = dispatcher.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn));
-  assert.equal((await blockedBy(admin, revokePid)).length, 1);
+  const revokeHeld = holdInTransaction('synthesis revoke-first');
+  const revoking = pending(revokeTelegramPlanningDirectInput(race, binding, 'direct-input-1', revokeHeld.hook));
+  const revokePid = await holderPid(revokeHeld, [revoking]);
+  const blockedDispatch = pending(raceDispatcher.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn)));
+  assert.equal((await blockedBy(admin, revokeHeld, revokePid, [revoking, blockedDispatch], 'dispatch waits on revoke')).length, 1);
   revokeHeld.release();
   assert.equal(await revoking, true);
   assert.deepEqual(await blockedDispatch, { kind: 'refused' });
@@ -392,15 +398,15 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   // paused after its update, before commit. The other request and the revoke both wait on it. The CAS commits: exactly
   // one POST, even though the revoke commits before the POST returns; the replay adds none; and a fresh pending start
   // under the revoked authorization (the other Goal's) refuses, independently of replay protection.
-  const casHeld = holdInTransaction();
-  const hooked = new ClaimedPlannerDispatch(admin, environmentId, planner, { afterCas: casHeld.hook });
-  const winning = hooked.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn));
-  const casPid = await casHeld.pid;
-  const racing = dispatcher.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn));
+  const casHeld = holdInTransaction('synthesis CAS-first');
+  const hooked = new ClaimedPlannerDispatch(race, environmentId, planner, { afterCas: casHeld.hook });
+  const winning = pending(hooked.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn)));
+  const casPid = await holderPid(casHeld, [winning]);
+  const racing = pending(raceDispatcher.dispatch(winner.turn, started.leaseId, claimedPromptOf(winner.turn)));
   // The racing request waits on the start row first, so the revoke queues behind the CAS, not ahead of the racer.
-  assert.equal((await blockedBy(admin, casPid)).length, 1);
-  const revokeAfter = revokeTelegramPlanningDirectInput(admin, binding, 'direct-input-1');
-  assert.equal((await blockedBy(admin, casPid, 2)).length, 2);
+  assert.equal((await blockedBy(admin, casHeld, casPid, [winning, racing], 'racer waits on CAS')).length, 1);
+  const revokeAfter = pending(revokeTelegramPlanningDirectInput(race, binding, 'direct-input-1'));
+  assert.equal((await blockedBy(admin, casHeld, casPid, [winning, racing, revokeAfter], 'revoke waits on CAS', 2)).length, 2);
   casHeld.release();
   const dispatched = await Promise.all([winning, racing]);
   assert.deepEqual(dispatched.map(outcome => outcome.kind), ['answered', 'refused']);
@@ -504,7 +510,7 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
 
   // tgp1b-3c.md Q1: three critic slots of the winner's attempt as claimed Claude CLI turns, dispatched by the launcher
   // supervisor (one spawn per start, the session bound in the winning transaction). Three slots, one window call each, 0 micros.
-  await telegramPlanningCliDispatchCases({ admin, claims, worker, workerBroker, binding, policy, planning: attempts, decrypt: commissioned.decrypt,
+  await telegramPlanningCliDispatchCases({ admin, race, claims, worker, workerBroker, binding, policy, planning: attempts, decrypt: commissioned.decrypt,
     live: { goal: winner.goal, receipt: winner.receipt, claimRef: winner.claimRef, turn: winner.turn } });
   const afterCritique = { ...after, calls: after.calls + 3 };
   assert.deepEqual(await ledger(), afterCritique);

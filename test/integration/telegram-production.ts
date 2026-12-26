@@ -35,8 +35,8 @@ const text = (updateId: number, body: string, topicId: number, overrides: Record
 // TGP-P1 (#574) against real RLS: the production composition polls one bot through its intake route and serves the
 // Goal Topics that route created in the same lane. Telegram and Temporal are faked; PostgreSQL, the 0099/0100 definers
 // and GoalIngress's durable wake cursor are real.
-export async function telegramProductionLaneCase(t: TestContext, { admin, app, journal, owner }:
-  { admin: ConnectionPool; app: ConnectionPool; journal: DenialAuthority; owner: TenantContext }) {
+export async function telegramProductionLaneCase(t: TestContext, { admin, app, journal, owner, race }:
+  { admin: ConnectionPool; app: ConnectionPool; journal: DenialAuthority; owner: TenantContext; race: ConnectionPool }) {
   const config = TelegramProductionConfigSchema.parse({
     profile: 'telegram-production', environmentId: fixtureDeployment.environmentId, scope: gogo, rolePolicy: fixtureDeployment.rolePolicy,
     pins: { policyDigest: rolePolicyDigest(fixtureDeployment.rolePolicy), registryDigest: canonicalDigest(OPERATION_REGISTRY) },
@@ -150,7 +150,7 @@ export async function telegramProductionLaneCase(t: TestContext, { admin, app, j
       const snapshots = new ArtifactEncryption(() => Promise.resolve(telegramSnapshotTestKey));
       const decrypt: ArtifactDecryptor = (keyId, ciphertext, sealed) => keyId === intakeCommission.keyId
         ? intakeCommission.encryption.open(keyId, ciphertext, sealed) : snapshots.open(keyId, ciphertext, sealed);
-      const commissioned = { admin, claims, worker: commission.worker, workerBroker: commission.workerBroker, binding: commission.binding,
+      const commissioned = { admin, race, claims, worker: commission.worker, workerBroker: commission.workerBroker, binding: commission.binding,
         decrypt };
       const { turn } = await telegramPlanningTurnCases({ ...commissioned, goal: goal(501), receipt, claimRef });
       const second = await prepareClaimedSynthesis(commissioned, { goal: goal(503), ...other });

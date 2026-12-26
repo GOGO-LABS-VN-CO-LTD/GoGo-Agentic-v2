@@ -241,7 +241,7 @@ void test('committed-run renewal revalidates pinned inputs with the planning gat
   const { plan } = planAuthority();
   await assert.rejects(planCandidate(context, {
     envelope: { plan: { ...plan, path: planPath }, task: plan.tasks[0]!, checks: plan.planning.checks, installationId: 'fixture-install' },
-    revision: plan.revision, signal: t.signal, workflowFence: () => Promise.resolve('match'),
+    revision: plan.revision, signal: t.signal, workflowFence: () => Promise.resolve(true),
   }), { message: 'pilot_planning_disabled' });
   assert.deepEqual(statements, []);
 

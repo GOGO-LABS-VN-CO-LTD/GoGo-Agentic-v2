@@ -3,8 +3,9 @@ import { test } from 'node:test';
 import type { ExecutionBinding } from '../../src/brain/activity.ts';
 import { createBrainAuthority } from '../../src/brain/authority.ts';
 import type { BrainRegistrations } from '../../src/brain/authority.ts';
-import type { BrainCallRequest } from '../../src/brain/call.ts';
+import type { BrainCallRequest, CredentialBinding } from '../../src/brain/call.ts';
 import { createCallRegistry } from '../../src/brain/call.ts';
+import { BrainRegistrationMissing } from '../../src/brain/registrations.ts';
 import { createBrainExecutions, createWorkerCredentialIssuer, workerExternalId } from '../../src/brain/executions.ts';
 import type { BrainAssignmentLookup, WorkerCredential } from '../../src/brain/executions.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
@@ -16,6 +17,7 @@ import type { GoalPath, Scope, Subject } from '../../src/contracts/scope.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
 import { PolicyDenied } from '../../src/persistence/policy.ts';
 import type { PolicyGate } from '../../src/persistence/policy.ts';
+import { scopeKey } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { epoch, gogo, owner, productB, reviewer, worker } from '../contracts/fixtures.ts';
@@ -103,6 +105,82 @@ void test('S6a-1 authority: a policy refusal is undefined with zero registration
     );
     assert.deepEqual(refusing.events, ['gate', 'registrations']);
   }
+});
+
+// #576 B1 (Astra case 7): a vanished projection of a minted call is a refusal only on a positive revoke proof, read in
+// the same policy transaction with exactly the minted binding. Everything else stays an outage; abort wins.
+const minted: CredentialBinding = { generation: 7, registryIncarnation: 3, credentialEpoch: 5, grant: ref };
+function revokeWorld(options: { registration?: Error; proof?: boolean | Error; abortDuringProof?: AbortController } = {}) {
+  const events: string[] = [];
+  const proofArgs: unknown[][] = [];
+  let rolledBack = false;
+  const gate: Pick<PolicyGate, 'authorize'> = {
+    async authorize(_context, _request, _binding, work) {
+      events.push('gate');
+      const sql: Sql = { query: (text: string, values?: unknown[]) => {
+        if (!text.includes('brain_credential_revoke_proved')) return Promise.resolve({ rows: [{ body: issued }], rowCount: 1 });
+        events.push('proof');
+        proofArgs.push(values ?? []);
+        options.abortDuringProof?.abort(new Error('activity cancelled'));
+        const { proof = false } = options;
+        return proof instanceof Error ? Promise.reject(proof) : Promise.resolve({ rows: [{ proved: proof }], rowCount: 1 });
+      } };
+      const decision = { epoch: epochFacts, decidedAt: '2026-11-22T00:00:00.000Z' };
+      try {
+        return await work(sql, undefined as never, decision as never);
+      } catch (error) {
+        rolledBack = true;
+        throw error;
+      }
+    },
+  };
+  const registrations: BrainRegistrations = () => {
+    events.push('registrations');
+    return Promise.reject(options.registration ?? new BrainRegistrationMissing());
+  };
+  const authorize = createBrainAuthority({ gate, grant: () => Promise.resolve(ref), registrations });
+  return { authorize, events, proofArgs, rolledBack: () => rolledBack };
+}
+const execution = { path, participantId: 'builder:investigator' };
+
+void test('#576 B1 authority: a proved revoke of the minted credential is a refusal and rolls back the allow', async () => {
+  const world = revokeWorld({ proof: true });
+  assert.equal(await world.authorize(workerContext(worker), execution, call, signal, undefined, minted), undefined);
+  assert.deepEqual(world.events, ['gate', 'registrations', 'proof']);
+  assert.deepEqual(world.proofArgs, [[scopeKey(gogo), brain, 7, 5, ref.grantId, ref.revision, ref.revokeEpoch, 3]]);
+  assert.equal(world.rolledBack(), true, 'the refusal is thrown inside the policy transaction');
+});
+
+void test('#576 B1 authority: an empty projection without proof, or without a minted binding, stays an outage', async () => {
+  const unproved = revokeWorld({ proof: false });
+  await assert.rejects(unproved.authorize(workerContext(worker), execution, call, signal, undefined, minted),
+    /brain_registrations_unavailable/);
+  assert.deepEqual(unproved.events, ['gate', 'registrations', 'proof']);
+  const unminted = revokeWorld({ proof: true });
+  await assert.rejects(unminted.authorize(workerContext(worker), execution, call, signal), /brain_registrations_unavailable/);
+  assert.deepEqual(unminted.events, ['gate', 'registrations'], 'no binding, no proof query');
+});
+
+void test('#576 B1 authority: a duplicate or malformed projection is an outage and never asks for proof', async () => {
+  for (const error of [new Error('brain_registration_route_unavailable'), new Error('brain_registration_projection_invalid')]) {
+    const world = revokeWorld({ registration: error, proof: true });
+    await assert.rejects(world.authorize(workerContext(worker), execution, call, signal, undefined, minted),
+      /brain_registrations_unavailable/);
+    assert.deepEqual(world.events, ['gate', 'registrations']);
+  }
+});
+
+void test('#576 B1 authority: a failing proof query is an outage', async () => {
+  const world = revokeWorld({ proof: new Error('permission denied for function brain_credential_revoke_proved') });
+  await assert.rejects(world.authorize(workerContext(worker), execution, call, signal, undefined, minted),
+    /brain_registrations_unavailable/);
+});
+
+void test('#576 B1 authority: an abort during the proof wins over a proved refusal', async () => {
+  const controller = new AbortController();
+  const world = revokeWorld({ proof: true, abortDuringProof: controller });
+  await assert.rejects(world.authorize(workerContext(worker), execution, call, controller.signal, undefined, minted),
+    /activity cancelled/);
 });
 
 const binding = (overrides: Partial<ExecutionBinding> = {}): ExecutionBinding => ({

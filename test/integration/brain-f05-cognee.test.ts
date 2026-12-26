@@ -1034,8 +1034,9 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
         decision.code, decision.recorded_at.toISOString()]))} parked=${new Date(parkedAt).toISOString()} `
       + `revoked=${new Date(revokedAt).toISOString()} released=${new Date(releasedAt).toISOString()}`);
     assert.deepEqual(after.uses, [{ outcome: 'discarded', candidates: 1 }], 'revoke-before-use: U = 0, the result discarded');
-    assert.notEqual(after.outcome.kind, 'ok', 'revoke-before-use: the Activity used no Brain evidence');
-    assert.ok(after.outcome.kind !== 'none' && 'receipts' in after.outcome);
+    // Astra case 7: a proved revoke is a refusal (kind 'denied'), never a context_recovery_required outage.
+    assert.equal(after.outcome.kind, 'denied', 'revoke-before-use: the proved revoke is a refusal, not an outage');
+    assert.ok('receipts' in after.outcome);
     assert.deepEqual(after.outcome.receipts.map(receipt => receipt.outcome), ['denied'],
       'revoke-before-use: the gateway receipt is the final reauthorization refusal');
     const records = await use.record(after);

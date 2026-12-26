@@ -560,7 +560,8 @@ export async function registerF05TemporalCases(t: TestContext, deps: F05Temporal
       assert.deepEqual(uses(execution), [{ outcome: 'discarded', candidates: 1 }], `${label}: one discard, one candidate`);
       const records = await execution.records();
       assert.equal(records.length, 1, `${label}: one BrainRecord`);
-      assert.notEqual(records[0]?.body.kind, 'ok', `${label}: the committed record is not ok`);
+      // Astra case 7: a proved revoke is a refusal (kind 'denied'), never a context_recovery_required outage.
+      assert.equal(records[0]?.body.kind, 'denied', `${label}: the committed record is the proved-revoke refusal`);
       assert.deepEqual(records[0]?.body.receipts?.map(receipt => receipt.outcome), ['denied'], `${label}: the denied gateway receipt`);
       const checkpoint = await execution.checkpoint();
       assert.deepEqual([checkpoint?.outcome.kind, checkpoint?.outcome.code], ['wait', 'evidence_denied'],

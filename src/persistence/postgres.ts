@@ -375,7 +375,8 @@ const recovery097Migrations = [...recovery096Migrations, '0097_telegram_catalog_
 const recovery098Migrations = [...recovery097Migrations, '0098_telegram_outbox.sql'] as const;
 const recovery099Migrations = [...recovery098Migrations, '0099_telegram_intake_route.sql'] as const;
 const recovery100Migrations = [...recovery099Migrations, '0100_telegram_intake_goal.sql'] as const;
-export const migrations = [...recovery100Migrations, '0111_brain_receiver_consume.sql'] as const;
+const recovery111Migrations = [...recovery100Migrations, '0111_brain_receiver_consume.sql'] as const;
+export const migrations = [...recovery111Migrations, '0112_brain_credential_revoke_proof.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -635,6 +636,8 @@ const recovery099Manifest = new Map([...recovery098Manifest,
   ['0099_telegram_intake_route.sql', '538d9758b5759e0c3bfa616b1050552ee717584bc233a7591f4dc8c71ac1a1eb']]);
 const recovery100Manifest = new Map([...recovery099Manifest,
   ['0100_telegram_intake_goal.sql', '119cf36375e9f35270549867f0c31fee70ab774d6fd6a565b02ad32736d3aa9a']]);
+const recovery111Manifest = new Map([...recovery100Manifest,
+  ['0111_brain_receiver_consume.sql', 'bab5f8bb2ef7572009b29e45c416b5fa72ec8053c91f28e11a6582e4d035be9f']]);
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -699,8 +702,9 @@ const registryRecoveryCuts = {
   'recovery/098': { names: recovery098Migrations, manifest: recovery098Manifest, failure: 'recovery_098' },
   'recovery/099': { names: recovery099Migrations, manifest: recovery099Manifest, failure: 'recovery_099' },
   'recovery/100': { names: recovery100Migrations, manifest: recovery100Manifest, failure: 'recovery_100' },
-  'recovery/111': { names: migrations, manifest: new Map([...recovery100Manifest,
-    ['0111_brain_receiver_consume.sql', 'bab5f8bb2ef7572009b29e45c416b5fa72ec8053c91f28e11a6582e4d035be9f']]), failure: 'recovery_111' },
+  'recovery/111': { names: recovery111Migrations, manifest: recovery111Manifest, failure: 'recovery_111' },
+  'recovery/112': { names: migrations, manifest: new Map([...recovery111Manifest,
+    ['0112_brain_credential_revoke_proof.sql', '2997a789120bfe15d2f120e5fd2f3ca19263390420e94ef11cbd38c1e777e7fb']]), failure: 'recovery_112' },
 } as const;
 
 // Issue #424: callers derive registry slices instead of re-typing migration names per change.

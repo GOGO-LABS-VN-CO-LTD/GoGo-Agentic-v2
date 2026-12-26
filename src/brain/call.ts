@@ -57,11 +57,19 @@ type CredentialAdmission = Readonly<{
   search: CredentialSearch;
   validate(result: AdmissionResult): boolean;
 }>;
+/**
+ * The credential binding a call was minted under (#576 B1, Astra case 7): generation, registry incarnation, credential
+ * epoch and grant tuple. Held privately by the call registry and handed back to the authority on every later
+ * reauthorization, so a vanished projection can be checked against a positive revoke proof for exactly this binding.
+ */
+export type CredentialBinding = Readonly<{
+  generation: number; registryIncarnation: number; credentialEpoch: number; grant: z.infer<typeof GrantRefSchema>;
+}>;
 export interface ActivityBrainAuthority {
   // Resolve from the current authenticated Activity on every check, even on replay or retry.
   resolve(signal: AbortSignal, mintRequest?: BrainCallRequest): Promise<ResolvedBrainExecution | undefined>;
   authorize(context: TenantContext, execution: z.infer<typeof Execution>, request: BrainCallRequest,
-    signal: AbortSignal, credential?: CredentialAdmission): Promise<AdmissionResult | undefined>;
+    signal: AbortSignal, credential?: CredentialAdmission, minted?: CredentialBinding): Promise<AdmissionResult | undefined>;
 }
 
 const brand: unique symbol = Symbol('AuthorizedBrainCall');
@@ -72,11 +80,12 @@ export function createCallRegistry(authority: ActivityBrainAuthority, now = Date
   const state = new WeakMap<AuthorizedBrainCall, {
     request: BrainCallRequest; requestScope: z.infer<typeof GoalPathSchema>['scope']; fingerprint: string; generation: number;
     mintSignal: AbortSignal; search?: Pick<CredentialSearch, 'mode' | 'queryDigest' | 'topK'>; remaining: number; routeDigest?: string; credentialDigest?: string;
+    minted?: CredentialBinding;
   }>();
 
   async function admit(request: BrainCallRequest, signal: AbortSignal,
-    options: { mint?: true; expected?: { fingerprint: string; search: CredentialSearch } } = {}) {
-    const { mint, expected } = options;
+    options: { mint?: true; expected?: { fingerprint: string; search: CredentialSearch }; minted?: CredentialBinding } = {}) {
+    const { mint, expected, minted } = options;
     signal.throwIfAborted();
     const live = await authority.resolve(signal, mint ? request : undefined);
     if (!live) return;
@@ -120,7 +129,7 @@ export function createCallRegistry(authority: ActivityBrainAuthority, now = Date
       validate: (result: AdmissionResult) =>
         validate(result)?.fingerprint === expected.fingerprint && expected.search.deadline > now(),
     };
-    const current = await authority.authorize(context, execution, Request.parse(request), signal, credential);
+    const current = await authority.authorize(context, execution, Request.parse(request), signal, credential, minted);
     return current && validate(current);
   }
 
@@ -135,15 +144,19 @@ export function createCallRegistry(authority: ActivityBrainAuthority, now = Date
         toJSON() { throw new Error('brain_call_not_serializable'); },
       });
       calls.add(call);
+      const { registry } = issued;
+      const minted: CredentialBinding | undefined = registry && Object.freeze({ generation: issued.generation,
+        registryIncarnation: registry.registryIncarnation, credentialEpoch: registry.credentialEpoch, grant: { ...registry.grant } });
       state.set(call, { request, requestScope: issued.execution.path.scope, fingerprint: issued.fingerprint,
-        generation: issued.generation, mintSignal: signal, ...(search && { search: { ...search } }), remaining: request.budget.requests });
+        generation: issued.generation, mintSignal: signal, ...(search && { search: { ...search } }), remaining: request.budget.requests,
+        ...(minted && { minted }) });
       return call;
     }),
     async resolveBound(call: AuthorizedBrainCall, signal: AbortSignal) {
       const bound = state.get(call);
       if (!bound || bound.mintSignal !== signal || bound.request.operation !== 'retrieve'
           || signal.aborted || bound.request.deadline <= now()) return;
-      const current = await admit(bound.request, signal);
+      const current = await admit(bound.request, signal, { ...(bound.minted && { minted: bound.minted }) });
       if (current?.fingerprint !== bound.fingerprint || bound.request.deadline <= now()) return;
       return { ...current, request: Request.parse(bound.request) };
     },
@@ -157,7 +170,8 @@ export function createCallRegistry(authority: ActivityBrainAuthority, now = Date
           try {
             if (search && (!bound.search || search.mode !== bound.search.mode || search.queryDigest !== bound.search.queryDigest
               || search.topK !== bound.search.topK)) return;
-            const current = await admit(request, signal, search && { expected: { fingerprint, search } });
+            const current = await admit(request, signal, { ...(search && { expected: { fingerprint, search } }),
+              ...(bound.minted && { minted: bound.minted }) });
             return current?.fingerprint === fingerprint && request.deadline > now() ? current : undefined;
           } catch {
             signal.throwIfAborted();

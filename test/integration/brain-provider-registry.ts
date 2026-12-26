@@ -493,10 +493,42 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     [{ credential_epoch: '0', status: 'active' }]);
     await assert.rejects(db.broker.run(db.owner, reasonRead,
       sql => sql.query('SELECT credential_ref FROM v2.brain_principal_credentials')), { code: '42501' });
+    // #576 B1 (Astra case 7): the role-scoped revoke proof. Runs as v2_app under the reader's own bound reason/read
+    // settings; only the exact minted binding of the caller's own revoked credential proves, nothing else does.
+    const incarnation = Number((await inspect('SELECT registry_incarnation FROM v2.recovery_gate WHERE singleton', [])).rows[0]?.registry_incarnation);
+    const exact = { brainScope: companyScopeId, brain: brainId, generation: 1, epoch: 0, grantId: registryGrant.grantId,
+      revision: registryGrant.revision, revokeEpoch: registryGrant.revokeEpoch, incarnation };
+    const proved = (context: TenantContext, minted: Partial<typeof exact> = {}) => withConnection(db.app, client =>
+      transaction(client, async sql => {
+        await sql.query('SET LOCAL ROLE v2_app');
+        await bindTenantSettings(sql, context, reasonRead, await db.journal.head(), deployment);
+        const m = { ...exact, ...minted };
+        const { rows } = await sql.query('SELECT v2.brain_credential_revoke_proved($1,$2,$3,$4,$5,$6,$7,$8) AS proved',
+          [m.brainScope, m.brain, m.generation, m.epoch, m.grantId, m.revision, m.revokeEpoch, m.incarnation]);
+        return rows[0]?.proved;
+      }));
+    assert.equal(await proved(db.owner), false, 'an active credential is no revoke proof');
     assert.deepEqual((await revoke(0, command('credential-revoke-0', { reason: 'grant_revoked' }))).rows, [{ epoch: '1' }]);
+    const counterfactuals = async (stage: string) => {
+      assert.equal(await proved(db.owner), true, `${stage}: the reader classifies its own revoke`);
+      assert.equal(await proved(db.foreignActor), false, `${stage}: another principal cannot use this marker`);
+      for (const [label, minted] of [['epoch', { epoch: 1 }], ['marker epoch', { epoch: 2 }], ['generation', { generation: 2 }],
+        ['brain scope', { brainScope: callerScopeId }], ['brain', { brain: `${brainId}-other` }],
+        ['grant', { grantId: `${registryGrant.grantId}-other` }], ['grant revision', { revision: registryGrant.revision + 1 }],
+        ['grant epoch', { revokeEpoch: registryGrant.revokeEpoch + 1 }], ['incarnation', { incarnation: incarnation + 1 }]] as const) {
+        assert.equal(await proved(db.owner, minted), false, `${stage}: a different ${label} is no proof`);
+      }
+      await assert.rejects(withConnection(db.app, client => transaction(client, async sql => {
+        await sql.query('SET LOCAL ROLE v2_app');
+        await bindTenantSettings(sql, db.owner, reasonRead, await db.journal.head(), deployment);
+        await sql.query('SELECT kind FROM v2.brain_registry_denials');
+      })), { code: '42501' }, 'the predicate reveals no denial row to the runtime role');
+    };
+    await counterfactuals('revocation pending');
     await assert.rejects(advance(1, credential(2, '2'), command('credential-before-ack')),
       /brain_credential_epoch_conflict/);
     assert.deepEqual((await ack(0, command('credential-ack-0'))).rows, [{ epoch: '0' }]);
+    await counterfactuals('revoked and acknowledged');
     assert.deepEqual((await advance(1, credential(2, '2'), command('credential-2'))).rows, [{ epoch: '2' }]);
     const visible = await db.broker.run(db.owner, reasonRead, sql => sql.query(
       'SELECT principal_id,credential_epoch,status FROM v2.brain_principal_credentials'));

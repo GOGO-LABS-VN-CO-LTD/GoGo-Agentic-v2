@@ -193,6 +193,16 @@ binding before it parses, and the gateway reauthorizes immediately before use an
 No table stores a query, handle, bearer, token or response. The 0035–0037 bytes stay pinned. The factory stays
 `refuse-to-arm`; no deployment serves search on this ledger before B3.
 
+**0112 · Revoke proof for a vanished Brain projection (#576 B1, Astra case 7).** Adds
+`v2.brain_credential_revoke_proved(brain_scope, brain, generation, credential_epoch, grant_id, grant_revision,
+grant_epoch, registry_incarnation)`: `SECURITY DEFINER`, owner `v2_policy`, `search_path = pg_catalog, v2, pg_temp`,
+`EXECUTE` for `v2_app` only, returns a boolean and no row. Subject, actor, deployment and caller scope come from the
+bound reason/read transaction settings (`v2.binding('read')`, gate open at the session watermark). It is true only
+when the registry incarnation is the minted one, exactly one applied `revoke_brain_principal_credential` denial names
+that subject and minted binding, the held credential is closed and the denial's revoked marker exists. The Brain
+authority asks it only when the active projection is empty for a call minted under a known binding; a proved revoke
+is a refusal (the provisional allow rolls back), anything else stays an outage. No table or grant changes.
+
 **D2b-2 · Prepared dispatch (CI only).** The Testcontainers PostgreSQL 17 suite starts with
 `max_prepared_transactions=8` and verifies the version, capacity, and pinned image reference.
 Claim commits on its own pool before dispatch takes the recovery gate share lock and three

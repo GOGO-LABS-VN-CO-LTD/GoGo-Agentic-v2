@@ -10,9 +10,9 @@ import type { PolicyGate } from '../persistence/policy.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { Sql } from '../persistence/postgres.ts';
 import { issueBrainReadTicket } from './issuance.ts';
-import { readBrainRegistrations } from './registrations.ts';
+import { BrainRegistrationMissing, readBrainRegistrations } from './registrations.ts';
 import { RegisteredSourceSchema, RegistrySnapshotSchema } from './call.ts';
-import type { ActivityBrainAuthority, RegisteredSource } from './call.ts';
+import type { ActivityBrainAuthority, CredentialBinding, RegisteredSource } from './call.ts';
 
 // The generation of the activated route manifest and the frozen source registrations of one Brain partition, for
 // the current principal. Owned by G8 (031 generation, 032 registrations). It is called only after the policy allowed
@@ -30,6 +30,25 @@ class BrainRegistrationsUnavailable extends Error {
   }
 }
 
+// #576 B1 (Astra case 7): the projection vanished because this caller's own credential, under exactly the binding the
+// call was minted with, was revoked by a committed registry denial. A refusal, not an outage. Thrown inside the
+// policy transaction so the provisional allow rolls back, and translated to `undefined` below.
+class BrainCredentialRevoked extends Error {
+  constructor() {
+    super('brain_credential_revoked');
+  }
+}
+
+// Positive revoke proof (migration 0112): the bound session's subject, deployment and caller scope come from the
+// transaction settings; the arguments name only the minted Brain binding. Anything but `true` is no proof.
+async function revokeProved(sql: Sql, call: Readonly<{ brainScope: Scope; brain: string }>, minted: CredentialBinding) {
+  const { rows } = await sql.query('SELECT v2.brain_credential_revoke_proved($1,$2,$3,$4,$5,$6,$7,$8) AS proved', [
+    scopeKey(call.brainScope), call.brain, minted.generation, minted.credentialEpoch, minted.grant.grantId,
+    minted.grant.revision, minted.grant.revokeEpoch, minted.registryIncarnation,
+  ]);
+  return rows.length === 1 && rows[0]?.proved === true;
+}
+
 // A policy or binding refusal. An unavailable authority (closed denial gate, journal or grant authority) is an outage.
 export function refused(error: unknown): boolean {
   return error instanceof PolicyDenied || (error instanceof DomainDenial && !error.message.endsWith('_unavailable'));
@@ -42,7 +61,7 @@ export function createBrainAuthority(config: {
   gate: Pick<PolicyGate, 'authorize'>; grant: IngressPolicy['grant']; registrations?: BrainRegistrations; inventoryDigest?: string;
 }): ActivityBrainAuthority['authorize'] {
   const { gate, grant, registrations = readBrainRegistrations } = config;
-  return Object.freeze(async (context, _execution, call, signal, credential) => {
+  return Object.freeze(async (context, _execution, call, signal, credential, minted) => {
     signal.throwIfAborted();
     const resource = { scope: call.brainScope, kind: 'brain' as const, resourceId: call.brain };
     try {
@@ -76,6 +95,19 @@ export function createBrainAuthority(config: {
           facts.sources.sort((a, b) => a.locatorDigest.localeCompare(b.locatorDigest));
         } catch (error) {
           signal.throwIfAborted();
+          // Only an empty projection of a call minted under a known binding may be classified, and only by proof.
+          // Duplicates, malformed rows, a closed gate and any SQL failure stay outages.
+          let proved = false;
+          if (error instanceof BrainRegistrationMissing && minted) {
+            try {
+              proved = await revokeProved(sql, call, minted);
+            } catch (proofError) {
+              signal.throwIfAborted();
+              throw new BrainRegistrationsUnavailable(proofError);
+            }
+            signal.throwIfAborted();
+          }
+          if (proved) throw new BrainCredentialRevoked();
           throw new BrainRegistrationsUnavailable(error);
         }
         signal.throwIfAborted();
@@ -97,7 +129,7 @@ export function createBrainAuthority(config: {
       });
     } catch (error) {
       signal.throwIfAborted();
-      if (refused(error)) return undefined;
+      if (error instanceof BrainCredentialRevoked || refused(error)) return undefined;
       throw error;
     }
   });

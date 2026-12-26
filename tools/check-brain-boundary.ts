@@ -22,6 +22,8 @@ const brokerModules = new Map<string, ReadonlySet<string>>([
   ['src/brain/ingress-ipc-client.ts', new Set(['node:tls'])],
   // tgp1b-adapter.md: the worker's one client of the planner provider adapter (the adapter itself lives outside src/).
   ['src/reasoning/planner-ipc-client.ts', new Set(['node:tls'])],
+  // Owner 2026-12-26: the worker's one client of the GitHub snapshot reader (the reader lives outside src/).
+  ['src/context/snapshot-ipc-client.ts', new Set(['node:tls'])],
   ['src/brain/ingress-ipc-server.ts', new Set(['node:tls', 'node:net', 'node:https'])],
 ]);
 const openRouterTransport = new Set(['src/reasoning/api-turn.ts']);

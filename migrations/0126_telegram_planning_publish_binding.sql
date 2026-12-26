@@ -2,7 +2,8 @@
 -- attempt and the server-side publish gate.
 -- * `bind_telegram_planning_publish`: the worker binds, once and before it submits, the exact `publish_plan` command
 --   (command ID, canonical request hash) and the `expectedRevision` it will carry to its sealed handoff. The only write is
---   a narrow UPDATE of the three NULL binding columns; the same values again are a replay, any other values raise 23505.
+--   a narrow UPDATE of the three NULL binding columns; the same values again are a replay (also after the publish
+--   committed, so a lost ACK resubmits the same command), any other values raise 23505.
 --   Same locks, in the same order, as the handoff writer (0125), then the attempt fence.
 -- * `telegram_planning_publish_lock`: called by Commands before it locks the Goal head for any `publish_plan`. When the
 --   target plan ID is a claimed attempt's plan, it takes the attempt's shared fence keys (recovery, manifest, intake
@@ -53,10 +54,17 @@ BEGIN
   SELECT h.revision INTO head_revision FROM v2.goal_heads h WHERE (h.scope_id, h.goal_id) = (s, a.goal_id) FOR SHARE;
   PERFORM pg_advisory_xact_lock(hashtextextended('["telegram_planning_handoffs",' || to_json(s)::text || ','
     || to_json(target_attempt)::text || ']', 0));
+  -- The exact stored binding replays before the fence: after its publish committed (plan row, moved head) a publisher
+  -- that lost the ACK binds the same values again, then resubmits the same command and reads the inbox receipt.
+  -- A replay writes nothing; any other values still meet the fence and the checks below.
+  SELECT * INTO saved FROM v2.telegram_planning_handoffs x WHERE (x.scope_id, x.attempt_id) = (s, target_attempt);
+  IF FOUND AND saved.command_id IS NOT NULL
+      AND (saved.command_id::text, saved.command_hash::text, saved.expected_revision::bigint) IS NOT DISTINCT FROM (cmd_id, cmd_hash, expected_rev) THEN
+    RETURN jsonb_build_object('commandId', saved.command_id, 'expectedRevision', saved.expected_revision::bigint);
+  END IF;
   state := v2.telegram_planning_fence(a, target_set_digest);
   IF state <> 'live' THEN RETURN to_jsonb(state); END IF;
-  SELECT * INTO saved FROM v2.telegram_planning_handoffs x WHERE (x.scope_id, x.attempt_id) = (s, target_attempt);
-  IF NOT FOUND THEN RETURN '"handoff_missing"'::jsonb; END IF;
+  IF saved.attempt_id IS NULL THEN RETURN '"handoff_missing"'::jsonb; END IF;
   IF NOT COALESCE(cmd_id ~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$', false) OR NOT COALESCE(cmd_hash ~ '^[0-9a-f]{64}$', false)
       OR expected_rev IS DISTINCT FROM head_revision OR expected_rev IS DISTINCT FROM saved.candidate_revision::bigint - 1 THEN
     RAISE EXCEPTION 'telegram_planning_publish_binding' USING ERRCODE = '22023';

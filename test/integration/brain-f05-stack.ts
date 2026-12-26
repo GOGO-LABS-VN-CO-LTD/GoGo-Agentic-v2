@@ -187,6 +187,55 @@ export async function seedF05Native(stack: F05Stack, datasetName: string, docume
   return { nativeId: me.id, datasetId: dataset.id, credentialFile, documents, token: freshToken };
 }
 
+/** One additional native reader (4b, night/brainb1-4b-design-r2.md "Four native users total"). */
+export type F05Reader = Readonly<{ label: string; nativeId: string; credentialFile: string }>;
+
+/**
+ * 4b: three more distinct, active, non-superuser Cognee accounts, so that each later independent revoke (cases 5, 6 and
+ * 7) ends its own D1 credential and native subject (0035 native_subject_digest is unique per inventory row). Each one
+ * is registered through the admin listener with a reserved address of its own, its UUID read back through login and
+ * `/users/me`, given native `read` on the seed dataset by the dataset owner (Cognee's permissions route) and checked to
+ * see that dataset in its own dataset list. Each credential goes to its own 0400 file; none is logged.
+ */
+export async function seedF05Readers(stack: F05Stack, seed: NativeSeed, labels: readonly string[]): Promise<F05Reader[]> {
+  const admin = (path: string, options: Parameters<typeof f05Call>[3] = {}) =>
+    f05Call(stack, stack.adminOrigin, path, { client: stack.operator, ...options });
+  const ownerBearer = { authorization: 'Bearer ' + await seed.token() };
+  const readers: F05Reader[] = [];
+  for (const label of labels) {
+    assert.match(label, /^[a-z0-9]{1,8}$/, 'reader label');
+    const email = `brain-reader-${label}@f05.example.org`;
+    const password = randomBytes(24).toString('base64url');
+    const register = await admin('/api/v1/auth/register', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ email, password })) });
+    assert.equal(register.status, 201, `reader ${label}: registration must create the account in a fresh volume (HTTP ${register.status})`);
+    const login = json(await admin('/api/v1/auth/login', { method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: Buffer.from(new URLSearchParams({ username: email, password }).toString()) }), `reader ${label} login`);
+    assert.ok(typeof login.access_token === 'string' && login.access_token.length > 0, `reader ${label} login token`);
+    const bearer = { authorization: 'Bearer ' + login.access_token };
+    const me = json(await admin('/api/v1/users/me', { headers: bearer }), `reader ${label} /users/me`);
+    assert.ok(typeof me.id === 'string' && uuidPattern.test(me.id), `reader ${label} native id`);
+    assert.notEqual(me.id, seed.nativeId, `reader ${label} is a distinct native user`);
+    assert.ok(readers.every(reader => reader.nativeId !== me.id), `reader ${label} is a distinct native user`);
+    assert.equal(me.email, email);
+    assert.equal(me.is_active, true, `reader ${label} is active`);
+    assert.equal(me.is_superuser, false, `reader ${label} is not a superuser`);
+    const granted = await admin(`/api/v1/permissions/datasets/${me.id}?permission_name=read`, { method: 'POST',
+      headers: { ...ownerBearer, 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify([seed.datasetId])) });
+    assert.equal(granted.status, 200, `reader ${label}: the dataset owner grants native read on the seed dataset (HTTP ${granted.status})`);
+    const datasets = await admin('/api/v1/datasets', { headers: bearer });
+    assert.equal(datasets.status, 200, `reader ${label}: dataset list (HTTP ${datasets.status})`);
+    const listed: unknown = JSON.parse(datasets.body.toString('utf8'));
+    assert.ok(Array.isArray(listed) && listed.some((entry: unknown) => typeof entry === 'object' && entry !== null && 'id' in entry
+      && entry.id === seed.datasetId), `reader ${label}: native read on the seed dataset is visible to the reader`);
+    const credentialFile = join(stack.runDir, 'host', `native-credential-${label}.json`);
+    writeFileSync(credentialFile, JSON.stringify({ username: email, password }), { mode: 0o400, flag: 'wx' });
+    readers.push({ label, nativeId: me.id, credentialFile });
+  }
+  return readers;
+}
+
 export type F05Registration = Readonly<{
   chunkId: string; providerDocumentId: string; chunkIndex: number; passageDigest: string;
   spanStart: number; spanEnd: number; sourceName: string;
@@ -244,6 +293,13 @@ export async function exportF05Registrations(stack: F05Stack, seed: NativeSeed) 
   const graph = await f05Call(stack, stack.adminOrigin, `/api/v1/datasets/${seed.datasetId}/graph`,
     { client: stack.operator, headers: { authorization: 'Bearer ' + await seed.token() } });
   return f05RegistrationsFromGraph(json(graph, 'graph export'), seed.documents);
+}
+
+/** 4b: the compose PostgreSQL URIs a reasoning-worker process opens its own pools on (superuser and fixture logins). */
+export function f05PostgresUri(stack: F05Stack, login: 'admin' | 'app') {
+  if (login === 'app') return `postgres://v2_app_fixture:v2-app-fixture@127.0.0.1:${stack.pgPort}/test`;
+  const password = readFileSync(join(stack.runDir, 'secrets', 'pg-admin-password'), 'utf8').trim();
+  return `postgres://postgres:${password}@127.0.0.1:${stack.pgPort}/test`;
 }
 
 /**

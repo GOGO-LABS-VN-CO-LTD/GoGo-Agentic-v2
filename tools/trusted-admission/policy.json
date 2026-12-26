@@ -240,7 +240,7 @@
       "kind": "tap",
       "script": "test:cognee:it",
       "title": "B1 F-05 Cognee oracle: native auth, SNI and registration on the real stack",
-      "minimum": 26
+      "minimum": 34
     },
     {
       "slot": "integration-launcher",

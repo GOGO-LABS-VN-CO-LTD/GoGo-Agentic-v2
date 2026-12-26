@@ -443,7 +443,8 @@ export function d2Broker(scope: TestContext, db: D2FixtureDb, config: Readonly<{
   const nativeJwt = (nativeId: string, expiresAt = Math.floor(Date.now() / 1_000) + 45) => [
     payload({ alg: 'HS256' }), payload({ sub: nativeId, aud: audience, exp: expiresAt }), 'fixture',
   ].join('.');
-  const brokerFor = (pool: ConnectionPool, login: () => Promise<string>, nativeId = native, afterLogin?: () => Promise<void>) =>
+  const brokerFor = (pool: ConnectionPool, login: (credentialRef: string, signal: AbortSignal, expiresAt: number) => Promise<string>,
+    nativeId = native, afterLogin?: () => Promise<void>) =>
     createBrainCredentialBroker({
       pool, denials: db.journal, inventoryDigest: config.inventory, authenticate: () => Promise.resolve({ ...d2Peer }),
       endpoints: [{ ...config.endpointPin, audience, login, async self() {

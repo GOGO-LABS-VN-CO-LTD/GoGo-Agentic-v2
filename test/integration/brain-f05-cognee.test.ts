@@ -30,9 +30,13 @@
 //
 // The migration 0111 ledger cases (brain-receiver-ledger.ts) run first as five direct cases of this suite.
 //
+// Commit 4b (night/brainb1-4b-design-r2.md) closes the suite with eight direct real-Temporal cases
+// (brain-f05-temporal-cases.ts): a supervised topology with a persistent Workflow worker, killable reasoning workers on
+// the production queue (production GoalOrder + createProductionReasoning), `runRecoveryTurn` under
+// `activityDefaults.reasoning`; success x4, receiver/gate/worker deaths, use/spend/final-use revokes on three more native
+// readers, and Temporal cancellation before forward and before final use.
+//
 // Not yet in this suite, with the reason and where each runs:
-// - Real U on a Temporal server, worker and workflow (decision 4, commit 4b; night/brainb1-guest-4b-design.md B1-B5):
-//   the seven real-worker cases are not in this suite yet (design points open, see the 4b report).
 // - C->E with the protected read itself after D (a real late read, not only a late receipt): no PG lock separates C
 //   from the Kuzu/LanceDB read; needs an oracle-only pause overlay on a derived image; candidate overlay lane.
 // - Equality at D / token expiry tick, clock step, suspend/resume, deployed-topology route inventory: mini lane
@@ -63,8 +67,9 @@ import type { F05Chain } from './brain-f05-chain.ts';
 import { startF05Use } from './brain-f05-use.ts';
 import type { F05Use, RealUse } from './brain-f05-use.ts';
 import { bootstrapF05Postgres, collectorBoundary, collectorWindow, exportF05Registrations, f05Call, f05NativeEmail,
-  f05NativeJwtLifetimeSeconds, frontAttempts, loadF05Stack, seedF05Native, waitF05Ready, waitForLines } from './brain-f05-stack.ts';
-import type { F05Registration, F05Stack, NativeSeed } from './brain-f05-stack.ts';
+  f05NativeJwtLifetimeSeconds, frontAttempts, loadF05Stack, seedF05Native, seedF05Readers, waitF05Ready, waitForLines } from './brain-f05-stack.ts';
+import type { F05Reader, F05Registration, F05Stack, NativeSeed } from './brain-f05-stack.ts';
+import { registerF05TemporalCases } from './brain-f05-temporal-cases.ts';
 
 const optedIn = process.env.V2_COGNEE_IT === '1';
 // Short documents with passages that differ per tenant/dataset; positive and negative retrieval checks use them.
@@ -100,6 +105,8 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
   let servedOpenApi: unknown;
   let servedOpenApiText = '';
   let registrations: F05Registration[] = [];
+  // 4b: three more native readers (cases 5, 6 and 7 each revoke one), commissioned in the one inventory up front.
+  let extraReaders: F05Reader[] = [];
   // Built once by the control step on the suite context (its pools and receivers live until the suite ends).
   let chain: F05Chain | undefined;
 
@@ -136,6 +143,7 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
   await t.test('B1 F-05 native user is registered once in a fresh volume and the seed registers from real cognify', async () => {
     seed = await seedF05Native(stack, 'f05-' + stack.runId, f05SeedDocuments);
     registrations = await exportF05Registrations(stack, seed);
+    extraReaders = await seedF05Readers(stack, seed, ['r5', 'r6', 'r7']);
     for (const document of f05SeedDocuments) {
       assert.ok(registrations.some(entry => entry.sourceName === document.name), document.name);
     }
@@ -280,7 +288,7 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     const sourceText = f05SeedDocuments.find(document => document.name === target.sourceName)?.text;
     assert.ok(sourceText, 'the registered chunk names its seed document');
     const built: F05Chain = await startF05Chain(t, stack, admin, { seed, registered: target, openApi: servedOpenApiText,
-      servedOpenApi, imageDigest: imageDigest(buildDir), sourceText });
+      servedOpenApi, imageDigest: imageDigest(buildDir), sourceText, readers: extraReaders });
     chain = built;
     for (const [mode, source] of [['CHUNKS', 'ticket'], ['CHUNKS', 'jwt'], ['CHUNKS_LEXICAL', 'ticket'],
       ['CHUNKS_LEXICAL', 'jwt']] as const) {
@@ -1039,5 +1047,18 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     assert.deepEqual([parkedRow.spend, parkedRow.execution], ['admitted', 'timely'], 'revoke-before-use: A = 1, E = 1');
     assert.equal(parkedRow.result_digest, delivered.opened.resultDigest, 'revoke-before-use: E binds the discarded bytes');
     t.diagnostic(`f05 revoke-before-use R/A/E/U=1/1/1/0 dispatch=${parkedRow.dispatch_id}`);
+  });
+
+  // ---- Commit 4b (night/brainb1-4b-design-r2.md): eight direct cases on a real Temporal server and killable workers. ----
+  const reader = (label: string) => {
+    assert.ok(chain, 'chain built by the control step');
+    const found = chain.extraReaders.find(extra => extra.label === label);
+    assert.ok(found, `4b reader ${label} commissioned`);
+    return found.reader;
+  };
+  await registerF05TemporalCases(t, {
+    stack, chain: () => { assert.ok(chain, 'chain built by the control step'); return chain; }, admin, barrierPool,
+    imageDigest: imageDigest(buildDir), query, measured, ledgerRow, arrivedLine,
+    get readers() { return { r5: reader('r5'), r6: reader('r6'), r7: reader('r7') }; },
   });
 });

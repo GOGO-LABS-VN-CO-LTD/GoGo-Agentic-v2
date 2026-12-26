@@ -12,6 +12,7 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import type { TestContext } from 'node:test';
 import { createBrainNativeAuthEndpoint } from '../../src/brain/broker-native-auth.ts';
+import type { BrainNativeAuthPin } from '../../src/brain/broker-native-auth.ts';
 import { ArtifactEvidenceReader } from '../../src/context/artifacts.ts';
 import type { ScopedEvidence } from '../../src/context/collection.ts';
 import { createBrainIngress } from '../../src/brain/ingress.ts';
@@ -34,7 +35,7 @@ import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
 import { artifactDigest, brainId, callerScopeId, commissionD2, companyScopeId, d2Broker, d2Dispatch, d2Issuance, d2Readers, d2Registry, command,
   environmentId, provisionD2Logins, reasonGrant, registration, route, signD2Inventory } from './brain-d2-fixture.ts';
 import type { D2FixtureDb, D2Search } from './brain-d2-fixture.ts';
-import type { F05Registration, F05Stack, NativeSeed } from './brain-f05-stack.ts';
+import type { F05Reader, F05Registration, F05Stack, NativeSeed } from './brain-f05-stack.ts';
 import { fixtureBroker, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { encryption, seedTenants, tenantContexts } from './tenant-seed-fixture.ts';
 import { gogo, organization } from '../contracts/fixtures.ts';
@@ -95,13 +96,17 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
   seed: NativeSeed; registered: F05Registration; openApi: string; servedOpenApi: unknown; imageDigest: string;
   /** The UTF-8 text of the seed document the registered chunk came from (its sourceName). */
   sourceText: string;
+  /** 4b: the additional native readers, commissioned in the same one inventory as the seed reader, up front. */
+  readers?: readonly F05Reader[];
 }>) {
   const { seed, registered } = config;
   const directory = await mkdtemp('/tmp/v2-f05-chain-');
   t.after(() => rm(directory, { recursive: true, force: true }));
   await mkdir(directory + '/ledger', { mode: 0o700 });
   await mkdir(directory + '/witness', { mode: 0o700 });
-  const journal = new FileDenialJournal(directory + '/ledger', directory + '/witness/head.json', randomBytes(32));
+  // The 4b reasoning-worker processes open the same denial journal read-side, so its location and key are kept.
+  const journalFiles = { directory: directory + '/ledger', witness: directory + '/witness/head.json', key: randomBytes(32) };
+  const journal = new FileDenialJournal(journalFiles.directory, journalFiles.witness, journalFiles.key);
   await journal.initialize();
   // postgresPool caps a process at 16 connections: admin 1 + these 12 + the reserved claim 1 = 14, like PG-A's D1 path
   // (which borrows admin for the receiver) with one-connection writers, since no cell here holds a writer lock. The
@@ -165,17 +170,30 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
   command('f05-register'));
   await d2.activate(generation, 0, command('f05-activate'));
   await provisionD2Logins(d2.inspect);
-  const reader = await d2Readers(db, d2, generation)('', seed.nativeId);
-  const signed = await signD2Inventory(t, db, d2, { datasetId: seed.datasetId, readers: [reader], generation });
+  // One D1 credential per native user (credential ref `credref:d2-fixture<suffix>`), all in the one inventory signed
+  // and commissioned here, before any cell: the seed reader for the decision 3/4 cells, the 4b readers after them.
+  const newReader = d2Readers(db, d2, generation);
+  const reader = await newReader('', seed.nativeId);
+  const extraReaders: (F05Reader & { reader: Awaited<ReturnType<typeof newReader>>; credentialRef: string })[] = [];
+  for (const extra of config.readers ?? []) {
+    extraReaders.push({ ...extra, reader: await newReader('-' + extra.label, extra.nativeId),
+      credentialRef: 'credref:d2-fixture-' + extra.label });
+  }
+  const signed = await signD2Inventory(t, db, d2, { datasetId: seed.datasetId,
+    readers: [reader, ...extraReaders.map(extra => extra.reader)], generation });
   await commissionD2(d2, signed);
   const inventory = signed.inventory;
 
-  // The production broker endpoint: login and self through the front with the broker leaf.
-  const nativeEndpoint = createBrainNativeAuthEndpoint({
+  // The production broker endpoint: login and self through the front with the broker leaf. The broker logs in with the
+  // consumed ticket's credential ref; each ref is mounted from that native user's own 0400 file.
+  // The same pin serves the 4b production broker listener (listenBrainCredentialBroker builds its own endpoint from it).
+  const nativePin: BrainNativeAuthPin = {
     ca: stack.gateCa, caFingerprint: stack.gateCaFingerprint, origin: stack.frontOrigin, serverIdentity: stack.gateIdentity,
     providerInstance, endpointId, audience: nativeAudience, imageDigest: config.imageDigest, servedOpenApi: config.servedOpenApi,
-    client: stack.broker, credentialMounts: new Map([['credref:f05-native', seed.credentialFile]]),
-  });
+    client: stack.broker, credentialMounts: new Map([['credref:d2-fixture', seed.credentialFile],
+      ...extraReaders.map(extra => [extra.credentialRef, extra.credentialFile] as [string, string])]),
+  };
+  const nativeEndpoint = createBrainNativeAuthEndpoint(nativePin);
   assert.ok(nativeEndpoint, 'native auth endpoint');
   const { endpointPin, peerA, dispatchFor } = await d2Dispatch(t, d2, { route: pinned, origin: stack.frontOrigin });
   let lastJwt = '';
@@ -183,9 +201,9 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
   const broker = d2Broker(t, db, { inventory, endpointPin, native: seed.nativeId, audience: nativeAudience,
     self: async () => await nativeEndpoint.self(lastJwt, AbortSignal.timeout(30_000), Date.now() + 30_000) as
       { id: string; is_superuser: boolean; is_active: boolean } });
-  const login = async () => {
+  const login = async (credentialRef: string) => {
     logins.count++;
-    lastJwt = await nativeEndpoint.login('credref:f05-native', AbortSignal.timeout(30_000), Date.now() + 30_000);
+    lastJwt = await nativeEndpoint.login(credentialRef, AbortSignal.timeout(30_000), Date.now() + 30_000);
     return lastJwt;
   };
 
@@ -335,13 +353,13 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
    */
   const registry = new RegistryRecovery(new PrincipalBroker(db.app, journal, fixtureDeployment,
     () => Promise.reject(new Error('fixture context already verified'))), signed.recovery(), db.route, db.credential);
-  async function revokeReaderCredential(label: string) {
+  async function revokeReaderCredential(label: string, target = reader) {
     const receipt = command(label, { reason: 'grant_revoked' });
     const denial = await registry.revokeCredential(db.owner, { scope: db.owner.principal.scope, environmentId, callerScopeId,
       brainScopeId: companyScopeId, brainId, idempotencyKey: receipt.commandId, eventId: receipt.eventId,
-      correlationId: receipt.correlationId, reason: 'grant_revoked', generation, principalId: reader.subject.principalId,
-      actorId: reader.subject.actorId, expectedEpoch: 0,
-      grant: { grantId: reader.ref.grantId, revision: reader.ref.revision, revokeEpoch: reader.ref.revokeEpoch } });
+      correlationId: receipt.correlationId, reason: 'grant_revoked', generation, principalId: target.subject.principalId,
+      actorId: target.subject.actorId, expectedEpoch: 0,
+      grant: { grantId: target.ref.grantId, revision: target.ref.revision, revokeEpoch: target.ref.revokeEpoch } });
     assert.equal(denial.kind, 'revoke_brain_principal_credential');
     return Date.now();
   }
@@ -354,7 +372,7 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
 
   return { db, journal, pinned, reader, inventory, authority, forward, dispatch, dispatchOnce, openResult, ledger, totals,
     logins, sends, registered, revokeReaderCredential, seed, seedEvidence, seedOrigin: f05SeedOrigin, artifactReader,
-    brokerMaterial,
+    brokerMaterial, journalFiles, extraReaders, nativePin,
     /** The native JWT of the most recent broker login (D = JWT exp cells). */
     lastJwt: () => lastJwt,
     /** Forgets the observed frame, so a cell that fails before handoff never reads the previous cell's frame. */

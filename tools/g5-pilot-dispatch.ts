@@ -4,7 +4,7 @@ import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client, Connection, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
 import { z } from 'zod';
-import { canonicalDigest, planBytes, planDigest } from '../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, planBytes, planDigest } from '../src/contracts/digests.ts';
 import { SignedPilotOwnerRecovery, StoppedClaimReleaseReceipt, verifyPilotOwnerRecovery } from '../src/contracts/pilot-owner-recovery.ts';
 import type { PilotOwnerRecoveryClaims } from '../src/contracts/pilot-owner-recovery.ts';
 import { GoalStateSchema } from '../src/contracts/domain.ts';
@@ -381,7 +381,8 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
   const finalize = verb === 'finalize' || verb === 'abandon';
   const quarantineVerb = verb === 'quarantines' || verb === 'quarantine-reject' || verb === 'quarantine-adopt';
   const reason = verb === 'abandon' ? z.string().trim().min(1).max(512).parse(args[4]) : undefined;
-  let worker = workerOnly || verb === 'prepare' || verb === 'renew' || finalize ? await host.resolve('worker') : undefined;
+  let worker = workerOnly || verb === 'prepare' || verb === 'renew' || verb === 'renew-probe' || finalize
+    ? await host.resolve('worker') : undefined;
   const principal = (owner ?? worker)!;
   const db = principal.broker.transactions;
   let controlTransactions: Promise<ConnectionBroker> | undefined;
@@ -1176,7 +1177,7 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
 
   // A replan decision can move the publish base. Only the control session records one, so the database
   // can tell a decision this command verified from a row the execution login wrote for itself.
-  const commandDb = verb === 'renew' || finalize || verb === 'replan' ? await controlBroker() : db;
+  const commandDb = verb === 'renew' || verb === 'renew-probe' || finalize || verb === 'replan' ? await controlBroker() : db;
   const commands = new Commands(commandDb, policy, runtime.intake, authority);
   async function renewalResult<T>(run: () => Promise<T>) {
     try { return await run(); }
@@ -1505,6 +1506,18 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
         commandId: id.parse(commandId), nonce: id.parse(nonce), ttlSeconds: z.coerce.number().int().min(1).max(86_400).parse(ttlSeconds),
       }));
       return { claims, signingBytesBase64: runRenewalBytes(claims).toString('base64') };
+    }
+    if (verb === 'renew-probe') {
+      // Read-only: the logins, runtime and renewal resolver `renew` uses, plus the planning service's own gate reader.
+      // No Goal lock, no write, no Temporal and no model start. A digest or gate mismatch is reported, then exits nonzero.
+      const gateClosed = runtime.authority.planningGateClosed;
+      requirePilot(gateClosed, 'planning_gate_reader');
+      const observed = await renewalResult(() => commands.probeRunRenewal(owner!.context, goalPath, config.environmentId));
+      const closed = await permitted('planning_gate_reader', () => gateClosed());
+      const reasons = [...observed.stale.map(key => 'stale_plan_binding:' + key), ...closed ? [] : ['planning_gate_not_closed']];
+      const record = { probe: 'renewal-resolver', ...observed, gateClosed: closed, status: reasons.length ? 'denied' : 'ok', reasons };
+      // Same values, keys sorted at every level, so the printed record is canonical JSON.
+      return JSON.parse(canonicalize(1, record)) as typeof record;
     }
     if (finalize) {
       const expectedDigest = digest.parse(reviewId);

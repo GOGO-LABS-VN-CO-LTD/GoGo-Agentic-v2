@@ -157,6 +157,8 @@ export type PilotPlanningOptions = {
   forbiddenCredentialRoots: readonly string[];
   // These adapters read operator-owned state on every authority check.
   enabled(): Promise<boolean>;
+  // True only when the operator gate reads `closed`; a read-only probe uses it to prove planning stays shut.
+  planningGateClosed?(): Promise<boolean>;
   effectiveConfig(window: string): Promise<unknown>;
   critic?: PilotCriticOptions;
   routes?: RouteRegistry;
@@ -495,6 +497,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
     intake,
     authority: {
       resolvePlanDigests, resolveRenewalDigests,
+      ...(options.planningGateClosed && { planningGateClosed: options.planningGateClosed.bind(options) }),
       reviewExecution: (goal, plan, approval) => executionReadiness(goal, plan, approval, true),
       reviewExecutionAtDecision: (goal, plan, approval) => executionReadiness(goal, plan, approval, false),
     },

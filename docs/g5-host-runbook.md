@@ -996,6 +996,20 @@ của quyết định đã commit và không khởi động planner hay critic, 
 Nếu deployment thiếu renewal resolver, `renew` trả
 `BLOCKED renewal_authority_unavailable` và không dùng resolver của planning.
 
+Trước khi kích hoạt một release mới trên host, chạy `renew-probe <config> <goalId>`
+bằng chính release, config, preload và login sẽ chạy `renew` (#584). Lệnh chỉ đọc:
+transaction `READ ONLY`, không khoá Goal, không ghi receipt, không gọi Temporal,
+planner, critic hay provider. Lệnh dùng cùng renewal resolver với `renew` để tính
+lại ba digest (`effectiveConfigDigest`, `grantSnapshotDigest`, `budgetPolicyDigest`)
+và so với plan đã commit, rồi đọc planning gate bằng reader của planning service
+(cùng file và cùng forbidden roots). Kết quả là JSON canonical (key đã sắp xếp)
+gồm `digests.pinned`/`digests.resolved`, `stale`, `gateClosed`, `scopeEpoch`,
+`approvalId`, `planDigest`, `allowedActionsDigest`, `budgetLimitRef`, tip của ba
+renewal, `release`, `status` và `reasons`. Digest lệch hoặc gate không đọc được
+là `closed` cho `status: denied` và exit 1; thiếu resolver, thiếu gate reader hoặc
+Goal không ở trạng thái renew được thì `BLOCKED <lý do>` và exit 1. B5, ledger và
+kill switch vẫn do kit kiểm riêng.
+
 Lưu receipt theo từng command ID. Khi `renew` thành công, projection đã xử lý
 event và có thể chạy ngay `renew` cho grant kế tiếp. Nếu nhận
 `BLOCKED renewal_projection_pending`, chạy lại `renew` với đúng file proof đã

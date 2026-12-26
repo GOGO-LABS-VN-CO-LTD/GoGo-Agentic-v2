@@ -1,6 +1,6 @@
 import { preLeaseFenceBound, readPilotFence } from '../temporal/pilot-fence.ts';
 import { fileURLToPath } from 'node:url';
-import { hostOwnerGateOpen, readHostCredential } from './g5-host-files.ts';
+import { hostOwnerGateIdentity, hostOwnerGateOpen, readHostCredential } from './g5-host-files.ts';
 import { z } from 'zod';
 import { goalArtifactCollector } from '../context/artifacts.ts';
 import type { GoalArtifact } from '../context/artifacts.ts';
@@ -30,7 +30,7 @@ import type { ApiTurn } from '../reasoning/api-turn.ts';
 import { launcherTool, pilotBudgetDigest, PilotBudgetWindowSchema, MAX_PROMPT_BYTES, ROUTES, modelIdentity, pinnedCritic, type RouteRegistry } from '../reasoning/routes.ts';
 import { PilotCriticStore, PilotPlannerStore } from '../reasoning/store.ts';
 import type { PlanCandidate } from '../planning/candidates.ts';
-import type { PilotBrief, PilotPlanningHost, PilotPlanningServices, PilotPlanRequest } from './g5-pilot-dispatch-config.ts';
+import type { PilotBrief, PilotPlanningHost, PilotPlanningServices, PilotPlanRequest, PlanningGateRead } from './g5-pilot-dispatch-config.ts';
 import { pilotCritiqueDispatch, requirePilotStart } from './g5-pilot-critique.ts';
 import type { PilotCriticOptions } from './g5-pilot-critique.ts';
 import { assertPilotWindowHint, permitted, pilotPlanningWindow, pilotTarget, requirePilot } from './g5-pilot-dispatch-config.ts';
@@ -88,6 +88,10 @@ export async function readPilotOpenRouterKey(path: string, forbiddenRoots: reado
 
 export function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly string[], expectedState: 'open' | 'closed' = 'open') {
   return hostOwnerGateOpen(path, forbiddenRoots, 'pilot_gate_custody', expectedState);
+}
+
+export function pilotOwnerGateIdentity(path: string, forbiddenRoots: readonly string[]) {
+  return hostOwnerGateIdentity(path, forbiddenRoots, 'pilot_gate_custody');
 }
 
 export const pilotProofAcceptance = 'G5-proof-file';
@@ -158,7 +162,7 @@ export type PilotPlanningOptions = {
   // These adapters read operator-owned state on every authority check.
   enabled(): Promise<boolean>;
   // True only when the operator gate reads `closed`; a read-only probe uses it to prove planning stays shut.
-  planningGateClosed?(): Promise<boolean>;
+  planningGate?(): Promise<PlanningGateRead>;
   effectiveConfig(window: string): Promise<unknown>;
   critic?: PilotCriticOptions;
   routes?: RouteRegistry;
@@ -326,9 +330,11 @@ export function composePilotPlanning(host: PilotPlanningHost,
   };
   // Renewal revalidates the pinned inputs of a committed decision. It starts no planner or critic, so it does not need
   // the planning gate; every later model start and publish still checks the gate itself.
-  const resolveRenewalDigests: NonNullable<PilotPlanningServices['authority']['resolveRenewalDigests']> = async (context, requested) => {
+  // The read-only probe passes `snapshot`: the same resolver then reads the probe's exported snapshot, read only.
+  const resolveRenewalDigests: NonNullable<PilotPlanningServices['authority']['resolveRenewalDigests']> = async (context, requested, snapshot) => {
     requirePilot(samePlan(requested, path) && context.channel === 'cli' && sameSubject(context.principal.subject, brief.owner), 'pilot_plan_binding');
-    return host.principal(context).broker.run(context, ownerRead, async sql => {
+    return host.principal(context).broker.run(context, snapshot
+      ? { ...ownerRead, readOnly: true, importSnapshot: snapshot.importSnapshot } : ownerRead, async sql => {
       const { digests } = await resolveDigests(context, sql, 'renewal');
       return digests;
     });
@@ -497,7 +503,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
     intake,
     authority: {
       resolvePlanDigests, resolveRenewalDigests,
-      ...(options.planningGateClosed && { planningGateClosed: options.planningGateClosed.bind(options) }),
+      ...(options.planningGate && { planningGate: options.planningGate.bind(options) }),
       reviewExecution: (goal, plan, approval) => executionReadiness(goal, plan, approval, true),
       reviewExecutionAtDecision: (goal, plan, approval) => executionReadiness(goal, plan, approval, false),
     },

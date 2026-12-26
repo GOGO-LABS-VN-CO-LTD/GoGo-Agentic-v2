@@ -38,7 +38,7 @@ import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { project } from '../../src/temporal/wire.ts';
 import { readAttestationSignature } from '../../tools/g5-pilot-attempt.ts';
-import { runPilotCli } from '../../tools/g5-pilot.ts';
+import { pilotMain, runPilotCli } from '../../tools/g5-pilot.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { epoch, gogo, now, owner, planAuthority, planningMetadata, session, start, task, worker } from '../contracts/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
@@ -255,6 +255,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let execution: Record<string, unknown> | undefined;
   const create = new Error('Goal intake reached');
   const sqlLog: string[] = [];
+  const cliStatements: string[] = [];
   const sql: Sql = {
     query(statement, parameters) {
       sqlLog.push(statement);
@@ -271,7 +272,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         if (setup === 'prepare' && statement.includes('FROM v2.run_checkpoints c LEFT JOIN v2.run_checkpoint_outbox')) return [];
         if (statement.startsWith('WITH binding AS (')) return checkpointSources();
         if (statement.includes('set_config(\'v2.checkpoint_goal\'') || statement === "SET LOCAL timezone = 'UTC'") return [];
-        if (statement === 'SET LOCAL transaction_read_only = on') return [];
+        if (statement === 'SELECT pg_export_snapshot() AS id') return [{ id: probeSnapshot }];
         if (statement.includes('SELECT predecessor_request_id,successor_request_id')) {
           const side = statement.includes(',predecessor_request_id)=') ? 'predecessor_request_id' : 'successor_request_id';
           return successions.filter(receipt => receipt[side] === parameters?.[4]);
@@ -688,27 +689,103 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     writeFileSync(proofFile, JSON.stringify({ claims, signature }), { mode: 0o600 });
     return () => runPilotDispatch(deployment, host, ['renew', path.goalId, proofFile]);
   }
+  const probeRequests: unknown[] = [];
+  let probeBroker: unknown;
+  // Install a test's renewal resolver and planning gate reader on the dispatch ports; the result restores them.
+  function useProbe(options: ProbeOptions) {
+    const saved = { resolve: ports.authority.resolveRenewalDigests, gate: ports.authority.planningGate };
+    const apply = (resolve: typeof saved.resolve, gate: typeof saved.gate) => {
+      if (resolve) ports.authority.resolveRenewalDigests = resolve;
+      else delete ports.authority.resolveRenewalDigests;
+      if (gate) ports.authority.planningGate = gate;
+      else delete ports.authority.planningGate;
+    };
+    apply(options.resolve, options.gate);
+    authorizationFenced = options.fenced === true;
+    return () => {
+      apply(saved.resolve, saved.gate);
+      authorizationFenced = false;
+    };
+  }
+  async function cliSetup() {
+      const files = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime', config.environmentId);
+      const claims = { channel: 'cli', subject: owner, externalId: config.identities.owner.externalId,
+        scope: gogo, environmentId: config.environmentId, policyDigest: deployment.policyDigest,
+        sessionId: ownerContext.sessionId, expiresAt: runDecision.expiresAt };
+      const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), ownerKey.privateKey).toString('base64url');
+      const proofFile = await files.file('dispatch-owner.json', JSON.stringify({ claims, signature }));
+      const workerClaims = { ...claims, channel: 'worker', subject: worker, externalId: config.identities.worker.externalId,
+        sessionId: workerContext.sessionId };
+      const workerProof = await files.file('dispatch-worker.json', JSON.stringify({ claims: workerClaims,
+        signature: sign(null, Buffer.from(canonicalDigest(workerClaims), 'ascii'), files.workerKey.privateKey).toString('base64url'),
+      }));
+      const { database, custody, inventory } = files.config;
+      const file = await files.file('dispatch-config.json', JSON.stringify({ ...deployment, database, custody, inventory,
+        identities: { owner: { ...deployment.identities.owner, proofFile },
+          worker: { ...deployment.identities.worker, proofFile: workerProof, publicKeyFile: files.config.identities.worker.publicKeyFile } } }));
+      await new FileDenialJournal(custody.directory, custody.witness, await readFile(custody.keyFile)).initialize();
+      t.mock.method(pg.Pool.prototype, 'connect', () => {
+        let actor = owner;
+        return Promise.resolve(Object.assign(new EventEmitter(), {
+          release() {},
+          query(statement: string, args?: unknown[]) {
+            cliStatements.push(statement);
+            if (statement.includes('v2.resolve_principal(')) actor = args?.[0] === 'worker' ? worker : owner;
+            if (statement.startsWith("SELECT set_config('v2.actor'")) actor = args?.[0] === worker.actorId ? worker : owner;
+            const member = { scope_id: scopeKey(gogo), actor_id: actor.actorId, principal_id: actor.principalId,
+              role: actor === worker ? 'service' : 'owner', epoch, active: true,
+              purposes: actor === worker ? ['command', 'execution', 'dispatch', 'jobs'] : ['command', 'owner-review'],
+              privileges: actor === worker ? ['command', 'dispatch', 'jobs'] : ['command', 'goal_read'],
+              environment_id: config.environmentId, policy_digest: deployment.policyDigest, now: new Date() };
+            const rows = statement.includes(' AS app_only') ? [{ app_only: true }]
+              : statement.includes('registry_incarnation') ? [{ is_open: true, sequence: genesis.sequence, hash: genesis.hash,
+                pending: false, restore_required: false, proof: randomUUID(), incarnation: '1' }]
+              : statement.includes('v2.lock_open_gate(') || statement.includes("v2.binding('command')") ? [{ ready: true }]
+              : statement.startsWith('SET TRANSACTION SNAPSHOT ') ? []
+              : statement.includes('v2.resolve_principal(') || statement.includes('v2.policy_facts()') ? [member]
+              : /^(?:BEGIN|COMMIT|ROLLBACK|SET LOCAL ROLE|SELECT set_config)/u.test(statement) ? [] : undefined;
+            return rows ? Promise.resolve({ rows, rowCount: rows.length }) : sql.query(statement, args);
+          },
+        }));
+      });
+    return { file, files };
+  }
   return {
     // #584: the read-only renewal probe with the renewal resolver and planning gate reader a test supplies.
-    async probeRenewal(options: { resolve?: PilotDispatchPorts['authority']['resolveRenewalDigests'];
-      gateClosed?: () => Promise<boolean>; fenced?: boolean } = {}) {
-      const saved = { resolve: ports.authority.resolveRenewalDigests, gateClosed: ports.authority.planningGateClosed };
-      const apply = (resolve: typeof saved.resolve, gateClosed: typeof saved.gateClosed) => {
-        if (resolve) ports.authority.resolveRenewalDigests = resolve;
-        else delete ports.authority.resolveRenewalDigests;
-        if (gateClosed) ports.authority.planningGateClosed = gateClosed;
-        else delete ports.authority.planningGateClosed;
-      };
-      apply(options.resolve, options.gateClosed);
-      authorizationFenced = options.fenced === true;
-      // As for renew: the control session's transactions run on this fixture's SQL.
-      t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
-        work(sql));
+    async probeRenewal(options: ProbeOptions = {}) {
+      const restore = useProbe(options);
+      // As for renew: the control session's transactions run on this fixture's SQL. Record each broker request.
+      // Mock once per test: a second mock of the mock would outlive the test's restore.
+      if (!probeBroker) probeBroker = t.mock.method(ConnectionBroker.prototype, 'run',
+        (_context: unknown, request: unknown, work: (sql: Sql) => Promise<unknown>) => {
+          probeRequests.push(request);
+          return work(sql);
+        });
       sqlLog.length = 0;
+      probeRequests.length = 0;
       try { return await runPilotDispatch(deployment, host, ['renew-probe', path.goalId]); }
-      finally {
-        apply(saved.resolve, saved.gateClosed);
-        authorizationFenced = false;
+      finally { restore(); }
+    },
+    probeRequests: () => [...probeRequests],
+    // #584: the probe through the CLI entry, the real brokers and the pg driver: stdout, stderr, exit code, statements.
+    async probeCli(options: ProbeOptions = {}) {
+      const { file, files } = await cliSetup();
+      const restore = useProbe(options);
+      const out: string[] = [];
+      const err: string[] = [];
+      const exitCode = process.exitCode;
+      cliStatements.length = 0;
+      const stdout = t.mock.method(process.stdout, 'write', (chunk: unknown) => { out.push(String(chunk)); return true; });
+      const stderr = t.mock.method(process.stderr, 'write', (chunk: unknown) => { err.push(String(chunk)); return true; });
+      try {
+        process.exitCode = undefined;
+        await pilotMain(['renew-probe', file, path.goalId], files.testPinPath);
+        return { exitCode: process.exitCode ?? 0, stdout: out.join(''), stderr: err.join(''), statements: [...cliStatements] };
+      } finally {
+        stdout.mock.restore();
+        stderr.mock.restore();
+        process.exitCode = exitCode;
+        restore();
       }
     },
     sqlLog: () => [...sqlLog],
@@ -874,44 +951,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     signed: (claims: OwnerDecision & { action?: 'run' } = decision, key = ownerKey.privateKey) => signed(claims, key),
     commitRunApproval() { sequence++; },
     async runCli() {
-      const files = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime', config.environmentId);
-      const claims = { channel: 'cli', subject: owner, externalId: config.identities.owner.externalId,
-        scope: gogo, environmentId: config.environmentId, policyDigest: deployment.policyDigest,
-        sessionId: ownerContext.sessionId, expiresAt: runDecision.expiresAt };
-      const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), ownerKey.privateKey).toString('base64url');
-      const proofFile = await files.file('dispatch-owner.json', JSON.stringify({ claims, signature }));
-      const workerClaims = { ...claims, channel: 'worker', subject: worker, externalId: config.identities.worker.externalId,
-        sessionId: workerContext.sessionId };
-      const workerProof = await files.file('dispatch-worker.json', JSON.stringify({ claims: workerClaims,
-        signature: sign(null, Buffer.from(canonicalDigest(workerClaims), 'ascii'), files.workerKey.privateKey).toString('base64url'),
-      }));
-      const { database, custody, inventory } = files.config;
-      const file = await files.file('dispatch-config.json', JSON.stringify({ ...deployment, database, custody, inventory,
-        identities: { owner: { ...deployment.identities.owner, proofFile },
-          worker: { ...deployment.identities.worker, proofFile: workerProof, publicKeyFile: files.config.identities.worker.publicKeyFile } } }));
-      await new FileDenialJournal(custody.directory, custody.witness, await readFile(custody.keyFile)).initialize();
-      t.mock.method(pg.Pool.prototype, 'connect', () => {
-        let actor = owner;
-        return Promise.resolve(Object.assign(new EventEmitter(), {
-          release() {},
-          query(statement: string, args?: unknown[]) {
-            if (statement.includes('v2.resolve_principal(')) actor = args?.[0] === 'worker' ? worker : owner;
-            if (statement.startsWith("SELECT set_config('v2.actor'")) actor = args?.[0] === worker.actorId ? worker : owner;
-            const member = { scope_id: scopeKey(gogo), actor_id: actor.actorId, principal_id: actor.principalId,
-              role: actor === worker ? 'service' : 'owner', epoch, active: true,
-              purposes: actor === worker ? ['command', 'execution', 'dispatch', 'jobs'] : ['command', 'owner-review'],
-              privileges: actor === worker ? ['command', 'dispatch', 'jobs'] : ['command', 'goal_read'],
-              environment_id: config.environmentId, policy_digest: deployment.policyDigest, now: new Date() };
-            const rows = statement.includes(' AS app_only') ? [{ app_only: true }]
-              : statement.includes('registry_incarnation') ? [{ is_open: true, sequence: genesis.sequence, hash: genesis.hash,
-                pending: false, restore_required: false, proof: randomUUID(), incarnation: '1' }]
-              : statement.includes('v2.lock_open_gate(') ? [{ ready: true }]
-              : statement.includes('v2.resolve_principal(') || statement.includes('v2.policy_facts()') ? [member]
-              : /^(?:BEGIN|COMMIT|ROLLBACK|SET LOCAL ROLE|SELECT set_config)/u.test(statement) ? [] : undefined;
-            return rows ? Promise.resolve({ rows, rowCount: rows.length }) : sql.query(statement, args);
-          },
-        }));
-      });
+      const { file, files } = await cliSetup();
       return Object.assign((signature: string) => runPilotCli(
         ['run', file, runDecision.goalId, runDecision.reviewId, runDecision.planDigest, runDecision.expiresAt, signature],
         files.testPinPath), {
@@ -931,3 +971,6 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
 export { taskPath, queue, legacyRequestId, agent, approval, attempt, baseSha, button, config, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signed, workerProofPublicKey, write };
 export const signatureCount = () => signatures;
+export const probeSnapshot = '00000003-0000001B-1';
+type ProbeOptions = { resolve?: PilotDispatchPorts['authority']['resolveRenewalDigests'];
+  gate?: PilotDispatchPorts['authority']['planningGate']; fenced?: boolean };

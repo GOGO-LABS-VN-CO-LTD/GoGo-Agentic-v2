@@ -32,8 +32,6 @@ export function observedSettlement(turn: ClaimedTurn, observation: ClaimedObserv
 // The two commissioned identities (0121): the adapter holds only the dispatch CAS and its first-hand bind; the verifier
 // (receipt verifier and reconciler) holds receipt, recovery, stop proof, reconciliation, hold alerts and adjustment.
 export type TrustedRole = 'v2_planner_adapter' | 'v2_planner_verifier' | 'v2_planner_supervisor';
-const roleStatements: Record<TrustedRole, string> = { v2_planner_adapter: 'SET LOCAL ROLE v2_planner_adapter',
-  v2_planner_verifier: 'SET LOCAL ROLE v2_planner_verifier', v2_planner_supervisor: 'SET LOCAL ROLE v2_planner_supervisor' };
 
 function provision<T>(pool: ConnectionPool, role: TrustedRole, turn: ClaimedTurn, environmentId: string, work: (sql: Sql) => Promise<T>) {
   return provisionScope(pool, role, turn.invocation.scope, environmentId, work);
@@ -42,7 +40,8 @@ function provision<T>(pool: ConnectionPool, role: TrustedRole, turn: ClaimedTurn
 function provisionScope<T>(pool: ConnectionPool, role: TrustedRole, scope: Scope, environmentId: string, work: (sql: Sql) => Promise<T>) {
   const [kind, root, workspace, product] = scopeParts(scope);
   return withConnection(pool, client => transaction(client, async sql => {
-    await sql.query(roleStatements[role]);
+    await sql.query(role === 'v2_planner_adapter' ? 'SET LOCAL ROLE v2_planner_adapter'
+      : role === 'v2_planner_verifier' ? 'SET LOCAL ROLE v2_planner_verifier' : 'SET LOCAL ROLE v2_planner_supervisor');
     await sql.query(`SELECT set_config('v2.root_kind', $1, true), set_config('v2.root_id', $2, true),
       set_config('v2.workspace', $3, true), set_config('v2.product', $4, true), set_config('v2.environment', $5, true)`,
     [kind, root, workspace, product, environmentId]);
@@ -375,6 +374,9 @@ export async function pollClaimedReconciliation(poll: Pick<ClaimedReconcilePoll,
 // session: the receipt of the run it supervised (the envelope digest of the observation the worker will seal) and the
 // `session_ended` proof the reconciler consumes if the worker never observes. A critic slot reserves 0 OpenRouter micros.
 export type CliRun = Readonly<{ receipt: CliReceipt; output: unknown }>;
+// Contract: the promise settles (resolves or rejects, including on `signal` abort) only after the CLI child of this session
+// has exited. Its settling is the supervisor's evidence for `session_ended`: a spawn that rejects while the child still
+// runs would let a lost turn be reconciled while the session is live.
 export type CliSpawn = (input: Readonly<{ sessionId: string; prompt: string; signal: AbortSignal }>) => Promise<CliRun>;
 const CliDispatched = Dispatched.extend({ sessionId: z.string().regex(/^tgp-session-[0-9a-f]{32}$/u) });
 

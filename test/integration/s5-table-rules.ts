@@ -127,6 +127,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   telegram_planning_provider_requests: rule(none),
   telegram_planning_receipts: rule(none),
   telegram_planning_stop_proofs: rule(none),
+  telegram_planning_hold_alerts: rule(none),
   usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   v1_import_history: rule(rows(['goal_read', 'command'])),

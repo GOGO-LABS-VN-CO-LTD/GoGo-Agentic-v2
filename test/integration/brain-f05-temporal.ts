@@ -208,8 +208,9 @@ export async function startF05Temporal(t: TestContext, stack: F05Stack, chain: F
     Promise.resolve(grants[f05GrantKey(context.principal.subject.principalId, request.operation, request.resource, scopeKey(request.resource.scope))]) };
   const services = fixtureBroker(db.app, chain.journal, true);
   const goalKey = randomBytes(32);
-  const companyKey = fixtureKeys.get('company-key');
-  assert.ok(companyKey, 'company artifact key');
+  const storedCompanyKey = fixtureKeys.get('company-key');
+  assert.ok(storedCompanyKey, 'company artifact key');
+  const companyKey: Buffer = storedCompanyKey;
 
   // The 4a real-U cells leave their own fixture Goals' segment `running` (the database admits one live reasoning
   // segment in total, 0007 one_live_reasoning_segment). Retire them, foreign keys off for those history-less rows only.
@@ -226,7 +227,7 @@ export async function startF05Temporal(t: TestContext, stack: F05Stack, chain: F
     const workerConfig: F05WorkerConfig = {
       identity, address, namespace, appDb: f05PostgresUri(stack, 'app'), adminDb: f05PostgresUri(stack, 'admin'),
       journal: { directory: chain.journalFiles.directory, witness: chain.journalFiles.witness, key: chain.journalFiles.key.toString('hex') },
-      keys: { goal: goalKey.toString('hex'), company: companyKey!.toString('hex') }, keyId: execution.keyId,
+      keys: { goal: goalKey.toString('hex'), company: companyKey.toString('hex') }, keyId: execution.keyId,
       window: execution.window, observations: execution.observations, home: join(directory, identity + '-home'),
       broker: { ca: pki.trust.ca.toString(), caFingerprint: pki.trust.caFingerprint, cert: pki.worker.cert.toString(),
         key: pki.worker.key.toString(), path: brokerSocket, brokerUri: 'urn:gogo:broker' },
@@ -290,7 +291,8 @@ export async function startF05Temporal(t: TestContext, stack: F05Stack, chain: F
     const fixture = await reasoningFixture(admin, services, bindings, goalId, { investigator: true, window, orderState: snapshot,
       production: { artifactAccess: { purposes, policy: parentPolicy, consent: () => Promise.resolve(true),
         receipt: receipt => t.diagnostic(`f05 ${label} parent evidence denial ${JSON.stringify(receipt)}`) }, evidence: [seedEvidence] },
-      workerEntry: { environmentId, encryptionKey: goalKey } });
+      // The checkpoint cites the company artifact, which the parent's checkpoint read opens with the company key.
+      workerEntry: { environmentId, encryptionKey: goalKey, keys: { 'company-key': companyKey } } });
     const goalResource = { scope: gogo, kind: 'goal' as const, resourceId: goalId };
     const goalBrain = { scope: gogo, kind: 'brain' as const, resourceId: fixture.input.brain };
     await addGrant('goal.control.worker', 'control', 'execution', goalResource);

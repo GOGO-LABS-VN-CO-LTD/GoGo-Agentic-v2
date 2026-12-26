@@ -107,14 +107,17 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     startSequence?: number; orderState?: Snapshot; window?: string;
     reconcileAdmission?: CommandAuthority['reconcileAdmission'];
     production?: { artifactAccess: Omit<GoalArtifactAccess, 'recovery'>; text?: string; evidence?: ScopedEvidence[] };
-    workerEntry?: { environmentId: string; encryptionKey: Buffer };
+    // `keys`: artifacts sealed under another key ID (a cited company artifact) open with that key, as the production
+    // key resolver does; every other key ID opens with `encryptionKey`.
+    workerEntry?: { environmentId: string; encryptionKey: Buffer; keys?: Readonly<Record<string, Buffer>> };
   } = {}) {
   const { scope, ownerContext, workerContext } = bindings;
   const { effectPolicy } = bindings;
   const path = { scope, goalId };
   const keys = [...goalKey(path)];
   const encryptionKey = workerEntry?.encryptionKey ?? randomBytes(32);
-  const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
+  const encryption = new ArtifactEncryption(keyId => Promise.resolve(
+    workerEntry?.keys && Object.hasOwn(workerEntry.keys, keyId) ? workerEntry.keys[keyId]! : encryptionKey));
   const content = Buffer.from(production?.text ?? proofText(goalId));
   const ref = { evidenceId: 'proof', revision: 1, digest: sha256(content) };
   const brain = reasoningFixtureBrain(scope, goalId);

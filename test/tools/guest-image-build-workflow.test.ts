@@ -12,7 +12,7 @@ import { v2UnitShard } from '../../tools/ci-shards.ts';
 import { gateCommand, policySchema } from '../../tools/trusted-admission/contract.ts';
 import { pilotNamesFor, pilotTap } from './temporal-tap-fixtures.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
-import { acceptImage, acceptanceHostTimeout, acceptanceQemuTimeout, localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
+import { acceptanceGates, acceptImage, acceptanceHostTimeout, acceptanceQemuTimeout, localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
 
 // GOGO-82 PR 3: the guest image build is a protected develop job; it never checks out or runs candidate code,
 // and the publish credentials reach exactly one step.
@@ -176,7 +176,9 @@ function worstHostMinutes() {
 
 const { roster } = policySchema.parse(JSON.parse(readFileSync(join(root, 'tools/trusted-admission/policy.json'), 'utf8')));
 
-void test('#405/#409 self-acceptance shares independent host and QEMU budgets across the full roster', t => {
+void test('#405/#409 self-acceptance shares independent host and QEMU budgets across the F-05 smoke and the full roster', t => {
+  // #580: the protected F-05 smoke boots first, inside the same budgets.
+  const gates = acceptanceGates(roster);
   const work = mkdtempSync(join(tmpdir(), 'guest-roster-budget-'));
   t.after(() => rmSync(work, { recursive: true, force: true }));
   const qcow2 = join(work, 'image.qcow2');
@@ -206,7 +208,7 @@ void test('#405/#409 self-acceptance shares independent host and QEMU budgets ac
         timeouts.push(timeout);
         clock += Math.min(bootMs, timeout);
         const script = readFileSync(join(directory, 'seed/command'), 'utf8').trim();
-        const gate = roster.find(entry => gateCommand(entry, roster) === script);
+        const gate = gates.find(entry => gateCommand(entry, roster) === script);
         assert.ok(gate);
         booted.push(gate.slot);
         if (timeout < bootMs) throw new Error('fixture QEMU timed out');
@@ -222,28 +224,29 @@ void test('#405/#409 self-acceptance shares independent host and QEMU budgets ac
         '# fail 0', '# skipped 0', '# todo 0', ''].join('\n');
       },
     });
-    const results = acceptImage({ image, input: { head, pack: Buffer.alloc(0) }, roster, host, now: () => clock });
+    const results = acceptImage({ image, input: { head, pack: Buffer.alloc(0) }, roster: gates, host, now: () => clock });
     return { results, booted, hostMs, timeouts, qemuMs: clock - hostMs };
   };
 
   // Leave shared host time for the final deadline check. QEMU can use its full budget.
-  const slotHostMs = Math.min(hostTimeout - 1, Math.floor((acceptanceHostTimeout - 1) / roster.length));
-  const slotQemuMs = Math.min(guestTimeout, Math.floor(acceptanceQemuTimeout / roster.length));
+  const slotHostMs = Math.min(hostTimeout - 1, Math.floor((acceptanceHostTimeout - 1) / gates.length));
+  const slotQemuMs = Math.min(guestTimeout, Math.floor(acceptanceQemuTimeout / gates.length));
   const full = measure(slotHostMs, slotQemuMs);
-  assert.equal(full.hostMs, roster.length * slotHostMs);
-  assert.equal(full.qemuMs, roster.length * slotQemuMs);
-  assert.deepEqual(full.booted, roster.map(gate => gate.slot));
+  assert.equal(full.hostMs, gates.length * slotHostMs);
+  assert.equal(full.qemuMs, gates.length * slotQemuMs);
+  assert.deepEqual(full.booted, gates.map(gate => gate.slot));
+  assert.equal(full.booted[0], 'integration-f05-guest-smoke');
   assert.ok(full.results.every(result => result.passed), JSON.stringify(full.results.filter(result => !result.passed)));
 
   const exhausted = measure(100_000, 16 * 60_000);
   assert.equal(exhausted.hostMs, 17 * 60_000);
-  assert.deepEqual(exhausted.booted, roster.slice(0, 10).map(gate => gate.slot));
+  assert.deepEqual(exhausted.booted, gates.slice(0, 10).map(gate => gate.slot));
   assert.equal(exhausted.results.filter(result => result.passed).length, 10);
   assert.equal(exhausted.results[10]?.error, 'fixture host command timed out');
 
   const qemuExhausted = measure(1_000, 18 * 60_000);
   assert.equal(qemuExhausted.qemuMs, 198 * 60_000);
-  assert.deepEqual(qemuExhausted.booted, roster.slice(0, 11).map(gate => gate.slot));
+  assert.deepEqual(qemuExhausted.booted, gates.slice(0, 11).map(gate => gate.slot));
   assert.equal(qemuExhausted.results[11]?.error, 'Admission guest QEMU deadline exceeded');
 
   const qemuShortened = measure(1_000, bootIndex => {
@@ -268,8 +271,10 @@ void test('GOGO-82 guest image build fits the job timeout with the guest boot ca
   // Owner Directive 2026-12-21 (#537).
   assert.equal(slotMinutes, 30);
   // Setup 5, inputs 15, convert 10, upload 15. SBOMs (15) and Grype (10) run alongside all roster slots.
-  const rosterHostMinutes = Math.min(roster.length * hostWorst, acceptanceHostTimeout / 60_000);
-  const rosterQemuMinutes = Math.min(roster.length * slotMinutes, acceptanceQemuTimeout / 60_000);
+  // #580: the F-05 smoke boots once more inside the same shared acceptance budgets.
+  const boots = acceptanceGates(roster).length;
+  const rosterHostMinutes = Math.min(boots * hostWorst, acceptanceHostTimeout / 60_000);
+  const rosterQemuMinutes = Math.min(boots * slotMinutes, acceptanceQemuTimeout / 60_000);
   const budget = 5 + 15 + vm + 10 + Math.max(15 + 10, rosterQemuMinutes + rosterHostMinutes) + 15;
   assert.ok(budget <= timeout, `budget ${budget}, timeout ${timeout}`);
   assert.equal(timeout, 310, 'preserve the guest image build cap');
@@ -329,7 +334,8 @@ void test('GOGO-82 build verifies every input by sha256 and pinned signer before
   ]) assert.ok(builder.includes(`\n${line}\n`), line);
   // Every download is hashed against the lock or the signed index, or is a signature checked by gpgv.
   const fetched = [...builder.matchAll(/^\s*fetch .* "(\$[^"]+)"(?: \d+)?$/gm)].map(match => match[1]);
-  assert.equal(fetched.length, 12);
+  // #580: one more fetch, the F-05 licence texts and model cards (checked per file against the lock).
+  assert.equal(fetched.length, 13);
   for (const file of fetched) {
     assert.ok(file && (builder.includes(`check_sha "${file}"`) || new RegExp(`verify_sig "[^"]+" "${file.replace(/[$/.]/g, '\\$&')}"`).test(builder)),
       `unverified download ${file}`);
@@ -344,7 +350,7 @@ void test('GOGO-82 build verifies every input by sha256 and pinned signer before
   assert.match(builder, /extra_lock_sha=\$\(cat "\$extra\/commit"\)\n  \[\[ \$extra_lock_sha =~ \^\[0-9a-f\]\{40\}\$ \]\] \|\| fail/);
   assert.match(builder, /extraLockSha: \(if \$extraLockSha == "" then null else \$extraLockSha end\)/);
   assert.match(builder, /jq -er '\.images\[\] \| "\\\(\.ref\) \\\(\.amd64\)"' "\$lockfile" > "\$payload\/images\.txt"/);
-  assert.match(builder, /for file in status provision\.log versions\.txt images-verified\.txt; do/);
+  assert.match(builder, /for file in status provision\.log versions\.txt images-verified\.txt f05-models-verified\.txt; do/);
   assert.match(builder, /node "\$here\/lock\.ts" prepare "\$repo" "\$lockfile" /);
   // The build VM gets the docker .debs on the payload disk and never talks to download.docker.com.
   assert.doesNotMatch(source('provision.sh'), /download\.docker\.com|curl |wget /);
@@ -827,4 +833,124 @@ void test('GOGO-82 provisioning verifies both retained kernel archives after ins
       }
     });
   }
+});
+
+// #580 PR 1: the F-05 offline prerequisites of the guest image.
+void test('#580 the builder fetches and archives the F-05 model cache and notices on the runner, never in the VM', () => {
+  const builder = source('build.sh');
+  for (const line of [
+    'models_manifest="$repo/$(lock .f05.models.manifest)"',
+    'check_sha "$models_manifest" "$models_sha"',
+    'fetched_models=$(python3 -I -B "$fetcher" fetch "$models_manifest" "$work/f05-models")',
+    '[[ $fetched_models == "F05 models: fetch ok ($(lock .f05.models.files) files, manifest $models_sha)" ]] ||',
+    'tar -C "$work/f05-models" --sort=name --owner=0 --group=0 --numeric-owner -cf "$payload/f05-models.tar" .',
+    'rm -rf "$work/f05-models"',
+    '  fetch "$url" "$payload/f05-notices/$name"',
+    '  check_sha "$payload/f05-notices/$name" "$sha"',
+    '  cp "$payload/f05-notices/$name" "$evidence/f05-notices/"',
+    'done < <(jq -er \'.f05.notices[] | [.name, .url, .sha256] | @tsv\' "$lockfile")',
+    '  printf \'F05_MODELS_SHA256=%q\\nF05_MODELS_FILES=%q\\n\' "$models_sha" "$(lock .f05.models.files)"',
+    'rm -f "$payload/f05-models.tar"',
+  ]) assert.ok(builder.includes(`\n${line}\n`), line);
+  assert.match(builder, /printf 'COMPOSE_VERSION=%q\\n' "\$\(jq -er '\.docker\.debs\[\] \| select\(\.package == "docker-compose-plugin"\) \| \.version \|\n {4}capture\("\^\(\?<v>\[0-9\]\+\[\.\]\[0-9\]\+\[\.\]\[0-9\]\+\)-"\)\.v' "\$lockfile"\)"/);
+  // The archive reaches the VM only on the read-only payload ISO, and the runner keeps one copy.
+  assert.ok(builder.indexOf('xorriso -as mkisofs -quiet -r -J -V PAYLOAD') < builder.indexOf('rm -f "$payload/f05-models.tar"'));
+  assert.ok(builder.indexOf('rm -f "$payload/f05-models.tar"') < builder.indexOf('timeout --kill-after=30 "$vm_timeout" qemu-system-x86_64'));
+  const provision = source('provision.sh');
+  assert.doesNotMatch(provision, /huggingface|fetch_models\.py" fetch|urllib/);
+  assert.doesNotMatch(source('../../../deploy/cognee/f05/run-oracle.sh').split('fetch-models')[0] ?? '', /fetch_models\.py" fetch/);
+});
+
+void test('#580 provisioning checks the locked host tools and the root-owned model cache as admission', () => {
+  const p = source('provision.sh');
+  for (const pattern of [
+    /^as_user python3 -I -c 'import sys; assert sys\.version_info\[0\] == 3, sys\.version'$/m,
+    /^as_user openssl version$/m,
+    /^compose_short=\$\(as_user docker compose version --short\)\n\[\[ \$\{compose_short#v\} == "\$COMPOSE_VERSION" \]\] \|\| \{ echo .*; exit 1; \}$/m,
+    /^f05_root=\/opt\/gogo\/f05$/m,
+    /^models_dir="\$f05_root\/models\/\$F05_MODELS_SHA256"$/m,
+    /^as_user test ! -w "\$models_dir"$/m,
+    /^as_user test ! -w "\$f05_root\/models"$/m,
+    /^got_models=\$\(as_user python3 -I -B "\$payload\/fetch_models\.py" verify "\$payload\/models\.json" "\$models_dir"\)$/m,
+    /^chown -R root:root "\$f05_root"$/m,
+    /^  echo "docker-compose \$\(as_user docker compose version --short\)"$/m,
+  ]) assert.match(p, pattern);
+  // Host tools are checked after rootless Docker starts and before any cache or the kernel purge.
+  assert.ok(p.indexOf('as_user docker buildx version') < p.indexOf('compose_short=$(as_user docker compose version --short)'));
+  assert.ok(p.indexOf("echo '== F-05 model cache") < p.indexOf("echo '== replaced kernel"));
+});
+
+void test('#580 the model cache install accepts only the locked manifest, plain files and verified bytes', async t => {
+  const provision = source('provision.sh');
+  const block = provision.slice(provision.indexOf("echo '== F-05 model cache"), provision.indexOf("echo '== supervisor + serial port'"));
+  assert.match(block, /^f05_root=\/opt\/gogo\/f05$/m);
+  const fetcher = join(root, 'deploy/cognee/f05/fetch_models.py');
+  const revision = 'a'.repeat(40);
+  const files = { 'config.json': '{"fixture":1}\n', 'weights/model.bin': 'weights-fixture' };
+  const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
+  const manifest = `${JSON.stringify({ version: 1, repos: [{ repo: 'org/model', revision,
+    files: Object.entries(files).map(([path, text]) => ({ path, size: Buffer.byteLength(text), sha256: digest(text) })) }] })}\n`;
+  for (const variant of ['valid', 'other manifest', 'existing root', 'symlink', 'corrupt byte', 'file count']) {
+    await t.test(variant, () => {
+      const work = mkdtempSync(join(tmpdir(), 'f05-models-install-'));
+      t.after(() => rmSync(work, { recursive: true, force: true }));
+      const payload = join(work, 'payload');
+      const cache = join(work, 'cache');
+      const snapshot = join(cache, 'hub/models--org--model/snapshots', revision);
+      mkdirSync(join(snapshot, 'weights'), { recursive: true });
+      mkdirSync(join(payload, 'f05-notices'), { recursive: true });
+      mkdirSync(join(cache, 'hub/models--org--model/refs'));
+      writeFileSync(join(cache, 'hub/models--org--model/refs/main'), revision);
+      for (const [path, text] of Object.entries(files)) writeFileSync(join(snapshot, path), variant === 'corrupt byte' && path === 'config.json' ? text.replace('1', '2') : text);
+      if (variant === 'symlink') spawnSync('ln', ['-s', '/etc/passwd', join(snapshot, 'weights/link')]);
+      writeFileSync(join(cache, 'f05-models.sha256'), digest(manifest));
+      writeFileSync(join(payload, 'models.json'), manifest);
+      writeFileSync(join(payload, 'f05-notices/apache-2.0.txt'), 'licence fixture');
+      assert.equal(spawnSync('tar', ['-C', cache, '-cf', join(payload, 'f05-models.tar'), '.']).status, 0);
+      writeFileSync(join(payload, 'fetch_models.py'), readFileSync(fetcher));
+      const f05Root = join(work, 'opt/gogo/f05');
+      if (variant === 'existing root') mkdirSync(f05Root, { recursive: true });
+      const sha = variant === 'other manifest' ? digest('other') : digest(manifest);
+      const count = variant === 'file count' ? 3 : 2;
+      const result = spawnSync('bash', ['-c', [
+        'set -euo pipefail',
+        'chown() { :; }',
+        'as_user() { if [[ $1 == test ]]; then return 0; fi; "$@"; }',
+        block.replace(/^f05_root=\/opt\/gogo\/f05$/m, `f05_root='${f05Root}'`),
+      ].join('\n')], { cwd: work, encoding: 'utf8', timeout: 30_000,
+        env: { ...process.env, payload, stage: work, F05_MODELS_SHA256: sha, F05_MODELS_FILES: String(count) } });
+      const output = result.stdout + result.stderr;
+      const installed = join(f05Root, 'models', sha);
+      if (variant === 'valid') {
+        assert.equal(result.status, 0, output);
+        assert.equal(readFileSync(join(work, 'f05-models-verified.txt'), 'utf8'),
+          `${installed} F05 models: verify ok (2 files, manifest ${sha})\n`);
+        const mode = (path: string) => spawnSync('stat', process.platform === 'darwin' ? ['-f', '%Lp', path] : ['-c', '%a', path], { encoding: 'utf8' }).stdout.trim();
+        assert.equal(mode(join(installed, 'hub/models--org--model/snapshots', revision, 'config.json')), '444');
+        assert.equal(mode(join(installed, 'hub/models--org--model/snapshots', revision, 'weights')), '755');
+        assert.equal(readFileSync(join(f05Root, 'licenses/apache-2.0.txt'), 'utf8'), 'licence fixture');
+        assert.equal(existsSync(`${installed}.partial`), false);
+        return;
+      }
+      assert.notEqual(result.status, 0, output);
+      assert.equal(existsSync(join(work, 'f05-models-verified.txt')), false, output);
+      const reason = {
+        'other manifest': /payload models\.json is not the locked manifest/,
+        'existing root': /already exists/,
+        symlink: /model cache holds a link or special file/,
+        'corrupt byte': /F05 models: sha256 mismatch: org\/model\/config\.json/,
+        'file count': /model cache: F05 models: verify ok \(2 files/,
+      }[variant];
+      assert.ok(reason);
+      assert.match(output, reason);
+    });
+  }
+});
+
+void test('#580 the build summary reports the F-05 smoke apart from the roster', () => {
+  assert.match(step('Write summary'), /jq '\{ head, passed, f05Smoke, slots \}' "\$E\/acceptance\.json"/);
+  const accept = source('accept.ts');
+  assert.match(accept, /roster: acceptanceGates\(roster\), host: localImageHost\(resolve\(qcow2\)\)/);
+  assert.match(accept, /const summary = \{ head: input\.head, imageSha256, passed: results\.every\(result => result\.passed\), f05Smoke: smoke, slots \};/);
+  assert.match(accept, /if \(!smoke\.passed\) throw new Error\('The F-05 offline guest smoke failed on the built image'\);/);
 });

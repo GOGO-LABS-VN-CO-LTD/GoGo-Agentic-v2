@@ -57,6 +57,7 @@
     "test:launcher:race": "V2_LAUNCHER_RACE_STRESS=1 node --disable-warning=ExperimentalWarning --import tsx --test --test-name-pattern='two workers racing after owner death' test/reasoning/docker.test.ts",
     "test:launcher:it": "node --import tsx --test --test-reporter=tap --test-concurrency=1 test/integration/launcher.test.ts",
     "test:g5-stop:it": "node --import tsx --test --test-reporter=tap --test-concurrency=1 --test-timeout=1080000 test/integration/execution-stop.test.ts",
+    "test:f05:guest-smoke": "node --import tsx --test --test-reporter=tap --test-concurrency=1 tools/trusted-admission/guest-image/f05-smoke.ts",
     "test:g5-workspace:it": "V2_G5_WORKSPACE_IT=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 --test-timeout=1080000 test/integration/workspace-leases.test.ts",
     "bench:sample": "node --import tsx tools/bench-sample.ts",
     "test:real-node": "V2_REAL_NODE_ENTRY=npm node --import tsx --test --experimental-test-isolation=none --test-reporter=tap --test-concurrency=1 test/integration/real-node.test.ts",

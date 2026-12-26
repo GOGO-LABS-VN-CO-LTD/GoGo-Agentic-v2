@@ -36,7 +36,7 @@
     "uri": "https://snapshot.ubuntu.com/ubuntu/20261120T000000Z",
     "suites": ["noble", "noble-updates", "noble-security"],
     "components": ["main", "universe"],
-    "packages": ["uidmap", "slirp4netns", "dbus-user-session", "git", "xz-utils"],
+    "packages": ["uidmap", "slirp4netns", "dbus-user-session", "git", "xz-utils", "python3", "openssl"],
     "remove": ["openssh-server", "snapd"]
   },
   "kernel": {
@@ -96,6 +96,12 @@
         "version": "5:29.10.0-1~ubuntu.24.04~noble",
         "filename": "dists/noble/pool/stable/amd64/docker-ce-rootless-extras_29.10.0-1~ubuntu.24.04~noble_amd64.deb",
         "sha256": "855cf6f8e74a34b7c0b9477997f5e3ce0967fb8c33725b0c964f1f293307188f"
+      },
+      {
+        "package": "docker-compose-plugin",
+        "version": "5.8.1-1~ubuntu.24.04~noble",
+        "filename": "dists/noble/pool/stable/amd64/docker-compose-plugin_5.8.1-1~ubuntu.24.04~noble_amd64.deb",
+        "sha256": "9929835b00e60dadf2e8e7b843c2cd3fc3920cc3ea7148db4d1f15c9287eae10"
       }
     ]
   },
@@ -119,6 +125,21 @@
       "ref": "temporalio/admin-tools:1.32.2@sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754",
       "source": "src/temporal/topology.ts TEMPORAL_SCHEMA_IMAGE",
       "amd64": "sha256:d6655e288364110b61204fbae5f103232b2c5c78e647a27bc11603d274145809"
+    },
+    {
+      "ref": "cognee/cognee:1.6.10@sha256:b000b272e7216d55e8e961b1badf8961d9f978d5d84b20e69a7757bac21d6906",
+      "source": "deploy/cognee/f05/Dockerfile FROM (gate)",
+      "amd64": "sha256:18fec55f1dba901628c8e698e40c7160e8be824da32bd74a55b2b01a9089826a"
+    },
+    {
+      "ref": "python:3.12-slim-bookworm@sha256:782412e85d0f0984994c290652577d4018aff08145c85b262bb63dc0c7522254",
+      "source": "deploy/cognee/f05/Dockerfile FROM (collector)",
+      "amd64": "sha256:9c47360a2a0355e2da18516d0b1c2126ec22c195d2185e97347c9d98398c5bef"
+    },
+    {
+      "ref": "nginx:1.29.3-alpine@sha256:b3c656d55d7ad751196f21b7fd2e8d4da9cb430e32f646adcf92441b72f82b14",
+      "source": "deploy/cognee/f05/compose.yml front",
+      "amd64": "sha256:667473807103639a0aca5b49534a216d2b64f0fb868aaa801f023da0cdd781c7"
     }
   ],
   "npmRegistry": "https://registry.npmjs.org/",
@@ -135,6 +156,41 @@
       "sha256": "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538"
     }
   },
+  "f05": {
+    "models": {
+      "manifest": "deploy/cognee/f05/models.json",
+      "sha256": "cc46434c4cb70007eb432927f947d3c9c29913af564160c1c0a933f13125162c",
+      "files": 12,
+      "bytes": 850604807
+    },
+    "notices": [
+      {
+        "name": "fastino-gliner2.5-base-v1-README.md",
+        "url": "https://huggingface.co/fastino/gliner2.5-base-v1/resolve/07d99c0ba5d15cb3b24e0a236fa99bdd4ef87a5c/README.md",
+        "sha256": "906a32df0f0e1b252c46c564e2befcf597280f589b7404d480b4ce9dff251034"
+      },
+      {
+        "name": "qdrant-bge-small-en-v1.5-onnx-q-README.md",
+        "url": "https://huggingface.co/Qdrant/bge-small-en-v1.5-onnx-Q/resolve/aa8f8b060edb00e03bfdd08813a2949946c8ba55/README.md",
+        "sha256": "01e220eed6921254f7e086bb3506d1c03f019f5f747bb9ac2f6ec5ce541edc12"
+      },
+      {
+        "name": "baai-bge-small-en-v1.5-README.md",
+        "url": "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/README.md",
+        "sha256": "ddb964361a55c6e5dfca6361615854b260c9c960205d04c7520151aaa1d75837"
+      },
+      {
+        "name": "flagembedding-LICENSE",
+        "url": "https://raw.githubusercontent.com/FlagOpen/FlagEmbedding/897baa67c0ffddbfccf4e6776ff55310d67809d4/LICENSE",
+        "sha256": "587a673933425dbc36ec61268d3b954051b2d3ef3c9b322ede357976055ffdd5"
+      },
+      {
+        "name": "apache-2.0.txt",
+        "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    ]
+  },
   "notes": {
     "recordedAt": "2026-11-22, read-only over HTTPS from a macOS host without gpg",
     "sha256": "Every sha256 above was computed locally over the downloaded bytes or read from the upstream checksum file and cross-checked: Ubuntu image line in SHA256SUMS, Node tarball line in SHASUMS256.txt, syft/grype tarballs downloaded and hashed, docker .debs and Ubuntu keyring package downloaded and hashed, release-keys pubring.kbx downloaded and hashed (git blob bae91a9c at the pinned commit).",
@@ -144,6 +200,10 @@
     "kernel": "Cloud image release-20261017 boots 6.8.0-147-generic. Pinned 6.8.0-151-generic / 6.8.0-151.151, the newest kernel in the snapshot. It is in noble-updates/main (not noble-security) at 20261120T000000Z and, with identical Packages entries, at 20261124T000000Z; the snapshot stays at 20261120 so no other package source moves. imageSha256/modulesSha256 are the snapshot Packages SHA256 of the two .debs; apt-cache show can expose only one pocket for a version. Provisioning checks the visible digest(s) before install and the SHA256 of both cached .debs after install. This pins the artifacts APT installed. Digest agreement across pockets is unverified. linux-image depends only on kmod, linux-base (>= 4.5ubuntu1~16.04.1) and the modules package, already installed in run 6 (kmod 31+20240202-2ubuntu7.2, linux-base 4.5ubuntu9+24.04.2); linux-modules has no Depends; Recommends (grub, initramfs-tools) are installed and --no-install-recommends adds nothing. provision.sh enforces it: the install must add exactly the two pinned packages and remove none. purge = every installed package of the -147 kernel family in the run-6 versions.txt, including the -virtual/-generic metas that depend on it (6.8.0-149 was never installed); the purge must remove exactly this list and add none; linux-libc-dev and linux-base stay. Removing the running build kernel is non-interactive: linux-check-removal (linux-base 4.5ubuntu9+24.04.2) exits 0 with a warning when DEBIAN_FRONTEND=noninteractive. versions.txt records the installed kernel; booting it is shown only by the self-acceptance of the same image sha256 (uname -r is not recorded).",
     "kernelCve": "Prediction from run 45375301587 grype/rootfs.json (A6 = Critical/High with a fix, 6341 matches): the -147 tools x3 and modules debs (4 x 701) go away; about 3537 remain. 3489 of them are the syft `linux-kernel` binary artifact matched by nvd:cpe against upstream fix versions (6.1.x, 6.12.x...), which no Ubuntu 6.8 kernel can clear; 48 are outside the kernel (apt, apt-utils, libapt-pkg6.0t64, libbrotli1, needrestart debs, Go modules and node in the test images). A6 as written cannot become empty with this change; the real count is only known from the grype report of the built image.",
     "tools": "syft v1.57.2 (2026-11-16) and grype v0.122.1 (2026-11-18) were the latest non-prerelease tags on 2026-11-22.",
-    "images": "Index digests equal the repo constants; amd64 manifest digests copied from guest-image-pin-packet-20261122.md (registry read 2026-11-22T12:54:49Z), not re-read here."
+    "images": "Index digests equal the repo constants. Node, pgvector and Temporal amd64 manifest digests copied from guest-image-pin-packet-20261122.md (registry read 2026-11-22T12:54:49Z), not re-read here. #580: cognee, python and nginx amd64 digests read 2026-12-26 from the raw index bytes over the anonymous Docker Hub registry API (index sha256 equal to the pin, exactly one linux/amd64 descriptor each); evidence dev/handoffs/agentic-v2/night/guest580-digests.log.",
+    "compose": "#580: docker-compose-plugin 5.8.1-1~ubuntu.24.04~noble, the highest version in download.docker.com noble stable Packages on 2026-12-26 (InRelease Date 24 Dec 2026). No Depends (Recommends docker-buildx-plugin, already locked). Deb downloaded and hashed locally; the sha256 equals the Packages entry. Signature not verified locally (no gpg); build.sh checks the locked sha256 against the gpgv-verified InRelease -> Packages like the other docker-ce debs.",
+    "hostTools": "#580: python3 and openssl are listed explicitly so the snapshot install marks them manual; the F-05 lane runs fetch_models.py verify and per-run PKI generation as admission.",
+    "f05Models": "#580: deploy/cognee/f05/models.json (12 files, 850604807 bytes, three Hugging Face repos at full commit revisions). build.sh fetches the cache on the runner with fetch_models.py fetch (size and sha256 per file), the build VM installs it root-owned at /opt/gogo/f05/models/<manifest sha256>/ and verifies it as root and as admission. No model byte is fetched by the build VM or the offline guest.",
+    "f05Notices": "#580: no model repo has a LICENSE file at its pinned revision (tree listing 2026-12-26). The model cards at the pinned revisions carry the licence declarations (fastino apache-2.0, Qdrant mit, BAAI mit) and attribution. MIT text: FlagEmbedding LICENSE (BAAI's repository for bge models) at commit 897baa67 (last LICENSE change c086741f, 2023-08-03). Apache-2.0 text: apache.org canonical, pinned by sha256 only. Installed under /opt/gogo/f05/licenses/ and copied to the build evidence."
   }
 }

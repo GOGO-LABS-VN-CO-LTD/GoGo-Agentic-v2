@@ -19,8 +19,9 @@ evidence="$out/evidence"
 dl="$work/download"
 payload="$work/payload"
 bin="$work/bin"
-rm -rf "$dl" "$payload" "$bin" "$work/cidata" "$work/vmout" "$work/cache" "$work/report-locks"
-mkdir -p "$out" "$evidence/sbom" "$dl" "$payload/debs" "$payload/npm/0" "$bin" "$work/cidata" "$work/vmout" "$work/cache"
+rm -rf "$dl" "$payload" "$bin" "$work/cidata" "$work/vmout" "$work/cache" "$work/report-locks" "$work/f05-models"
+mkdir -p "$out" "$evidence/sbom" "$evidence/f05-notices" "$dl" "$payload/debs" "$payload/npm/0" "$payload/f05-notices" "$bin" \
+  "$work/cidata" "$work/vmout" "$work/cache"
 export XDG_CACHE_HOME="$work/cache" GRYPE_DB_CACHE_DIR="$work/cache/grype-db" SYFT_CHECK_FOR_APP_UPDATE=false GRYPE_CHECK_FOR_APP_UPDATE=false
 
 fail() { echo "::error::$*"; exit 1; }
@@ -126,6 +127,27 @@ for tool in syft grype; do
 done
 echo '::endgroup::'
 
+echo '::group::F-05 model cache and notices (fetched here, never by the build VM or the offline guest)'
+# lock.ts prepare already bound the manifest bytes, file count and size to the lock; the fetcher checks every file.
+models_manifest="$repo/$(lock .f05.models.manifest)"
+models_sha=$(lock .f05.models.sha256)
+check_sha "$models_manifest" "$models_sha"
+fetcher="$(dirname "$models_manifest")/fetch_models.py"
+fetched_models=$(python3 -I -B "$fetcher" fetch "$models_manifest" "$work/f05-models")
+[[ $fetched_models == "F05 models: fetch ok ($(lock .f05.models.files) files, manifest $models_sha)" ]] ||
+  fail "unexpected model fetch result: $fetched_models"
+# One archive on the payload disk: the build VM extracts it, sets root ownership and verifies again.
+tar -C "$work/f05-models" --sort=name --owner=0 --group=0 --numeric-owner -cf "$payload/f05-models.tar" .
+rm -rf "$work/f05-models"
+install -m 0644 "$models_manifest" "$payload/models.json"
+install -m 0644 "$fetcher" "$payload/fetch_models.py"
+while IFS=$'\t' read -r name url sha; do
+  fetch "$url" "$payload/f05-notices/$name"
+  check_sha "$payload/f05-notices/$name" "$sha"
+  cp "$payload/f05-notices/$name" "$evidence/f05-notices/"
+done < <(jq -er '.f05.notices[] | [.name, .url, .sha256] | @tsv' "$lockfile")
+echo '::endgroup::'
+
 echo '::group::Payload and NoCloud seed'
 install -m 0755 "$bin/syft" "$payload/syft"
 install -m 0644 "$here/provision.sh" "$here/admission-supervisor.service" "$here/99-admission-ttyS1.rules" \
@@ -142,6 +164,9 @@ jq -er '.images[] | "\(.ref) \(.amd64)"' "$lockfile" > "$payload/images.txt"
   printf 'KERNEL_ABI=%q\nKERNEL_VERSION=%q\n' "$(lock .kernel.abi)" "$(lock .kernel.version)"
   printf 'KERNEL_IMAGE_SHA256=%q\nKERNEL_MODULES_SHA256=%q\n' "$(lock .kernel.imageSha256)" "$(lock .kernel.modulesSha256)"
   printf 'KERNEL_PURGE=(%s)\n' "$(jq -er '.kernel.purge | map(@sh) | join(" ")' "$lockfile")"
+  printf 'COMPOSE_VERSION=%q\n' "$(jq -er '.docker.debs[] | select(.package == "docker-compose-plugin") | .version |
+    capture("^(?<v>[0-9]+[.][0-9]+[.][0-9]+)-").v' "$lockfile")"
+  printf 'F05_MODELS_SHA256=%q\nF05_MODELS_FILES=%q\n' "$models_sha" "$(lock .f05.models.files)"
 } > "$payload/lock.env"
 # No default cloud user: uid 1000 is reserved for admission, created by provision.sh.
 cat > "$work/cidata/user-data" <<'EOF'
@@ -157,6 +182,8 @@ EOF
 printf 'instance-id: gogo-admission-guest-build\nlocal-hostname: admission\n' > "$work/cidata/meta-data"
 xorriso -as mkisofs -quiet -r -J -V cidata -o "$work/cidata.iso" "$work/cidata"
 xorriso -as mkisofs -quiet -r -J -V PAYLOAD -o "$work/payload.iso" "$payload"
+# The ISO holds the only copy the VM needs; keep the runner's disk to one copy of the model archive.
+rm -f "$payload/f05-models.tar"
 echo '::endgroup::'
 
 echo '::group::Provision in QEMU (slirp NIC for apt snapshot, image registry, registry.npmjs.org)'
@@ -186,7 +213,7 @@ elif (( qemu_exit != 0 )); then
   fail "build VM invocation failed (exit $qemu_exit)"
 fi
 tar -xf "$work/out.raw" -C "$work/vmout" --no-same-owner --no-same-permissions
-for file in status provision.log versions.txt images-verified.txt; do
+for file in status provision.log versions.txt images-verified.txt f05-models-verified.txt; do
   if [[ -f $work/vmout/$file && ! -L $work/vmout/$file ]]; then cp "$work/vmout/$file" "$evidence/"; fi
 done
 if [[ -f $work/vmout/rootfs.spdx.json && ! -L $work/vmout/rootfs.spdx.json ]]; then

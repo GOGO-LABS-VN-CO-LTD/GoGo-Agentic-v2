@@ -168,4 +168,73 @@ ALTER FUNCTION v2.claimed_turn_prompt_binding(text) OWNER TO v2_policy;
 REVOKE ALL ON FUNCTION v2.claimed_turn_prompt_binding(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.claimed_turn_prompt_binding(text) TO v2_planner_adapter;
 
+-- tgp1b-revoke-cas-design.md: the dispatch compare-and-set (0124's body, both entry points) rechecks the live
+-- direct-input authorization before it marks a start dispatched.
+CREATE OR REPLACE FUNCTION v2.claimed_dispatch_cas(target_turn text, lease_key text, want_role text, want_route text) RETURNS jsonb
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, v2, pg_temp AS $$
+DECLARE
+  s text := v2.selected_scope();
+  env text := v2.setting('environment');
+  t v2.telegram_planning_turns;
+  a v2.telegram_planning_attempts;
+  st v2.telegram_planning_starts;
+  bot text;
+  remaining double precision;
+  pol text;
+  fence text;
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN RETURN NULL; END IF;
+  SELECT * INTO t FROM v2.telegram_planning_turns x WHERE (x.scope_id, x.turn_id) = (s, target_turn);
+  IF NOT FOUND OR t.body->>'role' IS DISTINCT FROM want_role OR t.body#>>'{invocation,route}' IS DISTINCT FROM want_route THEN RETURN NULL; END IF;
+  SELECT * INTO a FROM v2.telegram_planning_attempts x WHERE (x.scope_id, x.attempt_id) = (s, t.attempt_id);
+  SELECT r.bot_id INTO bot FROM v2.telegram_intake_routes r WHERE r.route_id = a.route_id;
+  IF a.attempt_id IS NULL OR bot IS NULL OR a.environment_id::text IS DISTINCT FROM env THEN RETURN NULL; END IF;
+  PERFORM pg_advisory_xact_lock_shared(171, 2);
+  PERFORM pg_advisory_xact_lock_shared(hashtextextended('telegram-planning-manifest:' || a.environment_id || ':' || a.route_id, 0));
+  PERFORM pg_advisory_xact_lock_shared(hashtextextended('telegram-intake-binding:' || bot, 0));
+  PERFORM pg_advisory_xact_lock_shared(hashtextextended('telegram-planning-pin:' || a.environment_id, 0));
+  PERFORM 1 FROM v2.goal_heads h WHERE (h.scope_id, h.goal_id) = (s, a.goal_id) FOR SHARE;
+  SELECT * INTO st FROM v2.telegram_planning_starts x WHERE (x.scope_id, x.turn_id, x.lease_id) = (s, target_turn, lease_key) FOR UPDATE;
+  IF NOT FOUND OR st.dispatch_state <> 'pending' OR st.lease_expires_at <= clock_timestamp() OR st.observation IS NOT NULL
+      OR st.reconciliation IS NOT NULL
+      OR (st.actor_id::text, st.principal_id::text) IS DISTINCT FROM (a.worker_actor::text, a.worker_principal::text) THEN
+    RETURN NULL;
+  END IF;
+  SELECT d.policy_digest INTO pol FROM v2.deployment d WHERE d.singleton AND d.environment_id = a.environment_id;
+  fence := v2.telegram_planning_fence_state(s, env, a, t.body#>>'{claim,grantSetDigest}', st.actor_id, st.principal_id, pol);
+  IF fence IS DISTINCT FROM 'live'
+      OR NOT EXISTS (SELECT 1 FROM v2.reasoning_windows w JOIN v2.g3_reservations r USING (scope_id, window_id)
+        WHERE (w.scope_id, w.window_id, r.invocation_id) = (s, t.window_id, t.invocation_id) AND w.lane = 'g3'
+          AND clock_timestamp() >= w.starts_at AND clock_timestamp() < w.ends_at) THEN
+    RETURN NULL;
+  END IF;
+  -- tgp1b-revoke-cas-design.md: the live Owner-signed direct-input authorization, rechecked after the route-manifest fence
+  -- (shared; every revoke writer holds it exclusive through commit), in its own statement under READ COMMITTED. The use is
+  -- the stored turn's role; the authorization is the attempt's pinned manifest's; the signed destination of that use is
+  -- the turn's commissioned launcher destination. A synthesis turn carries its bound prompt context.
+  IF v2.telegram_planning_direct_input_facts(a, want_role) IS NULL
+      OR (SELECT m.body#>>ARRAY['claims', 'directInputUse', 'destinations', want_role] FROM v2.telegram_planning_manifests m
+          WHERE (m.environment_id, m.route_id, m.revision, m.manifest_digest)
+            = (a.environment_id, a.route_id, a.manifest_revision, a.manifest_digest)) IS DISTINCT FROM t.body#>>'{tool,destination}'
+      OR (want_role = 'synthesis' AND jsonb_typeof(t.body->'context') IS DISTINCT FROM 'object') THEN
+    RETURN NULL;
+  END IF;
+  UPDATE v2.telegram_planning_starts SET dispatch_state = 'dispatched' WHERE (scope_id, turn_id) = (s, target_turn);
+  remaining := GREATEST(0, extract(epoch FROM (st.lease_expires_at - clock_timestamp())) * 1000);
+  RETURN jsonb_build_object('turnId', t.turn_id, 'invocation', t.body->'invocation', 'leaseId', st.lease_id,
+    'remainingMs', floor(remaining));
+END $$;
+
+-- The revoke fence at the write boundary: any change to an authorization row takes the route-manifest key exclusive
+-- through commit (the key every dispatch CAS holds shared), so a revoke and a dispatch serialize in one order.
+CREATE FUNCTION v2.telegram_planning_input_authorization_fence() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, v2, pg_temp AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtextextended('telegram-planning-manifest:' || NEW.environment_id || ':' || NEW.route_id, 0));
+  RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION v2.telegram_planning_input_authorization_fence() FROM PUBLIC;
+CREATE TRIGGER telegram_planning_input_authorization_fence BEFORE UPDATE ON v2.telegram_planning_input_authorizations
+  FOR EACH ROW EXECUTE FUNCTION v2.telegram_planning_input_authorization_fence();
+
 REVOKE CREATE ON SCHEMA v2 FROM v2_policy;

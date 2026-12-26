@@ -171,6 +171,16 @@ void test('#574 the adapter dispatch CAS writes no session setting and the fence
   assert.doesNotMatch(cas, /set_config|SET LOCAL|v2\.setting\('(?:channel|role|actor|principal|policy)'\)/);
   assert.match(cas, /v2\.telegram_planning_fence_state\(s, env, a, [^;]*st\.actor_id, st\.principal_id, pol\)/);
   assert.match(cas, /IF fence IS DISTINCT FROM 'live'/);
+  // tgp1b-revoke-cas-design.md (0128): the live direct-input authorization is rechecked after the route-manifest fence and
+  // before the start is marked dispatched; every write to an authorization row takes that key exclusive.
+  const fenceAt = cas.indexOf("pg_advisory_xact_lock_shared(hashtextextended('telegram-planning-manifest:'");
+  const recheckAt = cas.indexOf('v2.telegram_planning_direct_input_facts(a, want_role) IS NULL');
+  const updateAt = cas.indexOf("UPDATE v2.telegram_planning_starts SET dispatch_state = 'dispatched'");
+  assert.ok(fenceAt > 0 && fenceAt < recheckAt && recheckAt < updateAt, 'recheck between fence and update');
+  assert.match(cas, /'directInputUse', 'destinations', want_role\][\s\S]*IS DISTINCT FROM t\.body#>>'\{tool,destination\}'/);
+  const revokeFence = latest('telegram_planning_input_authorization_fence');
+  assert.match(revokeFence, /pg_advisory_xact_lock\(hashtextextended\('telegram-planning-manifest:' \|\| NEW\.environment_id \|\| ':' \|\| NEW\.route_id, 0\)\)/);
+  assert.match(sources.join('\n'), /CREATE TRIGGER telegram_planning_input_authorization_fence BEFORE UPDATE ON v2\.telegram_planning_input_authorizations/);
   for (const helper of ['telegram_planning_live_state', 'telegram_planning_fence_state']) {
     const body = latest(helper);
     assert.match(body, /LANGUAGE plpgsql STABLE SET search_path/, helper);

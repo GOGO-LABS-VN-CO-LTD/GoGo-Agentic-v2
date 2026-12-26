@@ -71,13 +71,18 @@ async function recordDirectInputAuthorization(sql: Sql, claims: TelegramPlanning
 
 // The Owner's independent revocation of a direct-input authorization (v2_provision). True when this call revoked it;
 // false when it was already revoked or never recorded. Nothing re-enables it.
+// tgp1b-revoke-cas-design.md: the route-manifest key exclusive through commit (the row trigger takes it too), so every
+// dispatch CAS either committed before this revoke or sees it. `beforeCommit` is a test barrier only.
 export async function revokeTelegramPlanningDirectInput(pool: ConnectionPool, binding: Pick<PlanningClaimsBinding, 'environmentId' | 'route'>,
-  authorizationId: string) {
+  authorizationId: string, beforeCommit?: (sql: Sql) => Promise<void>) {
   return withConnection(pool, client => transaction(client, async sql => {
     await sql.query('SET LOCAL ROLE v2_provision');
+    await sql.query(`SELECT pg_advisory_xact_lock(hashtextextended('telegram-planning-manifest:' || $1::text || ':' || $2::text, 0))`,
+      [binding.environmentId, binding.route.routeId]);
     const result = await sql.query(`UPDATE v2.telegram_planning_input_authorizations SET revoked_at = clock_timestamp()
       WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3) AND revoked_at IS NULL`,
     [binding.environmentId, binding.route.routeId, authorizationId]);
+    await beforeCommit?.(sql);
     return result.rowCount === 1;
   }));
 }

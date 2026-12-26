@@ -79,7 +79,9 @@ const StoredPromptBinding = z.strictObject({ turnDigest: digest, context: z.stri
 
 export class ClaimedPlannerDispatch {
   readonly #requests: ClaimedProviderRequests;
-  constructor(private readonly pool: ConnectionPool, private readonly environmentId: string, private readonly planner: PlannerTurn) {
+  // `afterCas`: a test barrier only, run in the winning compare-and-set's transaction before it commits.
+  constructor(private readonly pool: ConnectionPool, private readonly environmentId: string, private readonly planner: PlannerTurn,
+    private readonly hooks: { afterCas?: (sql: Sql) => Promise<void> } = {}) {
     this.#requests = new ClaimedProviderRequests(pool, environmentId);
   }
 
@@ -97,7 +99,9 @@ export class ClaimedPlannerDispatch {
         [turn.turnId])).rows[0]?.bound).data;
       if (!bound || !turn.context || bound.turnDigest !== canonicalDigest(turn)
           || canonicalDigest(bound.context) !== canonicalDigest(turn.context) || turn.context.promptDigest !== promptDigest) return null;
-      return (await sql.query('SELECT v2.dispatch_claimed_turn($1,$2) AS dispatched', [turn.turnId, lease])).rows[0]?.dispatched;
+      const won: unknown = (await sql.query('SELECT v2.dispatch_claimed_turn($1,$2) AS dispatched', [turn.turnId, lease])).rows[0]?.dispatched;
+      if (won != null) await this.hooks.afterCas?.(sql);
+      return won;
     });
     if (claimed == null) return { kind: 'refused' };
     const won = Dispatched.parse(claimed);
@@ -457,7 +461,9 @@ export function acceptCliRun(turn: ClaimedTurn, sessionId: string, run: CliExitR
 export class ClaimedCliDispatch {
   constructor(private readonly pool: ConnectionPool, private readonly environmentId: string, private readonly launcherManifestId: string,
     private readonly spawn: CliSpawn, private readonly journal: CliJournal, private readonly newSession: () => string = randomUUID,
-    private readonly report: (event: CliSupervisorEvent) => void = () => undefined) {}
+    private readonly report: (event: CliSupervisorEvent) => void = () => undefined,
+    // A test barrier only, run in the winning compare-and-set's transaction before it commits.
+    private readonly hooks: { afterCas?: (sql: Sql) => Promise<void> } = {}) {}
 
   async dispatch(input: ClaimedTurn, leaseId: string, prompt: string): Promise<ClaimedDispatchOutcome> {
     const turn = ClaimedTurnSchema.parse(input);
@@ -467,9 +473,12 @@ export class ClaimedCliDispatch {
     }
     if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
     const sessionId = claudeSessionId.parse(this.newSession());
-    const claimed: unknown = await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => (await sql.query(
-      'SELECT v2.dispatch_claimed_cli_turn($1,$2,$3,$4) AS dispatched', [turn.turnId, lease, this.launcherManifestId, sessionId]))
-      .rows[0]?.dispatched);
+    const claimed: unknown = await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => {
+      const won: unknown = (await sql.query('SELECT v2.dispatch_claimed_cli_turn($1,$2,$3,$4) AS dispatched',
+        [turn.turnId, lease, this.launcherManifestId, sessionId])).rows[0]?.dispatched;
+      if (won != null) await this.hooks.afterCas?.(sql);
+      return won;
+    });
     if (claimed == null) return { kind: 'refused' };
     const won = CliDispatched.parse(claimed);
     if (won.turnId !== turn.turnId || won.leaseId !== lease || won.sessionId !== sessionId

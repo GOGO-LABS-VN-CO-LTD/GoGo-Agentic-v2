@@ -137,10 +137,18 @@ export function dockerfileBases(text: string, file = f05Dockerfile): string[] {
   return bases;
 }
 
-// The Compose keys the F-05 stack uses. `include`, top-level extensions and service `extends` would let Compose read an
-// image this check never sees, so they are refused rather than followed.
-const composeService = z.looseObject({ image: z.string(), build: z.unknown().optional() }).refine(service => !('extends' in service),
-  { message: 'extends is refused' });
+// Only the service keys used by this stack. New hooks, providers, build inputs
+// or image-backed mounts require an explicit decision about the guest lock.
+const composeService = z.strictObject({
+  image: z.string(),
+  build: z.strictObject({ context: z.literal('.'), target: z.enum(['gate', 'collector']) }).optional(),
+  volumes: z.array(z.string()).optional(),
+  command: z.unknown().optional(), environment: z.unknown().optional(), depends_on: z.unknown().optional(),
+  ports: z.unknown().optional(), networks: z.unknown().optional(), network_mode: z.unknown().optional(),
+  restart: z.unknown().optional(), read_only: z.unknown().optional(), cap_drop: z.unknown().optional(),
+  security_opt: z.unknown().optional(), cpus: z.unknown().optional(), mem_limit: z.unknown().optional(),
+  memswap_limit: z.unknown().optional(), pids_limit: z.unknown().optional(),
+}, { error: issue => issue.code === 'unrecognized_keys' ? issue.keys.join(', ') + ' is refused' : undefined });
 const composeFile = z.strictObject({
   name: z.string().optional(), services: z.record(z.string(), composeService),
   networks: z.record(z.string(), z.unknown()).optional(), volumes: z.record(z.string(), z.unknown()).optional(),

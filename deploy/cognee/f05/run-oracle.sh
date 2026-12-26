@@ -32,6 +32,26 @@ fi
 if [[ "$command" == fetch-models && -n "$out" ]]; then
   exec python3 -I -B "$here/fetch_models.py" fetch "$here/models.json" "$out"
 fi
+# Resolve the CLI selection once, before any daemon call. Carry the socket into
+# child processes so a later context change cannot redirect Compose or Buildx.
+pin_docker_endpoint() {
+  local expected=unix:///var/run/docker.sock endpoint
+  if [[ ${XDG_RUNTIME_DIR:-} == /run/user/1000 && ${DOCKER_HOST:-} == unix:///run/user/1000/docker.sock ]]; then
+    expected=unix:///run/user/1000/docker.sock
+  fi
+  if [[ -n ${DOCKER_HOST:-} && -z ${DOCKER_CONTEXT:-} ]]; then
+    endpoint=$DOCKER_HOST
+  else
+    endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+  fi
+  [[ $endpoint == "$expected" && ${V2_DOCKER_HOST:-$expected} == "$expected" ]] ||
+    { echo "F05: unexpected Docker endpoint (expected $expected)" >&2; return 1; }
+  unset DOCKER_CONTEXT
+  export DOCKER_HOST="$expected"
+}
+case "$command" in
+  build|pull|create|up|down) pin_docker_endpoint ;;
+esac
 # Every digest-pinned image the stack uses: the two build bases (Dockerfile FROM) and the third-party services.
 pinned_images() {
   sed -n 's/^FROM \([^ ]*@sha256:[0-9a-f]\{64\}\)\( AS [a-z][a-z0-9_-]*\)\{0,1\} *$/\1/p' "$here/Dockerfile"
@@ -206,6 +226,7 @@ if [[ "$command" == run && -n "$out" && -n "${3:-}" ]]; then
   for dir in "$root" "$build"; do
     [[ "$dir/" != "$repo/"* ]] || { echo "F05 run: $dir is inside the checkout" >&2; exit 1; }
   done
+  pin_docker_endpoint
   "$0" build "$build"
   "$0" models "$3" >&2
   run="$root/$(date -u +%Y%m%dT%H%M%SZ)-$$"
@@ -243,9 +264,8 @@ bases=$(sed -n 's/^FROM \([^ ]*@sha256:[0-9a-f]\{64\}\)\( AS [a-z][a-z0-9_-]*\)\
 while read -r ref; do
   local_digest "$ref" || { echo "F05 build: base $ref is not local with its pinned digest (run pull when connected)" >&2; exit 1; }
 done <<< "$bases"
-# The engine's own builder carries the name of the active context (default when DOCKER_HOST is set, as in the guest).
-builder=$(docker context show)
-[[ $builder =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "F05 build: no active Docker context" >&2; exit 1; }
+# DOCKER_HOST now selects the default context's engine, independent of the saved context.
+builder=default
 driver=$(docker buildx inspect "$builder" 2>/dev/null | sed -n 's/^Driver: *//p' | head -n 1)
 [[ $driver == docker ]] || { echo "F05 build: builder $builder does not use the local docker driver (${driver:-none})" >&2; exit 1; }
 for target in gate collector; do

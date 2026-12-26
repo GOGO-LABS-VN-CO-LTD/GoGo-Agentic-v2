@@ -908,12 +908,17 @@ void test('#580 the model cache install accepts only the locked manifest, plain 
       '  "traversal": member("./hub/../../escape", data=b"x"),',
       '  "duplicate": member(snapshot + "/config.json", data=open(sys.argv[4], "rb").read()),',
       '}',
-      'with tarfile.open(archive, "a", format=tarfile.GNU_FORMAT) as tar: tar.addfile(*members[kind])',
+      'if kind == "PAX sparse":',
+      '    info, data = member(snapshot + "/weights/model.bin", data=b"weights-fixture")',
+      '    info.pax_headers = {"GNU.sparse.map": "0,15", "GNU.sparse.size": "15"}',
+      '    with tarfile.open(archive, "a", format=tarfile.PAX_FORMAT) as tar: tar.addfile(info, data)',
+      'else:',
+      '    with tarfile.open(archive, "a", format=tarfile.GNU_FORMAT) as tar: tar.addfile(*members[kind])',
     ].join('\n');
     const result = spawnSync('python3', ['-I', '-c', code, archive, variant, snapshot, join(dirname(archive), 'config.fixture')], { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
   };
-  const appended = ['hard link', 'hard link at a manifest path', 'fifo', 'device', 'extra file', 'traversal', 'duplicate'];
+  const appended = ['PAX sparse', 'hard link', 'hard link at a manifest path', 'fifo', 'device', 'extra file', 'traversal', 'duplicate'];
   // Variants the archive check refuses before anything is created or extracted.
   const archiveRefused = ['symlink', 'size', 'missing member', ...appended];
   for (const variant of ['valid', 'other manifest', 'existing root', 'symlink', 'corrupt byte', 'file count', 'size', 'missing member', ...appended,
@@ -930,7 +935,7 @@ void test('#580 the model cache install accepts only the locked manifest, plain 
       writeFileSync(join(cache, 'hub/models--org--model/refs/main'), revision);
       for (const [path, text] of Object.entries(files)) {
         // These variants put their own member at this path (or none at all).
-        if (['missing member', 'hard link at a manifest path', 'device'].includes(variant) && path === 'weights/model.bin') continue;
+        if (['missing member', 'hard link at a manifest path', 'device', 'PAX sparse'].includes(variant) && path === 'weights/model.bin') continue;
         const bytes = variant === 'corrupt byte' && path === 'config.json' ? text.replace('1', '2') : text;
         writeFileSync(join(snapshot, path), variant === 'size' && path === 'config.json' ? `${bytes} ` : bytes);
       }
@@ -988,6 +993,7 @@ void test('#580 the model cache install accepts only the locked manifest, plain 
         'missing member': new RegExp(`model archive: missing '${snapshotName}/weights/model\\.bin'`),
         'hard link': notNamed('weights/extra\\.bin'),
         'hard link at a manifest path': notRegular('weights/model\\.bin'),
+        'PAX sparse': /model archive: sparse member/,
         fifo: notNamed('weights/pipe'),
         device: notRegular('weights/model\\.bin'),
         'extra file': notNamed('weights/extra\\.bin'),

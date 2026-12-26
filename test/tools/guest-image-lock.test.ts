@@ -473,6 +473,10 @@ void test('#580 the F-05 Dockerfile bases and compose images are digest pins rea
     ['include', `include:\n  - other.yml\n${f05Compose}`, /not the F-05 Compose shape: .*include/],
     ['extension field', `x-image: ${pin('ext')}\n${f05Compose}`, /not the F-05 Compose shape: .*x-image/],
     ['extends', extra('  extra:\n    image: ' + pin('own') + '\n    extends: { file: other.yml, service: web }'), /services\.extra extends is refused/],
+    ['pre_start image', extra('  extra: { image: ' + pin('own') + ', pre_start: [{ image: busybox:1 }] }'), /services\.extra .*pre_start/],
+    ['provider', extra('  extra: { image: ' + pin('own') + ', provider: { type: helper } }'), /services\.extra .*provider/],
+    ['image mount', extra('  extra: { image: ' + pin('own') + ', volumes: [{ type: image, source: busybox:1, target: /mnt }] }'), /services\.extra\.volumes/],
+    ['additional build context', f05Compose.replace('target: gate }', 'target: gate, additional_contexts: { base: docker-image://busybox:1 } }'), /services\.cognee-gate\.build .*additional_contexts/],
     ['no services', 'name: gogo-f05\n', /not the F-05 Compose shape: services/],
   ];
   for (const [name, text, error] of composeMutants) await t.test(`compose: ${name}`, () => assert.throws(() => composeImages(text), error));

@@ -23,12 +23,16 @@ const bases = [
 const dockerStub = `#!/usr/bin/env bash
 printf 'docker %s\\n' "$*" >> "$F05_STUB_LOG"
 digest() { printf '%s@%s\\n' "\${1%%:*}" "\${1##*@}"; }
+if [[ $1 != context && -n \${F05_EXPECT_HOST:-} ]]; then
+  [[ \${DOCKER_HOST:-} == "$F05_EXPECT_HOST" && -z \${DOCKER_CONTEXT:-} ]] || exit 8
+fi
 case "$1 $2" in
   'image inspect')
     ref=\${!#}
     if [[ $4 == *RepoDigests* ]]; then grep -Fxq "$ref" "$F05_STUB_LOCAL" || exit 1; digest "$ref"; exit 0; fi
     echo linux/amd64 ;;
   'image tag') ;;
+  'context inspect') echo "\${F05_STUB_ENDPOINT:-unix:///var/run/docker.sock}" ;;
   'context show') echo "\${F05_STUB_CONTEXT:-default}" ;;
   'buildx inspect') printf 'Name:          %s\\nDriver:        %s\\n' "$3" "\${F05_STUB_DRIVER:-docker}" ;;
   'buildx build')
@@ -204,12 +208,41 @@ void test('#580 build refuses a builder that is not the engine\'s local docker d
   const { scratch, oracleWith } = fixture(t);
   const remote = oracleWith({ F05_STUB_CONTEXT: 'ci', F05_STUB_DRIVER: 'docker-container' }, 'build', join(scratch, 'build'));
   assert.equal(remote.status, 1, remote.output);
-  assert.match(remote.output, /F05 build: builder ci does not use the local docker driver \(docker-container\)/);
+  assert.match(remote.output, /F05 build: builder default does not use the local docker driver \(docker-container\)/);
   assert.equal(remote.calls.filter(call => call.startsWith('docker buildx build ')).length, 0, remote.calls.join('\n'));
-  // A named context selects its own builder explicitly.
+  // A validated named context uses the default builder on the pinned endpoint.
   const named = oracleWith({ F05_STUB_CONTEXT: 'rootless' }, 'build', join(scratch, 'build-2'));
   assert.equal(named.status, 0, named.output);
-  assert.ok(named.calls.filter(call => call.startsWith('docker buildx build ')).every(call => call.startsWith('docker buildx build --builder rootless --load ')));
+  assert.ok(named.calls.filter(call => call.startsWith('docker buildx build ')).every(call => call.startsWith('docker buildx build --builder default --load ')));
+});
+
+void test('#580 remote endpoints are refused before digest inspection even with the docker driver', t => {
+  for (const env of <Record<string, string>[]>[
+    { F05_STUB_ENDPOINT: 'ssh://remote', F05_STUB_CONTEXT: 'ci' },
+    { DOCKER_HOST: 'tcp://remote:2375' },
+    { DOCKER_HOST: 'unix:///var/run/docker.sock', DOCKER_CONTEXT: 'ci', F05_STUB_ENDPOINT: 'tcp://remote:2375' },
+    { DOCKER_HOST: 'unix:///tmp/other.sock' },
+  ]) {
+    const { scratch, oracleWith } = fixture(t);
+    const result = oracleWith({ ...env }, 'build', join(scratch, 'build'));
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /unexpected Docker endpoint/);
+    assert.ok(result.calls.every(call => call.startsWith('docker context ')), result.calls.join('\n'));
+  }
+});
+
+void test('#580 local context and clean guest environment pin all Docker operations to the lane socket', t => {
+  const hosted = 'unix:///var/run/docker.sock';
+  const guest = 'unix:///run/user/1000/docker.sock';
+  for (const env of <Record<string, string>[]>[
+    { DOCKER_CONTEXT: 'ci', F05_EXPECT_HOST: hosted },
+    { DOCKER_HOST: guest, XDG_RUNTIME_DIR: '/run/user/1000', F05_EXPECT_HOST: guest },
+  ]) {
+    const { scratch, oracleWith } = fixture(t);
+    for (const dir of ['build', 'models']) mkdirSync(join(scratch, dir));
+    const result = oracleWith({ ...env }, 'run', join(scratch, 'build'), join(scratch, 'models'));
+    assert.equal(result.status, 0, result.output);
+  }
 });
 
 void test('#580 down fails when compose down --volumes fails', t => {

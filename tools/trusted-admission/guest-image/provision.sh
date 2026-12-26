@@ -264,6 +264,8 @@ with tarfile.open(archive, "r:") as tar:
     for member in tar:
         name = member.name[2:] if member.name.startswith("./") else member.name
         name = name.rstrip("/") or "."
+        if member.sparse is not None:
+            sys.exit(f"model archive: sparse member {name!r}")
         if name in seen:
             sys.exit(f"model archive: duplicate member {name!r}")
         seen.add(name)

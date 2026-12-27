@@ -213,7 +213,6 @@ export async function claimedSeal(ports: ClaimedStepPorts, create: PlanningClaim
 export async function verifySealed(ports: ClaimedStepPorts, rebuilt: ClaimedRebuilt, sealed: ClaimedSealed | undefined,
   stop?: AbortSignal, current?: ClaimedSealed): Promise<ClaimedStepPark | undefined> {
   if (!sealed) return { kind: 'parked', code: 'claimed_handoff_unsealed' };
-  if (canonicalDigest(current ?? sealedOf(rebuilt)) !== canonicalDigest(sealed)) return { kind: 'parked', code: 'claimed_handoff_drift' };
   return recordHandoff(ports, rebuilt, signalOr(stop));
 }
 

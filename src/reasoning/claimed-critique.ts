@@ -114,11 +114,7 @@ export type ClaimedCritiqueAttesterPort = Readonly<{
 // to `observed`, then asks the attester for the verdict by lookup keys (attempt, slot, request digest) and gets back
 // `attested(entryId, entryDigest)` or `parked(code)`. A slot that already has an attested verdict is not run again. A lost
 // ACK (either side) re-runs the same keys: the slot settles from storage and the attester answers the committed verdict.
-// tgp1b-i6c2-schedule.md §2: every stop is a park naming its code, slot and request digest, for the durable Temporal state;
-// the committed schedule stays, nothing is deferred and no verdict is written, and the next slot does not start. An
-// unavailable critic parks `claimed_critic_unavailable`; a start whose outcome is not known yet (in progress, or waiting for
-// the trusted reconciler) parks `claimed_planning_reconciliation_required`. A re-run after either reads the same
-// invocation's settlement (or its start) back first: it answers the same park and never starts the slot a second time.
+// Unavailable parks with the slot and writes nothing (I6c-3: the durable Temporal park; the schedule stays, no deferral).
 export class ClaimedCritic {
   constructor(private readonly ports: Readonly<{ attester: ClaimedCritiqueAttesterPort; ledger: Pick<CritiqueLedger, 'read'>;
     dispatch: ClaimedCriticDispatch }>) {}
@@ -132,15 +128,13 @@ export class ClaimedCritic {
     for (const request of requests) {
       if (done.has(request.slot)) continue;
       signal.throwIfAborted();
-      const requestDigest = canonicalDigest(request);
-      const park = (code: string) => ({ kind: 'parked' as const, code, slot: request.slot, requestDigest });
       const result = await dispatch.run(context, request, signal);
       signal.throwIfAborted();
-      if (result.kind === 'unavailable') return park('claimed_critic_unavailable');
+      if (result.kind === 'unavailable') return { kind: 'parked' as const, code: 'claimed_critic_unavailable', slot: request.slot };
       if (result.kind === 'invalid_input') return result;
-      if (result.kind === 'unconfirmed') return park('claimed_planning_reconciliation_required');
-      const verdict = await attester.verdict(context, attemptId, request.slot, requestDigest);
-      if (verdict.kind === 'parked') return park(verdict.code);
+      if (result.kind === 'unconfirmed') return { kind: 'waiting_readback' as const, slot: request.slot };
+      const verdict = await attester.verdict(context, attemptId, request.slot, canonicalDigest(request));
+      if (verdict.kind === 'parked') return { kind: 'parked' as const, code: verdict.code, slot: request.slot };
       done.add(request.slot);
     }
     return { kind: 'reviewed' as const, ...critiqueState(plan, await ledger.read(context, plan)) };

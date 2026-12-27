@@ -16,7 +16,7 @@ import { GoalOrder } from '../temporal/store.ts';
 import { goalWorkerOptions, runGoalWorkers } from '../temporal/worker.ts';
 import { telegramIntakeArtifact } from '../planning/telegram-intake-evidence.ts';
 import { directIntakeProvisioner } from '../context/direct-intake.ts';
-import { createReasoningGoalWorker } from './reasoning-worker.ts';
+import { createReasoningGoalWorker } from './reasoning-worker-runtime.ts';
 import { telegramOnce } from './telegram.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
 import { doctorTelegramProduction, openTelegramProductionHost, telegramProductionDoctorCodes } from './telegram-production-doctor.ts';

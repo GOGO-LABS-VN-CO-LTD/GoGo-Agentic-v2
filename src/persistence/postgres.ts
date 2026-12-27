@@ -253,7 +253,12 @@ type BrokerRequest = { purpose: string; action: 'read' | 'export'; snapshot?: bo
   // TGP-P1b: a claimed planning attempt's provider start (and later publish). It takes the shared recovery lock before
   // the journal head and the normal shared gate, so recovery's exclusive lock order is never inverted; the transaction
   // then fences the route/binding/pin keys and rechecks the attempt on this same connection.
-  recoveryShared?: true };
+  recoveryShared?: true;
+  readOnly?: true; importSnapshot?: string };
+
+// The non-locking form of lock_open_gate for a read-only snapshot: the recovery gate must be open at the bound
+// watermark/head, read in the transaction's own snapshot, for a member that holds the command purpose and privilege.
+export const readOnlyGate = "SELECT v2.binding('command') AS ready";
 
 const tenantBindings = new WeakMap<Sql, { context: TenantContext; request: BrokerRequest; head: JournalHead;
   deployment: DeploymentBinding | undefined }>();

@@ -19,7 +19,7 @@ import type { TelegramBotTransport } from '../telegram/get-updates.ts';
 import type { TelegramHttps } from '../telegram/host-transport.ts';
 import type { OwnerNoticeReceiver } from '../temporal/worker.ts';
 import type { ReasoningWorkerDeployment } from './reasoning-worker-config.ts';
-import type { ReasoningBrainPorts } from './reasoning-worker.ts';
+import type { ReasoningBrainPorts } from './reasoning-worker-runtime.ts';
 import { ManagedTelegramBotSchema } from './telegram-config.ts';
 import type { ManagedTelegramBot } from './telegram-config.ts';
 import { ProductionPlanningProvidersSchema } from './production-planning.ts';

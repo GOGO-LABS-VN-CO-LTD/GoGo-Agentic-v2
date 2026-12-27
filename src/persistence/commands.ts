@@ -167,7 +167,7 @@ export type CommandAuthority = {
   // plan row exists. undefined: the plan is not a claimed attempt's, and resolvePlanDigests applies.
   resolveClaimedPlanBindings?(sql: Sql, context: TenantContext, path: PlanPath):
     Promise<(PlanDigests & { review?: PlanReviewAuthority }) | undefined>;
-  resolveRenewalDigests?: ResolvePlanDigests;
+  resolveRenewalDigests?: ResolveRenewalDigests;
   resolveDecision(context: TenantContext, callbackId: string, live: PlanAuthority): Promise<DecisionAuthority>;
   authorizeReviewDecision?(context: TenantContext, callback: Callback, live: PlanAuthority):
     Promise<Pick<DecisionAuthority, 'grants' | 'authorization'>>;

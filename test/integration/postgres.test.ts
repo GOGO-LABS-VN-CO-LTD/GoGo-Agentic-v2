@@ -1086,12 +1086,22 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const caseJournal = new FileDenialJournal(directory, join(directory, 'head.json'), journalKey);
     await caseJournal.initialize();
     await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
-    const caseAdmin = pool(name);
-    const caseApp = pool(name, 'app', 2);
-    const caseRuntimeAdmin = pool(name, 'runtime_admin');
+    // Every pool opened is released once: at the end of the case, by `release` earlier, and also when opening a later pool
+    // fails (the pool cap), so one failure cannot hold pools into later cases.
+    const opened: ConnectionPool[] = [];
+    let released: Promise<void> | undefined;
+    const release = () => released ??= Promise.all(opened.map(opening => close(opening))).then(() => undefined);
+    suite.after(release);
+    const open = (...args: Parameters<typeof pool>) => {
+      const created = pool(...args);
+      opened.push(created);
+      return created;
+    };
+    const caseAdmin = open(name);
+    const caseApp = open(name, 'app', 2);
+    const caseRuntimeAdmin = open(name, 'runtime_admin');
     // The critique attester's login (0131, 0133): the claimed schedule and verdicts.
-    const caseAttester = pool(name, 'critique_attester');
-    suite.after(async () => { await Promise.all([close(caseAttester), close(caseRuntimeAdmin), close(caseApp), close(caseAdmin)]); });
+    const caseAttester = open(name, 'critique_attester');
     await inspect(caseAdmin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
       GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
     if (through) await applyHistoricalMigrations(caseAdmin, through);
@@ -1100,7 +1110,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await seed(caseAdmin);
     await inspect(caseAdmin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton AND NOT restore_required'));
     const db = { admin: caseAdmin, app: caseApp, runtimeAdmin: caseRuntimeAdmin, attester: caseAttester, broker: fixtureBroker(caseApp, caseJournal) };
-    return { db, caseJournal, directory, journalKey };
+    return { db, caseJournal, directory, journalKey, release };
   }
 
   await t.test('G4 Telegram long-poll ticket dispositions', async suite => {
@@ -1245,7 +1255,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   // TGP-P1b I6 critique attester (#574, tgp1b-i6a-decisions.md ruling 4, 0131): the narrow writer on its own login.
   await t.test('#574 TGP-P1b I6 claimed critique attester writes through v2_critique_writer only', { timeout: 60_000 }, async suite => {
     const name = 'v2_telegram_i6_attester';
-    const { db, caseJournal } = await telegramDatabase(suite, name);
+    const { db, caseJournal, release } = await telegramDatabase(suite, name);
     const { telegramCritiqueAttesterCase } = await import('./telegram-critique-attester.ts');
     // The G5 worker login as deploy/g5/bootstrap.sql provisions it (LOGIN INHERIT, member of v2_app only). Roles are
     // cluster-wide: the G5 entry variants below create the same login, so it is dropped when this case ends.
@@ -1256,17 +1266,28 @@ void test('PostgreSQL + pgvector persistence and restore', {
     g5Uri.username = 'g5_exec_app';
     g5Uri.password = g5Password;
     const g5Worker = postgresPool(g5Uri.href, 1);
+    let g5Closed: Promise<void> | undefined;
+    const closeG5 = () => g5Closed ??= close(g5Worker);
     suite.after(async () => {
-      await close(g5Worker);
+      await closeG5();
       await inspect(host, sql => sql.query('DROP ROLE g5_exec_app'));
     });
-    await telegramCritiqueAttesterCase(suite, { admin: db.admin, app: db.app, attester: db.attester, g5Worker, journal: caseJournal,
-      owner: contexts.gogo });
+    try {
+      await telegramCritiqueAttesterCase(suite, { admin: db.admin, app: db.app, attester: db.attester, g5Worker, journal: caseJournal,
+        owner: contexts.gogo });
+    } finally {
+      // The pool cap is shared by the whole run: this database's pools go before the park database opens its own.
+      await Promise.all([closeG5(), release()]);
+    }
     // TGP-P1b slice 4 (tgp1b-i6c2-schedule.md §2): an unavailable and an unreported critic park durably, on their own lane.
     const park = await telegramDatabase(suite, 'v2_telegram_i6_park');
-    const { telegramClaimedParkCases } = await import('./telegram-claimed-park.ts');
-    await telegramClaimedParkCases(suite, { admin: park.db.admin, app: park.db.app, attester: park.db.attester, journal: park.caseJournal,
-      owner: contexts.gogo });
+    try {
+      const { telegramClaimedParkCases } = await import('./telegram-claimed-park.ts');
+      await telegramClaimedParkCases(suite, { admin: park.db.admin, app: park.db.app, attester: park.db.attester, journal: park.caseJournal,
+        owner: contexts.gogo });
+    } finally {
+      await park.release();
+    }
   });
 
   // TGP-P1b I6c-1 claimed evidence factory (#574, tgp1b-i6c-design.md §2): the worker's production composition.

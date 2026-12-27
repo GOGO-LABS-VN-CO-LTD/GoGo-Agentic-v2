@@ -80,7 +80,7 @@ export type ClaimedPublished = { kind: 'published'; commandId: string; eventId: 
 
 // A lost attester ACK (tgp1b-park-clear-decision.md): the identical call is replayed, a fixed number of times, only on a
 // transport failure; a reply (attested or parked) is never retried and exhaustion throws the last failure, never a park.
-export const CLAIMED_ATTESTER_ATTEMPTS = 3;
+export const CLAIMED_ATTESTER_ATTEMPTS = 1;
 const transportCodes = new Set(['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ENOENT', 'ETIMEDOUT']);
 export function claimedAttesterTransportFailure(error: unknown) {
   if (error instanceof DomainDenial || !(error instanceof Error)) return false;

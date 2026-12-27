@@ -34,7 +34,10 @@ export async function telegramSnapshotCustodyCase(t: TestContext, db: { admin: C
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const certs = brokerFixtureCertificates(directory);
   const keys = { directory: join(directory, 'snapshot-keys'), prefix: 'telegram-snapshot' };
-  assert.equal(await provisionKeyring(keys), 'telegram-snapshot-v1');
+  // No artifact is stored here under a rotated ID (v2 and v3 only open or are refused before the provisioning
+  // transaction), so registration is not this case's subject: telegram-brain-keys.ts drives the registry (0130).
+  const unregistered = () => Promise.resolve();
+  assert.equal(await provisionKeyring(keys, unregistered), 'telegram-snapshot-v1');
   // The reader's keyring, counting every resolution by ID (what the reader was asked to open or seal under).
   const resolved: string[] = [];
   const counted = (keyring: Keyring): Keyring => ({ activeId: keyring.activeId, unwrap: keyId => { resolved.push(keyId); return keyring.unwrap(keyId); } });
@@ -85,7 +88,7 @@ export async function telegramSnapshotCustodyCase(t: TestContext, db: { admin: C
   assert.ok(resolved.length > 0 && resolved.every(keyId => keyId === 'telegram-snapshot-v1'), JSON.stringify(resolved));
 
   // Rotate to v2; the reader (the service) restarts. The original v1 artifact still opens through the reader.
-  assert.equal(await rotateKeyring(keys), 'telegram-snapshot-v2');
+  assert.equal(await rotateKeyring(keys, unregistered), 'telegram-snapshot-v2');
   await reader.close();
   reader = await start();
   const v1File = first.turn.evidence[0]!;
@@ -104,7 +107,7 @@ export async function telegramSnapshotCustodyCase(t: TestContext, db: { admin: C
     const run = chain.then(async () => {
       seals += 1;
       const sealed = await sealer.seal(keyId, plaintext, binding);
-      if (seals === 1) assert.equal(await rotateKeyring(keys), 'telegram-snapshot-v3');
+      if (seals === 1) assert.equal(await rotateKeyring(keys, unregistered), 'telegram-snapshot-v3');
       return sealed;
     });
     chain = run.then(() => undefined, () => undefined);

@@ -41,6 +41,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   brain_read_tickets: rule(none), brain_read_worker_logins: rule(none), brain_ticket_consumptions: rule(none),
   brain_registry_denials: rule(none), brain_registry_native_revocations: rule(none),
   brain_registry_recovery_receipts: rule(none),
+  // 0130: the artifact key registry; only the commissioning registrar and the owner's seed trigger touch it.
+  brain_keys: rule(none),
   brain_principal_credentials: rule(rows([])), brain_provider_events: rule(rows([])),
   brain_route_generations: rule(rows([])), brain_source_registrations: rule(rows([])),
   budget_accounts: rule(none), budget_window_bindings: rule(rows(['command'])), pilot_window_owners: rule(none),

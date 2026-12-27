@@ -87,13 +87,17 @@ export async function twoGoalLane(db: Pick<RaceDatabase, 'admin' | 'app' | 'jour
   const intake = lane.intakeCommission;
   const decrypt: ArtifactDecryptor = (keyId, ciphertext, sealed) => keyId === intake.keyId
     ? intake.encryption.open(keyId, ciphertext, sealed) : snapshots.open(keyId, ciphertext, sealed);
+  const claimedTopics = new Map<number, Awaited<ReturnType<typeof claimTelegramPlanning>>>();
   // `custody` (I6b): the snapshot reader's keyring over IPC in place of the in-process test key, with the worker's decryptor.
   const attempt = async (topic: number, custody?: { custody: SnapshotCustody; decrypt: ArtifactDecryptor }): Promise<ClaimedAttempt> => {
     const goal = lane.goal(topic);
     const { binding, workerBroker, worker } = commission;
-    const claimed = await claimTelegramPlanning(workerBroker.transactions, worker, await projectGoalCreate(admin, goal), binding);
+    // A repeated attempt of a topic (I6 whole-attempt retry, restart) keeps its claim: the create is projected once.
+    const claimed = claimedTopics.get(topic)
+      ?? await claimTelegramPlanning(workerBroker.transactions, worker, await projectGoalCreate(admin, goal), binding);
     assert.equal(claimed.kind, 'claimed');
     if (claimed.kind !== 'claimed') throw new Error('unreachable');
+    claimedTopics.set(topic, claimed);
     const { receipt } = claimed;
     const claims = claimed.manifest.claims;
     const claimRef = { attemptId: receipt.attemptId, planId: receipt.planId, grantId: receipt.grant.grantId, grantSetDigest: receipt.grantSetDigest };

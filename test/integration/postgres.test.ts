@@ -1078,7 +1078,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
       verifier: (value: typeof proofReadback) => { proofReadback = value; } };
   }
 
-  async function telegramDatabase(suite: TestContext, name: string) {
+  // `through`: build the historical schema up to that migration (the case upgrades it itself with `migrate`).
+  async function telegramDatabase(suite: TestContext, name: string, through?: typeof migrations[number]) {
     const directory = join(temporary, name);
     const journalKey = randomBytes(32);
     await mkdir(directory, { mode: 0o700 });
@@ -1091,7 +1092,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     suite.after(async () => { await Promise.all([close(caseRuntimeAdmin), close(caseApp), close(caseAdmin)]); });
     await inspect(caseAdmin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
       GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
-    await migrate(caseAdmin);
+    if (through) await applyHistoricalMigrations(caseAdmin, through);
+    else await migrate(caseAdmin);
     await seedDeployment(caseAdmin);
     await seed(caseAdmin);
     await inspect(caseAdmin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton AND NOT restore_required'));
@@ -1207,6 +1209,30 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const { telegramSnapshotCustodyCase } = await import('./telegram-snapshot-custody.ts');
       await telegramSnapshotCustodyCase(suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, journal: caseJournal,
         owner: contexts.gogo });
+    });
+
+  // TGP-P1b I6 brain key registry (#574, tgp1b-brainkey-decision.md, 0130): built through 0129, rotated, upgraded.
+  await t.test('#574 TGP-P1b I6 artifact key registry: rotation writes after the 0130 upgrade, registration authority',
+    { timeout: 90_000 }, async suite => {
+      const name = 'v2_telegram_i6_brain_keys';
+      const { db, caseJournal } = await telegramDatabase(suite, name, '0129_telegram_planning_review_evidence.sql');
+      const registrar = pool(name, 'key_registrar');
+      const writer = pool(name, 'provision');
+      suite.after(() => Promise.all([close(registrar), close(writer)]).then(() => undefined));
+      fixtureKeys.set('upgrade-key', randomBytes(32));
+      const legacyBrain = { version: 1 as const, kind: 'product' as const, scope: productB, brainId: 'brain-upgrade',
+        ownerPrincipalId: principals.b.principalId, keyId: 'upgrade-key' };
+      const { telegramBrainKeyCase } = await import('./telegram-brain-keys.ts');
+      await telegramBrainKeyCase(suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, journal: caseJournal,
+        owner: contexts.gogo, registrar, writer, upgrade: () => migrate(db.admin),
+        legacy: {
+          write: async () => {
+            await provision(db.admin, sql => seedBrain(sql, legacyBrain, contexts.b, [], { sourceId: 'upgrade-source',
+              documentId: 'upgrade-document', memoryId: 'upgrade-memory' }));
+            return { scope: scopeKey(productB), brainId: legacyBrain.brainId, keyId: legacyBrain.keyId };
+          },
+          read: () => withConnection(db.admin, async sql => readArtifact(sql, gogo, 'brain', evidence, encryption.open.bind(encryption))),
+        } });
     });
 
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {

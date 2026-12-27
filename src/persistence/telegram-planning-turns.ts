@@ -17,7 +17,7 @@ import { planningLauncherSlots } from '../planning/telegram-planning-manifest.ts
 import { modelIdentity } from '../reasoning/routes.ts';
 import type { RouteSelection } from '../reasoning/routes.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
-import { telegramPlanningFenceKeys } from './telegram-planning-claim.ts';
+import { requireTelegramPlanningLive, telegramPlanningFenceKeys } from './telegram-planning-claim.ts';
 import type { PlanningClaimReceipt, PlanningClaimRef } from './telegram-planning-claim.ts';
 import type { PlanningClaimsBinding } from '../planning/telegram-planning-manifest.ts';
 
@@ -255,6 +255,19 @@ export class TelegramPlanningTurns {
       return turn;
     };
     return sql ? work(sql) : this.broker.run(this.worker, { purpose: 'reason', action: 'read' }, work);
+  }
+
+  // TGP-P1b I6c (tgp1b-i6c-design.md §2): the live destination of a role's export, read under the attempt's live fence:
+  // the launcher pin registered and enabled now and equal to the signed pin (0127 binding facts). A fence that is not
+  // live denies `planning_<state>`; undefined when the attempt is not this worker's or any fact disagrees. A disclosure never goes to a destination this does not
+  // return.
+  destination(claim: PlanningClaimRef, role: 'synthesis' | 'challenger', signal?: AbortSignal): Promise<z.infer<typeof LauncherPin> | undefined> {
+    return this.broker.run(this.worker, reasonRequest, async sql => {
+      await requireTelegramPlanningLive(sql, this.binding(), claim);
+      const raw: unknown = (await sql.query('SELECT v2.telegram_planning_binding_facts($1, $2, $3) AS facts',
+        [id.parse(claim.attemptId), id.parse(claim.planId), id.parse(claim.grantId)])).rows[0]?.facts;
+      return LauncherPin.safeParse(z.object({ launchers: z.record(z.string(), z.unknown()) }).safeParse(raw).data?.launchers[role]).data;
+    }, signal);
   }
 }
 

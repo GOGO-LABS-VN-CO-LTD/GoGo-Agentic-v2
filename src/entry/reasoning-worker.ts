@@ -7,10 +7,9 @@ import { createBrainIngressClient } from '../brain/ingress-ipc-client.ts';
 import { createBrainCredentialProvider } from '../brain/issuance.ts';
 import { id, ProductSchema, sameScope } from '../contracts/scope.ts';
 import { PostgresBrainSnapshots } from '../persistence/brain-snapshots.ts';
-import { Commands } from '../persistence/commands.ts';
 import { PolicyGate, PrincipalBroker } from '../persistence/policy.ts';
 import { postgresPool } from '../persistence/postgres.ts';
-import { claimedCommandAuthority } from '../persistence/telegram-planning-authority.ts';
+import { claimedPlanningComposition } from '../reasoning/claimed-evidence.ts';
 import type { ConnectionPool } from '../persistence/postgres.ts';
 import { createProductionReasoning } from '../reasoning/root.ts';
 import { GoalOrder } from '../temporal/store.ts';
@@ -81,7 +80,9 @@ async function reasoningRuntime(deployment: ReasoningWorkerDeployment, ports: Re
   const principals = new PrincipalBroker(pool, deployment.journal, deployment.policy, credentials.verify);
   const gate = new PolicyGate(principals);
   const policy = { gate, grant };
-  const commands = new Commands(broker, policy, intake, claimedCommandAuthority(deployment.commands, deployment.claimedPlanning));
+  // TGP-P1b I6c (tgp1b-i6c-design.md §2): the claimed evidence factory and the worker Commands share one composition.
+  const { commands, evidence: claimedEvidence } = claimedPlanningComposition({ broker: service, worker: context, policy, intake,
+    authority: deployment.commands, ports: deployment.claimedPlanning });
   const order = new GoalOrder(broker, context, scope, commands);
   const runtime = await createProductionReasoning({ ...reasoning, broker, context, commands,
     artifactAccess: { ...artifactAccess, policy }, effectPolicy: { gate, grant: effectGrant },
@@ -94,7 +95,7 @@ async function reasoningRuntime(deployment: ReasoningWorkerDeployment, ports: Re
       routes: brain.routes, credentials: brain.credentials,
     },
   });
-  return { scope, order, runtime, environmentId: service.environmentId };
+  return { scope, order, runtime, environmentId: service.environmentId, claimedEvidence };
 }
 
 // TGP-P1 (#574): the production Telegram entry composes this same long-lived reasoning worker in-process, with

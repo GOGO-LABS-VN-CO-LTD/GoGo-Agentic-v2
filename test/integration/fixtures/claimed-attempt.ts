@@ -20,15 +20,14 @@ import type { ProviderRequestReadback } from '../../../src/persistence/telegram-
 import type { ClaimedTurn } from '../../../src/persistence/telegram-planning-turns.ts';
 import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../../src/planning/telegram-planning-manifest.ts';
 import { assembleClaimedCandidate, claimedCritique, claimedCritiqueRequests } from '../../../src/reasoning/claimed-assembly.ts';
-import { claimedEvidenceReader } from '../../../src/reasoning/claimed-evidence.ts';
+import { claimedPlanningComposition } from '../../../src/reasoning/claimed-evidence.ts';
 import { claimedPromptOf } from './claimed-prompts.ts';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { fileCliJournal } from '../../../deploy/g5/host/g5-cli-supervisor.ts';
 import type { ContextCollector } from '../../../src/context/collection.ts';
 import { productionCriticRoute } from '../../../src/entry/production-planning.ts';
-import { Commands } from '../../../src/persistence/commands.ts';
-import { claimedCommandAuthority } from '../../../src/persistence/telegram-planning-authority.ts';
+import type { CommandAuthority } from '../../../src/persistence/commands.ts';
 import { ClaimedCliDispatch } from '../../../src/persistence/telegram-planning-trusted.ts';
 import { buildClaimedTurn, criticSlot } from '../../../src/persistence/telegram-planning-turns.ts';
 import type { TelegramPlanningTurns } from '../../../src/persistence/telegram-planning-turns.ts';
@@ -101,7 +100,6 @@ export async function settleClaimedSynthesis(attempt: ClaimedAttempt) {
 // the synthesis store's settlement and author, the live resolver's digests). Same inputs, same bytes.
 export async function assembleClaimedAttempt(attempt: ClaimedAttempt, store: Pick<ClaimedPlanningStore, 'settle'>) {
   const { workerBroker, worker, binding, goal, claimRef, receipt } = attempt;
-  const { planning } = claimedAttemptPorts(attempt);
   const settled = await store.settle();
   assert.ok(settled?.author && settled.observationDigest);
   const facts = await readClaimedAssemblyFacts(workerBroker.transactions, worker, binding, claimRef, goal);
@@ -109,8 +107,10 @@ export async function assembleClaimedAttempt(attempt: ClaimedAttempt, store: Pic
   const resolved = await workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read' }, sql =>
     resolveClaimedPlanBindings(sql, worker, path, { binding: () => binding, open: () => Promise.reject(new Error('claimed_review_open_unused')) }));
   assert.ok(resolved);
-  const reader = (exportUse: 'synthesis' | 'challenger') => claimedEvidenceReader({ broker: workerBroker, worker, binding: () => binding,
-    claims: facts.claims, planning, claim: claimRef, goal, turn: facts.turn, exportUse, open: snapshotOnly(attempt.decrypt) });
+  // TGP-P1b I6c: the readers come from the worker's claimed evidence factory, as the reasoning runtime composes it.
+  const { evidence } = claimedWorkerComposition(attempt);
+  const reader = (role: 'synthesis' | 'challenger') => evidence.reader({ claim: claimRef, claims: facts.claims, goal, role,
+    signal: new AbortController().signal });
   const assembled = await assembleClaimedCandidate({ claims: facts.claims, manifestDigest: facts.manifestDigest, binding, receipt,
     request: { revision: receipt.requestRevision, digest: receipt.requestDigest }, goal, head: facts.head,
     worker: worker.principal.subject, membershipEpoch: worker.scopeEpoch, scopeEpoch: worker.scopeEpoch, turn: facts.turn,
@@ -118,10 +118,10 @@ export async function assembleClaimedAttempt(attempt: ClaimedAttempt, store: Pic
     observationDigest: settled.observationDigest, author: settled.author, replyDigest: canonicalDigest(settled.output), ownerQuestions: [],
     digests: { effectiveConfigDigest: resolved.effectiveConfigDigest, grantSnapshotDigest: resolved.grantSnapshotDigest,
       budgetPolicyDigest: resolved.budgetPolicyDigest },
-    context: worker, reader: reader('synthesis'), reply: settled.output, signal: new AbortController().signal });
+    context: worker, reader: await reader('synthesis'), reply: settled.output, signal: new AbortController().signal });
   assert.equal(assembled.kind, 'assembled', JSON.stringify(assembled));
   if (assembled.kind !== 'assembled') throw new Error('unreachable');
-  const challenger = reader('challenger');
+  const challenger = await reader('challenger');
   const critique = claimedCritique({ candidate: assembled.candidate, authority: assembled.authority, claims: facts.claims,
     owner: facts.owner, settlement: settled.usage });
   const built = await claimedCritiqueRequests(worker, goal, challenger, critique, facts.claims, new AbortController().signal);
@@ -177,8 +177,18 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
 // resolver wired into claimedCommandAuthority, its review reading on the publish transaction with the snapshot key only.
 // `afterFence`: a test barrier once the publish transaction holds the attempt's fences and Goal head.
 export function claimedWorkerCommands(attempt: ClaimedAttempt, afterFence?: (sql: Sql) => Promise<void>) {
-  const { workerBroker, binding, receipt, decrypt } = attempt;
-  return new Commands(workerBroker.transactions, { gate: new PolicyGate(workerBroker),
-    grant: (_caller, { operation }) => Promise.resolve(operation === 'plan.publish' ? receipt.grant : undefined) }, emptyGoalIntake,
-  claimedCommandAuthority(undefined, { binding: () => binding, open: snapshotOnly(decrypt), ...(afterFence && { afterFence }) }));
+  return claimedWorkerComposition(attempt, afterFence).commands;
+}
+
+// TGP-P1b I6c (tgp1b-i6c-design.md §2): the worker's claimed composition exactly as reasoningRuntime builds it
+// (claimedPlanningComposition): one evidence factory, its ports wired into the worker Commands. Each call is a fresh
+// composition (a restart).
+export function claimedWorkerComposition(attempt: ClaimedAttempt, afterFence?: (sql: Sql) => Promise<void>,
+  authority?: CommandAuthority) {
+  const { workerBroker, worker, binding, receipt, decrypt } = attempt;
+  const { commands, evidence } = claimedPlanningComposition({ broker: workerBroker, worker, policy: { gate: new PolicyGate(workerBroker),
+    grant: (_caller, { operation }) => Promise.resolve(operation === 'plan.publish' ? receipt.grant : undefined) }, intake: emptyGoalIntake,
+    authority, ports: { binding: () => binding, open: snapshotOnly(decrypt), ...(afterFence && { afterFence }) } });
+  assert.ok(evidence);
+  return { commands, evidence };
 }

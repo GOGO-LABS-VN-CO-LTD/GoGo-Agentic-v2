@@ -158,6 +158,9 @@ export type GoalArtifactIntake = {
 };
 type ResolvedGoalIntake = { artifacts: Awaited<ReturnType<GoalArtifactIntake['resolve']>>; manifest: string };
 type StageIntake = (sql: Sql, replay: Event | undefined) => Promise<void>;
+// Claimed plan IDs are derived by the Telegram planning claim (0115); one never resolves through the generic authority.
+export const claimedPlanId = /^tgp-plan-[0-9a-f]{64}$/u;
+
 export type CommandAuthority = {
   resolvePlanDigests: ResolvePlanDigests;
   // TGP-P1b slice B §2: a claimed attempt's live plan bindings, resolved on the publish transaction itself before the
@@ -1504,6 +1507,10 @@ export class Commands {
             || command.plan.revision < 2 || command.plan.revision > head.revision + 1 || head.plan_id !== null
             || command.plan.planning.replan
             || !sameSubject(command.plan.requestedBy, context.principal.subject)) return deny('invalid_plan_binding');
+        // A claimed plan ID resolves only through the claimed resolver: without one it denies, never the generic authority.
+        if (claimedPlanId.test(command.plan.path.planId) && typeof this.authority?.resolveClaimedPlanBindings !== 'function') {
+          return deny('claimed_plan_resolver_required');
+        }
         const claimed = await this.authority?.resolveClaimedPlanBindings?.(sql, context, command.plan.path);
         await checkPlanReview(sql, context, command.plan, claimed ? () => Promise.resolve(claimed)
           : this.authority?.resolvePlanDigests ?? deny('candidate_authority_unavailable'), true);

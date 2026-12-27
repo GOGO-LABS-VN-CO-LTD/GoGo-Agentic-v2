@@ -212,13 +212,12 @@ export async function claimedSeal(ports: ClaimedStepPorts, create: PlanningClaim
 // `current` is the rebuilt record (default: computed from `rebuilt`).
 export async function verifySealed(ports: ClaimedStepPorts, rebuilt: ClaimedRebuilt, sealed: ClaimedSealed | undefined,
   stop?: AbortSignal, current?: ClaimedSealed): Promise<ClaimedStepPark | undefined> {
-  if (!sealed) return { kind: 'parked', code: 'claimed_handoff_unsealed' };
+  if (!sealed) return recordHandoff(ports, rebuilt, signalOr(stop));
   if (canonicalDigest(current ?? sealedOf(rebuilt)) !== canonicalDigest(sealed)) return { kind: 'parked', code: 'claimed_handoff_drift' };
   return recordHandoff(ports, rebuilt, signalOr(stop));
 }
 
 async function downstream(ports: ClaimedStepPorts, create: PlanningClaimInput, sealed: ClaimedSealed | undefined, signal: AbortSignal) {
-  if (!sealed) return { kind: 'parked' as const, code: 'claimed_handoff_unsealed' };
   const rebuilt = await rebuildClaimedAttempt(ports, create, signal);
   if (rebuilt.kind === 'parked') return rebuilt;
   const parked = await verifySealed(ports, rebuilt, sealed, signal);

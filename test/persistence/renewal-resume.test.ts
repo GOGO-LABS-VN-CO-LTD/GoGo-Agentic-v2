@@ -54,13 +54,13 @@ function rowDigest(source: keyof typeof sources, row: Row) {
   return canonicalDigest(value);
 }
 
-function model() {
+function model(wake = 7) {
   const head: Row = { scope_id: scope, goal_id: goalPath.goalId, revision: 7, sequence: 7, scope_epoch: epoch, plan_id: plan.path.planId,
     admission_open: true, workflow_key: workflowKey(env, goalPath), workflow_lineage: lineage, workflow_phase: 'executing',
     workflow_sequence: 7, workflow_token: token(7), workflow_fenced: false, intake_digest: null, preplan_close_digest: null,
     workflow_block: null, recovery_generation: 0, recovery_readback: null, workflow_resume_sequence: null,
     workflow_terminal_pending: false, workflow_needs_reconciliation: false, workflow_approval_requested: false,
-    workflow_wake_sequence: 0, workflow_wait: null };
+    workflow_wake_sequence: wake, workflow_wait: null };
   const pinned: { source: keyof typeof sources; row: Row }[] = [
     { source: 'goal_heads', row: head },
     { source: 'plan_versions', row: { plan_id: plan.path.planId, digest: digestOfPlan } },
@@ -111,11 +111,13 @@ function model() {
         renewal_approval: approval.approvalId, predecessor_id: predecessor.grantId, predecessor_revision: predecessor.revision,
         predecessor_epoch: predecessor.revokeEpoch, successor_id: successor.grantId, successor_revision: successor.revision,
         successor_epoch: successor.revokeEpoch, renewal_policy: hash, renewal_proof: proof });
-      // The workflow projects the renewal event: it moves only workflow_sequence and workflow_token.
+      // The workflow projects the renewal event: it moves only workflow_sequence and workflow_token. The ingress wake after
+      // the commit (GoalIngress.wake, as the `renew` CLI does) moves the wake bookmark to the renewal's sequence.
       const stepToken = writerToken(sequence, String(m.steps.get(sequence - 1)!.token), project(event, null));
       m.steps.set(sequence, { sequence, lineage, token: stepToken, fingerprint: project(event, null).fingerprint,
         phase: 'executing', wait: null, approval_requested: false });
-      Object.assign(m.head, { revision: Number(m.head.revision) + 1, sequence, workflow_sequence: sequence, workflow_token: stepToken });
+      Object.assign(m.head, { revision: Number(m.head.revision) + 1, sequence, workflow_sequence: sequence, workflow_token: stepToken,
+        workflow_wake_sequence: Math.max(Number(m.head.workflow_wake_sequence), sequence) });
       m.current[0]!.row = { ...m.head };
       m.tipOf.set(kind, successor);
       m.tips.set(roots[kind].grantId, tipGrant(kind, successor, end));
@@ -347,9 +349,19 @@ const negative: [string, (m: Model) => void, (RegExp | string)?][] = [
   // F-02: an intermediate receipt whose token is not the writer's digest of that step, ends and fingerprints intact.
   ['intermediate workflow token not chained', m => { const [, second] = m.renewAll(); m.steps.get(second!.sequence)!.token = hash; }],
   ['projection of another event', m => { const [first] = m.renewAll(); m.steps.get(first!.sequence)!.fingerprint = hash; }],
-  ['head moved outside any command', m => { m.renewAll(); Object.assign(m.head, { workflow_wake_sequence: 9 }); m.current[0]!.row = { ...m.head }; }],
+  ['head moved outside any command', m => { m.renewAll(); Object.assign(m.head, { intake_digest: hash }); m.current[0]!.row = { ...m.head }; }],
+  ['wake bookmark ahead of the head', m => { m.renewAll(); Object.assign(m.head, { workflow_wake_sequence: Number(m.head.sequence) + 1 });
+    m.current[0]!.row = { ...m.head }; }],
   ['projection pending (sequence ahead of workflow)', m => { m.renewAll(); Object.assign(m.head, { workflow_sequence: Number(m.head.sequence) - 1 }); m.current[0]!.row = { ...m.head }; }],
 ];
+// A CP2 head whose wake bookmark lagged its last event cannot be rebuilt once a renewal's wake moved it: fail closed.
+void test('#587 stops before a new claim: wake bookmark lagged at CP2', async () => {
+  const m = model(5);
+  m.renewAll();
+  assert.equal(m.head.workflow_wake_sequence, 10);
+  await stopsBeforeClaim(m);
+});
+
 for (const [name, mutate, expected] of negative) {
   void test('#587 stops before a new claim: ' + name, async () => {
     const m = model();

@@ -1,5 +1,6 @@
 // #587: a claim checkpoint (CP2) pins the whole Goal head row. A run renewal after CP2 moves `revision` and
-// `sequence`, and its workflow projection moves `workflow_sequence` and `workflow_token`; nothing else. This proves,
+// `sequence`, its workflow projection moves `workflow_sequence` and `workflow_token`, and the ingress wake after it moves the
+// `workflow_wake_sequence` delivery bookmark; nothing else. This proves,
 // inside the caller's transaction, that every step from the checkpoint cutoff to the current head is such a renewal of
 // the same scope, Goal, logical run, generation, plan, approval and request revision, on the predecessor→successor chain
 // of the plan's own renewal roots, and that the head rebuilt at the cutoff hashes to the checkpointed digest.
@@ -69,6 +70,10 @@ export async function proveRenewalContinuity(sql: Sql, binding: RenewalBinding, 
   const { path, environmentId, plan, approval } = binding;
   const keys = [...goalKey(path)];
   // A resumable head has projected every event; a renewal changes nothing the dispatch gate reads.
+  // The ingress wakes the workflow after each renewal commit (GoalIngress.wake): GREATEST(wake, head sequence), a delivery
+  // bookmark that never runs ahead of the head.
+  const wake = counter.safeParse(current.workflow_wake_sequence).data;
+  if (wake === undefined || wake > head.sequence) return null;
   if (head.sequence !== head.workflow_sequence || !head.workflow_token || !head.workflow_lineage
       || head.plan_id !== plan.path.planId || head.scope_epoch !== binding.scopeEpoch
       || head.recovery_generation !== binding.generation || head.workflow_key !== workflowKey(environmentId, path)
@@ -101,7 +106,11 @@ export async function proveRenewalContinuity(sql: Sql, binding: RenewalBinding, 
     const cutoff = sequence - 1;
     const token = cutoff === 0 ? null : steps.get(cutoff)?.token;
     if (token === undefined || head.revision < n) return null;
-    const rebuilt = { ...current, revision: head.revision - n, sequence: cutoff, workflow_sequence: cutoff, workflow_token: token };
+    // At or below the cutoff the wake bookmark is the checkpointed one. Above it, only a post-cutoff renewal's own wake (every
+    // step above the cutoff is a proven renewal) can have moved it, from a value that was at most the cutoff: a resumable CP2
+    // head has woken the workflow through its last event. A bookmark that lagged at CP2 does not rebuild and fails closed.
+    const rebuilt = { ...current, revision: head.revision - n, sequence: cutoff, workflow_sequence: cutoff, workflow_token: token,
+      workflow_wake_sequence: Math.min(wake, cutoff) };
     if (goalHeadDigest(rebuilt) !== original) continue;
     return await onRootChains(sql, binding, edges) ? edges : null;
   }

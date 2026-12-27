@@ -103,6 +103,19 @@ export function launchPilotWrapper(verb: string, configPath: string, args: strin
   return exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configPath, ...args], options);
 }
 
+// #587: resume-probe exits 1 on `drift`, with the classification on stdout. Return that classification so the caller's
+// assertion fails on its status and reasons instead of a bare "Command failed".
+async function probeOutput(run: Promise<unknown>): Promise<unknown> {
+  try { return await run; } catch (error) {
+    const stdout = error instanceof Error && 'stdout' in error && typeof error.stdout === 'string' ? error.stdout : '';
+    let output: unknown;
+    try { output = JSON.parse(stdout); } catch { throw error; }
+    const drift = z.object({ probe: z.literal('resume-classification'), status: z.literal('drift') }).passthrough().safeParse(output);
+    if (!drift.success) throw error;
+    return drift.data;
+  }
+}
+
 export function assertBusyCriticRetries(retries: unknown[]) {
   for (const result of retries) {
     assert.ok(result instanceof Error, 'busy critic prepare unexpectedly succeeded');
@@ -1068,7 +1081,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
         await expire(roots.map(root => root.grantId));
         const probe = async () => z.object({ probe: z.literal('resume-classification'), status: z.string(), reasons: z.array(z.string()),
           checkpoint: z.string().nullable(), renewalSteps: z.number() }).passthrough()
-          .parse(await cli('resume-probe', ...args, ...saved, 'd1-resume-a'));
+          .parse(await probeOutput(cli('resume-probe', ...args, ...saved, 'd1-resume-a')));
         const expired = await probe();
         assert.deepEqual({ status: expired.status, checkpoint: expired.checkpoint, reasons: expired.reasons.toSorted() },
           { status: 'needs_renew', checkpoint: 'exact', reasons: ['renewal_expired:agent', 'renewal_expired:approval', 'renewal_expired:repository'] });
@@ -1456,8 +1469,9 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     if (expiredCheckpoint) await assert.rejects(resume(expiredCheckpoint, 'resume-without-approval'), /BLOCKED approve\/owner-review/u);
     if (expiredCheckpoint) {
       // #587: the read-only classification of the CP2 tuple while all three grants are expired.
-      const expired = z.object({ status: z.string(), reasons: z.array(z.string()), checkpoint: z.string() }).parse(await cli('resume-probe',
-        ...args, expiredCheckpoint.digest, String(expiredCheckpoint.projection.expectedGeneration), 'resume-a'));
+      const expired = z.object({ status: z.string(), reasons: z.array(z.string()), checkpoint: z.string().nullable() }).parse(
+        await probeOutput(cli('resume-probe', ...args, expiredCheckpoint.digest, String(expiredCheckpoint.projection.expectedGeneration),
+          'resume-a')));
       assert.deepEqual({ ...expired, reasons: expired.reasons.toSorted() }, { status: 'needs_renew', checkpoint: 'exact',
         reasons: ['renewal_expired:agent', 'renewal_expired:approval', 'renewal_expired:repository'] });
     }
@@ -1541,7 +1555,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
         planDigest: prepared.planDigest, approvalId, claimRequestId: requestId });
       const probe = async (command: string) => z.object({ probe: z.literal('resume-classification'), status: z.string(),
         reasons: z.array(z.string()), checkpoint: z.string().nullable(), renewalSteps: z.number() }).passthrough().parse(
-        await cli('resume-probe', ...args, saved.digest, String(saved.projection.expectedGeneration), command));
+        await probeOutput(cli('resume-probe', ...args, saved.digest, String(saved.projection.expectedGeneration), command)));
       assert.partialDeepStrictEqual(await probe('resume-a'), { status: 'ready', reasons: [], checkpoint: 'renewed', renewalSteps: 3 });
       const verify = async (result: unknown) => {
         const parsed = admittedSuccessorSchema.parse(result);

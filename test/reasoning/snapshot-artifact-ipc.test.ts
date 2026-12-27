@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { connect } from 'node:tls';
@@ -24,6 +25,8 @@ import { brokerFixtureCertificates } from '../integration/broker-ipc-fixture.ts'
 // a writer open, another peer, an intake or unknown ID, other key bytes or a changed binding is denied. Rotation keeps
 // every stored version opening. Driven over the raw wire so the RED run against the read-only reader fails at the reply.
 const readerUri = 'urn:gogo:broker';
+// The registry step (v2.brain_keys) is the PG case's subject; here a registration that always succeeds.
+const unregistered = () => Promise.resolve();
 const workerUri = 'urn:gogo:worker';
 const writerUri = 'urn:gogo:other-workload';
 const scope = { repository: 'gogo-labs/agentic', repositoryId: '1234567', installationId: '7654321', baseRef: 'main', paths: ['README.md'] };
@@ -58,10 +61,10 @@ void test('#574 I6 snapshot artifact keys: writer seals, worker opens, nothing e
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const certs = brokerFixtureCertificates(directory);
   const keys = { directory: join(directory, 'snapshot-keys'), prefix: 'telegram-snapshot' };
-  assert.equal(await provisionKeyring(keys), 'telegram-snapshot-v1');
+  assert.equal(await provisionKeyring(keys, unregistered), 'telegram-snapshot-v1');
   const firstBytes = readFileSync(join(keys.directory, 'telegram-snapshot-v1.key'));
   // Rerun: the same ID and bytes; custody 0700/0600.
-  assert.equal(await provisionKeyring(keys), 'telegram-snapshot-v1');
+  assert.equal(await provisionKeyring(keys, unregistered), 'telegram-snapshot-v1');
   assert.deepEqual(readFileSync(join(keys.directory, 'telegram-snapshot-v1.key')), firstBytes);
   assert.equal(statSync(keys.directory).mode & 0o777, 0o700);
   assert.equal(statSync(join(keys.directory, 'telegram-snapshot-v1.key')).mode & 0o777, 0o600);
@@ -104,7 +107,7 @@ void test('#574 I6 snapshot artifact keys: writer seals, worker opens, nothing e
   assert.equal((await worker(1, { ...scope, repository: 'x'.repeat(70 * 1024) })).status, 'denied');
 
   // Rotation: v2 becomes active; the reader restarts; v1 artifacts still open; new seals carry v2; v1 bytes unchanged.
-  assert.equal(await rotateKeyring(keys), 'telegram-snapshot-v2');
+  assert.equal(await rotateKeyring(keys, unregistered), 'telegram-snapshot-v2');
   await server.close();
   server = await start();
   assert.deepEqual(await writer(4), { status: 'ok', value: { keyId: 'telegram-snapshot-v2' } });
@@ -150,7 +153,7 @@ void test('#574 I6 snapshot artifact keys: writer seals, worker opens, nothing e
   const broken = { directory: join(directory, 'broken-keys'), prefix: 'telegram-snapshot' };
   mkdirSync(broken.directory, { mode: 0o700 });
   writeFileSync(join(broken.directory, 'active'), 'telegram-snapshot-v3\n', { mode: 0o600 });
-  await assert.rejects(provisionKeyring(broken), /artifact_keyring_inactive/u);
+  await assert.rejects(provisionKeyring(broken, unregistered), /artifact_keyring_inactive/u);
   // Without a keyring the reader stays read-only: seal, open and active are denied.
   const readOnly = await listenSnapshotReader({ ...certs.trust, ...certs.broker, workerUri, path: join(directory, 'ro.sock') }, scope,
     () => Promise.reject(new Error('no read')));
@@ -181,7 +184,7 @@ void test('#574 I6 a rotation between two file seals fails the snapshot attempt 
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const certs = brokerFixtureCertificates(directory);
   const keys = { directory: join(directory, 'snapshot-keys'), prefix: 'telegram-snapshot' };
-  await provisionKeyring(keys);
+  await provisionKeyring(keys, unregistered);
   const path = join(directory, 'rpc.sock');
   const reader = await listenSnapshotReader({ ...certs.trust, ...certs.broker, workerUri, writerUri, path }, scope,
     () => Promise.reject(new Error('no read')), { keyring: openKeyring(keys) });
@@ -206,7 +209,7 @@ void test('#574 I6 a rotation between two file seals fails the snapshot attempt 
     const run = chain.then(async () => {
       const sealed = await sealer.seal(keyId, plaintext, sealedBinding);
       sealedUnder.push(keyId);
-      if (rotateAfterFirst) { rotateAfterFirst = false; await rotateKeyring(keys); }
+      if (rotateAfterFirst) { rotateAfterFirst = false; await rotateKeyring(keys, unregistered); }
       return sealed;
     });
     chain = run.then(() => undefined, () => undefined);
@@ -219,4 +222,53 @@ void test('#574 I6 a rotation between two file seals fails the snapshot attempt 
   // The retry pins v2 once; both seals succeed and only then the provisioning transaction is reached.
   await assert.rejects(write(attempt, claims, target, read), /pool touched/u);
   assert.deepEqual([pins, sealedUnder, touched], [2, ['telegram-snapshot-v1', 'telegram-snapshot-v2', 'telegram-snapshot-v2'], 1]);
+});
+
+// tgp1b-brainkey-decision.md (RED 3, keyring side): stage + sync, register, then activate. A registration that fails
+// (crash before the DB commit) or a crash after the commit but before the switch leaves the old active ID usable, and the
+// retry resumes the same staged bytes; registration is never skipped and the pointer never moves first.
+void test('#574 I6 keyring registers a staged version before activation and resumes it after a crash', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'tgp-i6-keyring-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const keys = { directory: join(directory, 'snapshot-keys'), prefix: 'telegram-snapshot' };
+  const calls: string[] = [];
+  const keyring = openKeyring(keys);
+  const failing = (keyId: string) => { calls.push(keyId); return Promise.reject(new Error('registry down')); };
+  // First install, the registry commit fails: nothing active, v1 staged; the retry registers and activates the same bytes.
+  await assert.rejects(provisionKeyring(keys, failing), /registry down/u);
+  await assert.rejects(keyring.activeId(), /artifact_keyring_inactive/u);
+  const v1 = readFileSync(join(keys.directory, 'telegram-snapshot-v1.key'));
+  // Registered while nothing is active yet: the pointer moves only after the registration resolves.
+  const seen = async (keyId: string) => { calls.push(keyId); await assert.rejects(keyring.activeId(), /artifact_keyring_inactive/u); };
+  assert.equal(await provisionKeyring(keys, seen), 'telegram-snapshot-v1');
+  assert.deepEqual(readFileSync(join(keys.directory, 'telegram-snapshot-v1.key')), v1);
+  // A rerun once active registers nothing and changes no bytes.
+  assert.equal(await provisionKeyring(keys, failing), 'telegram-snapshot-v1');
+  assert.deepEqual(calls, ['telegram-snapshot-v1', 'telegram-snapshot-v1']);
+  // Rotation, registry commit fails: v1 stays active and opens; v2 is staged.
+  await assert.rejects(rotateKeyring(keys, failing), /registry down/u);
+  assert.equal(await keyring.activeId(), 'telegram-snapshot-v1');
+  const v2 = readFileSync(join(keys.directory, 'telegram-snapshot-v2.key'));
+  // Committed but crashed before the switch (the register resolves, then the process dies): modelled by a register that
+  // records the ID and observes that `active` has not moved yet, then throws as the crash.
+  const committedThenCrash = async (keyId: string) => {
+    calls.push(keyId);
+    assert.equal(await keyring.activeId(), 'telegram-snapshot-v1');
+    throw new Error('crash after commit');
+  };
+  await assert.rejects(rotateKeyring(keys, committedThenCrash), /crash after commit/u);
+  assert.equal(await keyring.activeId(), 'telegram-snapshot-v1');
+  assert.deepEqual(readFileSync(join(keys.directory, 'telegram-snapshot-v2.key')), v2);
+  // The retry resumes v2 (same bytes, registered again idempotently), then activates it; no v3 was staged.
+  const order: string[] = [];
+  assert.equal(await rotateKeyring(keys, async keyId => { order.push(`register ${keyId} active=${await keyring.activeId()}`); }),
+    'telegram-snapshot-v2');
+  assert.deepEqual(order, ['register telegram-snapshot-v2 active=telegram-snapshot-v1']);
+  assert.deepEqual(readFileSync(join(keys.directory, 'telegram-snapshot-v2.key')), v2);
+  assert.equal((await keyring.unwrap('telegram-snapshot-v3')), undefined);
+  assert.deepEqual(Buffer.from((await keyring.unwrap('telegram-snapshot-v1'))!), v1);
+  // A gap (a version two ahead of the active one) is a recovery stop.
+  writeFileSync(join(keys.directory, 'telegram-snapshot-v4.key'), randomBytes(32), { mode: 0o600 });
+  await assert.rejects(rotateKeyring(keys, unregistered), /artifact_keyring_recovery_required/u);
+  assert.equal(await keyring.activeId(), 'telegram-snapshot-v2');
 });

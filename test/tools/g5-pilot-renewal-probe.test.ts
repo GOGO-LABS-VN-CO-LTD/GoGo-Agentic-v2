@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import childProcess, { execFileSync } from 'node:child_process';
+import type { ExecFileSyncOptions } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import os, { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { Connection } from '@temporalio/client';
 import { canonicalDigest, canonicalize, planBytes, planDigest } from '../../src/contracts/digests.ts';
@@ -122,6 +123,38 @@ void test('#584 F-04 renew-probe CLI: canonical stdout, release, exit 0/1, and o
   assert.equal(failed.exitCode, 1);
   assert.equal(failed.stdout, '');
   assert.equal(failed.stderr, 'BLOCKED renewal_authority_unavailable\n');
+});
+
+// #587: the admission ITs present the runtime account (gogo-runtime) to the test CLI, and a TA guest's checkout is owned by
+// the supervisor. The probe's release stamp still reads it (safe.directory for the fixture checkout only) and keeps the
+// production clean-tree check; without the test pin (production) the same ownership is refused.
+void test('#587 probe release stamp under the runtime account on a supervisor-owned checkout', async t => {
+  const pilot = fixture(t, 'ordered');
+  const release = execFileSync('/usr/bin/git', ['rev-parse', '--verify', 'HEAD'], { encoding: 'utf8' }).trim();
+  const git = execFileSync;
+  const account = os.userInfo();
+  t.mock.method(os, 'userInfo', () => ({ ...account, username: 'gogo-runtime' }));
+  // Exercise Git's ownership check on this checkout (the release root) even when the developer owns it.
+  const root = await realpath(process.cwd());
+  t.mock.method(childProcess, 'execFileSync', (file: string, args: string[], options: ExecFileSyncOptions = {}) =>
+    git(file, args, options.cwd !== undefined && resolve(String(options.cwd)) === root ? { ...options, env: { ...options.env,
+      GIT_TEST_ASSUME_DIFFERENT_OWNER: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } } : options));
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.equal(os.userInfo().username, 'gogo-runtime');
+  assert.throws(() => childProcess.execFileSync('/usr/bin/git', ['rev-parse', '--verify', 'HEAD'], { cwd: root, stdio: 'ignore' }),
+    'control: the owner check refuses the checkout without safe.directory');
+  // The runtime account keeps the clean-tree check: a developer tree with tracked edits is refused instead (CI and TA
+  // checkouts are clean).
+  const dirty = git('/usr/bin/git', ['-c', 'safe.directory=' + root, 'status', '--porcelain', '--untracked-files=no'],
+    { cwd: root, encoding: 'utf8' }).trim() !== '';
+  const ok = await pilot.probeCli({ resolve: resolvePinned, gate: closedGate });
+  if (dirty) {
+    assert.deepEqual([ok.exitCode, ok.stdout, ok.stderr], [1, '', 'BLOCKED transition_release\n']);
+    return;
+  }
+  assert.equal(ok.exitCode, 0, ok.stderr);
+  assert.partialDeepStrictEqual(JSON.parse(ok.stdout), { probe: 'renewal-resolver', status: 'ok', release });
 });
 
 void test('#584 F-01 read-only broker and principal modes: no gate lock, binding checked, default path unchanged', async () => {

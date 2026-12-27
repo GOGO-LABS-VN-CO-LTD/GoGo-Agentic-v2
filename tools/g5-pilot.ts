@@ -700,13 +700,14 @@ export function pilotDispatchPools(open: (dsn: string, max: number) => Connectio
   };
 }
 
-function pilotReleaseSha(productionUser: boolean) {
+function pilotReleaseSha(productionUser: boolean, fixtureCheckout = false) {
   return check('transition_release', () => {
     const cwd = fileURLToPath(new URL('..', import.meta.url));
     const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))),
       GIT_OPTIONAL_LOCKS: '0' };
-    // TA mounts the measured checkout read-only under supervisor ownership.
-    const fixtureOptions = !productionUser
+    // TA mounts the measured checkout read-only under supervisor ownership. A fixture run (the test CLI's inventory pin)
+    // may present the runtime account and still read that checkout; the clean-tree check below stays on for it.
+    const fixtureOptions = !productionUser || fixtureCheckout
       ? ['-c', 'safe.directory=' + resolve(cwd)] : [];
     const git = (...parameters: string[]) => execFileSync('/usr/bin/git', [...fixtureOptions, ...parameters], {
       cwd, env, encoding: 'utf8', timeout: 3_000, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
@@ -1084,7 +1085,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string,
         // The probe names the release whose resolver it ran; the record stays canonical (sorted keys).
         const record = await runPilotDispatch(config, host, [command, ...args.slice(2)]);
         return z.record(z.string(), z.json()).parse(JSON.parse(canonicalize(1, { ...record,
-          release: await pilotReleaseSha(productionUser) })));
+          release: await pilotReleaseSha(productionUser, testInventoryPinPath !== undefined) })));
       }
       return await runPilotDispatch(config, host, [command, ...args.slice(2)]);
     }

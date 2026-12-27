@@ -184,9 +184,10 @@
             ok 8 - F-04 PG handoff deadline is the shorter ticket or JWT expiry
             ok 9 - F-07 two dispatch checkouts cannot starve the reserved claim connection
             ok 10 - F-08 expired PG ticket reports timeout and produces zero native logins
-            ok 11 - F-06 lost COMMIT ACK never returns material or sends a second time
-            ok 12 - D2b-2 replicas share one PG slot before claiming handles
-            ok 13 - D2b-2 lost PREPARE ACK releases its PG slot exactly once after recovery
+            ok 11 - B1 receiver authority reserves once, then A, C and a timely E receipt land once each
+            ok 12 - F-06 lost COMMIT ACK never returns material or sends a second time
+            ok 13 - D2b-2 replicas share one PG slot before claiming handles
+            ok 14 - D2b-2 lost PREPARE ACK releases its PG slot exactly once after recovery
                 ok 1 - commit
                 ok 2 - prepare-ack-lost
                 ok 3 - caller-abort
@@ -194,9 +195,9 @@
                 ok 5 - dispatch-arm-before-ack
                 ok 6 - dispatch-missing-sender-fence
                 ok 7 - dispatch-resolve-on-caller-signal
-            ok 14 - D2b-2 PG17 prepared fence survives backend kill and resolves on the ingress login
-            ok 15 - F-06 restore fences all four old phases and accepts a new invocation
-            ok 16 - F-06 credential A revoked after login before issue, B gets a fresh ticket
+            ok 15 - D2b-2 PG17 prepared fence survives backend kill and resolves on the ingress login
+            ok 16 - F-06 restore fences all four old phases and accepts a new invocation
+            ok 17 - F-06 credential A revoked after login before issue, B gets a fresh ticket
         ok 18 - D2 receipt, inventory, live issuance, replay and role boundaries on PostgreSQL
     ok 54 - G4 PR-D D1 Brain provider registry
     ok 55 - D1 fresh/0032 upgrade share one schema digest; failed migration, concurrent retry and restart preserve history
@@ -222,6 +223,7 @@
             ok 20 - F-02 manifest drift checkpoint cannot fall back to a matching plan
             ok 21 - F-02 revoked Company grant denies a missing binding
             ok 22 - F-02 revoked Company grant denies an existing binding
+            ok 23 - F-02 assigned reader collects company evidence only with Goal-scope goal_read and artifact access
         ok 1 - F-02 Goal artifact proof precedence
     ok 56 - 0037 → 0039 preserves verified evidence of pre-existing approved Goals
     ok 57 - \#270 Goal executable commits, reads and approves through PostgreSQL

@@ -22,7 +22,10 @@ RUN set -eu; \
     if [ "$present" -eq 4 ]; then cd "$mirror" && git apply --verbose -p1 /opt/gogo-f05/retrieval.patch; \
     elif [ "$present" -ne 0 ]; then echo "F05: partial mirror copy" >&2; exit 1; fi
 COPY --chown=root:root --chmod=0444 gate.py recorder.py verify_token.py routes.py /app/gogo_f05/
-RUN set -eu; : > /app/gogo_f05/__init__.py; chmod 0444 /app/gogo_f05/__init__.py; \
+# BuildKit 0.21+ (Docker 29 in the admission guest; not 28.0.4 on GitHub-hosted runners) applies COPY --chmod to the
+# destination directory too (moby/buildkit#5943), so both directories above can arrive 0444: root imports through
+# them, the image user cannot. The directories are set here, after their last COPY; the files stay 0444.
+RUN set -eu; chmod 0755 /opt/gogo-f05 /app/gogo_f05; : > /app/gogo_f05/__init__.py; chmod 0444 /app/gogo_f05/__init__.py; \
     python -I -B /opt/gogo-f05/verify_entrypoints.py patched /opt/gogo-f05/entrypoints.json /app; \
     python -B /opt/gogo-f05/verify_entrypoints.py imports /opt/gogo-f05/entrypoints.json; \
     cp /opt/gogo-f05/token-vectors.json /opt/gogo-f05/verify_token_test.py /app/gogo_f05/; \
@@ -35,6 +38,9 @@ RUN set -eu; : > /app/gogo_f05/__init__.py; chmod 0444 /app/gogo_f05/__init__.py
     python -B -c "import gogo_f05.gate, gogo_f05.recorder, cognee.modules.search.methods.search"
 USER cognee
 ENV PYTHONDONTWRITEBYTECODE=1
+# The runtime user, not root, imports the gate and reads its entry map: a directory it cannot traverse fails the build.
+RUN python -B -c "import gogo_f05.gate, gogo_f05.recorder; open('/opt/gogo-f05/entrypoints.json', 'rb').close(); \
+    print('F05 runtime user: gate imports ok')"
 # The gate is the only server. The upstream HTTP healthcheck has no plain-HTTP listener to reach any more.
 HEALTHCHECK NONE
 ENTRYPOINT ["python", "-c", "import sys; from gogo_f05.gate import main; sys.exit(main())"]
@@ -45,6 +51,9 @@ RUN set -eu; groupadd --system --gid 1000 cognee; groupadd --system --gid 2000 f
     useradd --system --uid 2000 --gid f05 --groups cognee --no-create-home --shell /usr/sbin/nologin f05; \
     install -d -o 2000 -g 1000 -m 0750 /run/f05; install -d -o 2000 -g 2000 -m 0750 /var/log/f05
 COPY --chown=root:root --chmod=0444 collector.py /opt/gogo-f05/collector.py
+# Same BuildKit behaviour: the COPY above creates /opt/gogo-f05 with the file's mode.
+RUN chmod 0755 /opt/gogo-f05
 USER 2000:1000
 ENV PYTHONDONTWRITEBYTECODE=1
+RUN python -I -c "open('/opt/gogo-f05/collector.py', 'rb').close(); print('F05 runtime user: collector readable ok')"
 ENTRYPOINT ["python", "-I", "/opt/gogo-f05/collector.py"]

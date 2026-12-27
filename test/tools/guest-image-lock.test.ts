@@ -442,7 +442,7 @@ void test('#580 the F-05 Dockerfile bases and compose images are digest pins rea
     ['remote frontend, spaced', `#  SYNTAX = docker/dockerfile:1\n${f05Dockerfile}`, /names a remote Dockerfile frontend/],
     ['tag-only base', f05Dockerfile.replace(cognee, 'FROM cognee/cognee:1.6.10 AS gate'), /:8 is not FROM <repo>:<tag>@sha256:<digest>/],
     ['digest-only base', f05Dockerfile.replace(cognee, 'FROM cognee/cognee@sha256:' + 'b'.repeat(64) + ' AS gate'), /:8 is not FROM/],
-    ['stage base', f05Dockerfile.replace(/^FROM python:\S+ AS collector$/m, 'FROM gate AS collector'), /:43 is not FROM/],
+    ['stage base', f05Dockerfile.replace(/^FROM python:\S+ AS collector$/m, 'FROM gate AS collector'), /:49 is not FROM/],
     ['platform flag', f05Dockerfile.replace(cognee, `FROM --platform=linux/amd64 ${cognee.slice(5)}`), /:8 is not FROM/],
     ['continued FROM', f05Dockerfile.replace(cognee, `FROM \\\n  ${cognee.slice(5)}`), /:8 continues a FROM line/],
     ['lowercase from', f05Dockerfile.replace(cognee, cognee.replace('FROM', 'from')), /:8 is not FROM/],

@@ -38,7 +38,8 @@ case "$1 $2" in
   'buildx build')
     while (( $# )); do if [[ $1 == --iidfile ]]; then printf 'sha256:%064d\\n' 1 > "$2"; fi; shift; done
     printf '%s\\n' 'F05 entrypoints: pristine ok' 'F05 entrypoints: patched ok' 'F05 entrypoints: imports ok' \\
-      'F05 routes: ok' 'F05 recorder: correlation ok' 'F05 gate: E evidence and bearer binding ok' ;;
+      'F05 routes: ok' 'F05 recorder: correlation ok' 'F05 gate: E evidence and bearer binding ok' \\
+      'F05 runtime user: gate imports ok' 'F05 runtime user: collector readable ok' ;;
   'compose '*)
     if [[ " $* " == *' down '* && \${F05_STUB_DOWN_FAIL:-} == 1 ]]; then echo 'Error: network in use' >&2; exit 1; fi
     if [[ -n \${F05_STUB_SERVICE_LOGS:-} ]]; then
@@ -356,4 +357,55 @@ void test('#576 diagnose is best effort: a failing engine still exits 0 with wha
   assert.equal(result.status, 0, result.output);
   assert.match(result.output, /^F05 diag: --- compose ps --all ---$/m);
   assert.match(result.output, /^F05 diag: cognee-gate: no container$/m);
+});
+
+// #576: BuildKit 0.21+ (moby/buildkit#5943) gives a directory that COPY --chmod writes into the copied files' mode. The
+// admission guest's Docker 29 does; GitHub-hosted Docker 28.0.4 does not. Model that per stage: every directory a COPY
+// --chmod lands in takes its mode, a RUN `chmod <mode> <dir>...` sets it, and the stage's runtime USER must be able to
+// traverse every such directory. Each stage also proves it as that user, and the build requires both proofs.
+function copyChmodDirectories(dockerfile: string) {
+  const stages: { name: string; user: string; modes: Map<string, number>; userChecked: boolean }[] = [];
+  const logical = dockerfile.replace(/\\\n/g, ' ').split('\n');
+  for (const line of logical) {
+    const from = /^FROM \S+ AS (\S+)$/.exec(line);
+    if (from) { stages.push({ name: from[1]!, user: 'root', modes: new Map(), userChecked: false }); continue; }
+    const stage = stages.at(-1);
+    if (!stage) continue;
+    const copy = /^COPY (.*)$/.exec(line);
+    if (copy) {
+      const words = copy[1]!.trim().split(/\s+/);
+      const chmod = words.find(word => word.startsWith('--chmod='));
+      const dest = words.at(-1)!;
+      if (chmod) stage.modes.set(dest.endsWith('/') ? dest.slice(0, -1) : dest.slice(0, dest.lastIndexOf('/')), Number.parseInt(chmod.slice(8), 8));
+      continue;
+    }
+    const user = /^USER (\S+)$/.exec(line);
+    if (user) { stage.user = user[1]!; continue; }
+    if (/^RUN /.test(line)) {
+      for (const match of line.matchAll(/chmod (0[0-7]{3}) ((?:\/\S+ ?)+)/g)) {
+        for (const dir of match[2]!.trim().split(' ')) if (stage.modes.has(dir.replace(/;$/, ''))) stage.modes.set(dir.replace(/;$/, ''), Number.parseInt(match[1]!, 8));
+      }
+      if (stage.user !== 'root' && /F05 runtime user: /.test(line)) stage.userChecked = true;
+    }
+  }
+  return stages;
+}
+
+void test('#576 every directory a COPY --chmod writes into stays traversable by the stage\'s runtime user, and the build proves it', () => {
+  const dockerfile = readFileSync(join(root, 'deploy/cognee/f05/Dockerfile'), 'utf8');
+  const stages = copyChmodDirectories(dockerfile);
+  assert.deepEqual(stages.map(stage => stage.name), ['gate', 'collector']);
+  for (const stage of stages) {
+    assert.notEqual(stage.user, 'root', stage.name);
+    assert.ok(stage.modes.size > 0, stage.name);
+    for (const [dir, mode] of stage.modes) {
+      assert.equal(mode & 0o005, 0o005, `${stage.name}: ${dir} ends ${mode.toString(8)} for ${stage.user} under BuildKit 0.21+`);
+    }
+    assert.ok(stage.userChecked, `${stage.name}: no RUN as ${stage.user} proves runtime access`);
+  }
+  const oracle = readFileSync(join(root, 'deploy/cognee/f05/run-oracle.sh'), 'utf8');
+  for (const marker of ['F05 runtime user: gate imports ok', 'F05 runtime user: collector readable ok']) {
+    assert.ok(dockerfile.includes(`print('${marker}')`), marker);
+    assert.ok(oracle.includes(`grep -Fq '${marker}' "$log"`), marker);
+  }
 });

@@ -192,7 +192,6 @@ async function recordHandoff(ports: ClaimedStepPorts, rebuilt: ClaimedRebuilt, s
     if (recorded.kind === 'parked') return recorded;
     return undefined;
   } catch (error) {
-    if (conflict(error)) return { kind: 'parked', code: 'claimed_handoff_conflict' };
     throw error;
   }
 }

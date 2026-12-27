@@ -1259,6 +1259,17 @@ void test('PostgreSQL + pgvector persistence and restore', {
         owner: contexts.gogo });
     });
 
+  // TGP-P1b I6c-2 claimed critique schedule (#574, tgp1b-i6c2-schedule.md §1, 0132): derived and attested by the attester core.
+  await t.test('#574 TGP-P1b I6c-2 the attester derives and attests the claimed critique schedule from durable metadata',
+    { timeout: 90_000 }, async suite => {
+      const name = 'v2_telegram_i6c2_schedule';
+      const { db, caseJournal } = await telegramDatabase(suite, name);
+      const attester = pool(name, 'critique_attester');
+      suite.after(() => close(attester).then(() => undefined));
+      const { telegramClaimedScheduleCase } = await import('./telegram-claimed-schedule.ts');
+      await telegramClaimedScheduleCase(suite, { admin: db.admin, app: db.app, attester, journal: caseJournal, owner: contexts.gogo });
+    });
+
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
     const binding = (activityId: string, attempt = 1) => Object.freeze({
       temporal: Object.freeze({ workflowId: 'goal-' + 'f'.repeat(64), runId: 'run-s10', activityId, attempt }),

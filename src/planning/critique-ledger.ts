@@ -139,66 +139,93 @@ export class PostgresCritiqueLedger implements CritiqueLedger {
     const entry = Entry.parse(entryInput);
     const attestation = critiqueAttestation(context, plan, entry, proof);
     if (!this.attest || !attestation) return Promise.reject(new Error('critique_writer_required'));
+    return this.attest.run(context, { purpose: 'command', action: 'read' }, sql => this.#write(sql, context, plan, entry, attestation));
+  }
+
+  /**
+   * TGP-P1b I6c-2 (tgp1b-i6c2-schedule.md §1): the attester derives the entry on the attested transaction itself, so the
+   * facts it authorized (fences, grants, metadata) are held until the attested write commits. `derive` returns the plan,
+   * the entry and the in-process proof minted for exactly them; the same checks as `append` then apply. `recheck`, when
+   * given, re-reads the authorized facts in a fresh statement immediately before the write (READ COMMITTED: a revoke,
+   * expiry or tombstone committed since the derivation is seen there and denies).
+   */
+  attestDerived(context: TenantContext, derive: (sql: Sql) => Promise<{ plan: PlanVersion; entry: CritiqueEntry; proof: object;
+    recheck?: (() => Promise<void>) | undefined }>) {
+    if (!this.attest) return Promise.reject(new Error('critique_writer_required'));
+    return this.attest.run(context, { purpose: 'command', action: 'read' }, async sql => {
+      const derived = await derive(sql);
+      const plan = PlanVersionSchema.parse(derived.plan);
+      const entry = Entry.parse(derived.entry);
+      const attestation = critiqueAttestation(context, derived.plan, derived.entry, derived.proof);
+      if (!attestation || planDigest(plan) !== planDigest(derived.plan) || canonicalDigest(entry) !== canonicalDigest(derived.entry)) {
+        return deny('critique_writer_required');
+      }
+      await derived.recheck?.();
+      await this.#write(sql, context, plan, entry, attestation);
+      return { plan, entry, entryId: critiqueEntryKey(entry), entryDigest: canonicalDigest(entry) };
+    });
+  }
+
+  async #write(sql: Sql, context: TenantContext, plan: PlanVersion, entry: CritiqueEntry,
+    attestation: NonNullable<ReturnType<typeof critiqueAttestation>>) {
     const { path } = plan;
     const keys = [scopeKey(path.scope), path.goalId, path.planId, planDigest(plan), critiqueEntryKey(entry)];
-    return this.attest.run(context, { purpose: 'command', action: 'read' }, async sql => {
-      const head = (await sql.query('SELECT plan_id FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE',
-        keys.slice(0, 2))).rows[0];
-      if (!head) return deny('goal_unavailable');
-      if (entry.kind === 'verdict' && (context.channel !== 'worker' || !sameSubject(context.principal.subject, entry.critique.reviewer)
-          || !samePlan(path, entry.critique.path) || entry.critique.planDigest !== keys[3]
-          || canonicalDigest(providerVerifiedModel(entry.usage)) !== canonicalDigest(entry.critique.servedModel))) {
-        return deny('critique_attestation_binding_mismatch');
-      }
-      if ('actor' in entry && !sameSubject(entry.actor, context.principal.subject)) return deny('critique_attestation_binding_mismatch');
-      if (entry.kind === 'owner_verified' || entry.kind === 'owner_debt' || entry.kind === 'owner_fix') {
-        const owner = (await sql.query('SELECT owner_id,owner_actor FROM v2.goals WHERE (scope_id,goal_id)=($1,$2)', keys.slice(0, 2))).rows[0];
-        if (context.channel === 'worker' || context.principal.role !== 'owner' || entry.actor.actorId !== owner?.owner_actor
-            || entry.actor.principalId !== owner?.owner_id) return deny('current_owner_required');
-        await assertControlGrant(sql, attestation.grant, { path: plan.path, taskId: null });
-      }
-      const saved = await sql.query(`SELECT body FROM v2.plan_critique_entries
-        WHERE (scope_id,goal_id,plan_id,plan_digest,entry_id)=($1,$2,$3,$4,$5) AND attested`, keys);
-      if (saved.rows[0]) {
-        if (canonicalDigest(saved.rows[0].body) !== canonicalDigest(entry)) return deny('critique_entry_conflict');
-        return;
-      }
-      if (entry.kind === 'schedule') {
-        const latest = await latestDraft(sql, plan);
-        if (latest && canonicalDigest(latest) !== canonicalDigest(plan.planning.parent)) return deny('critique_predecessor_required');
-        if (!latest && plan.planning.parent && head.plan_id !== plan.planning.parent.planId) return deny('critique_predecessor_required');
-      } else {
-        const state = critiqueState(plan, await history(sql, plan));
-        if (!state.schedule) return deny('critique_schedule_required');
-        if ('actor' in entry) {
-          const finding = state.open.find(item => item.findingId === entry.findingId) ?? deny('open_critique_objection_required');
-          const choice = state.ownerChoices.get(entry.findingId);
-          if (entry.kind === 'verified' && !sameSubject(finding.objector, entry.actor)) return deny('objector_verification_required');
-          if (entry.kind === 'owner_debt' || entry.kind === 'owner_fix' || entry.kind === 'debt_confirmed') {
-            if (finding.severity !== 'P2') return deny('invalid_severity_disposition');
-          }
-          if ((entry.kind === 'owner_debt' || entry.kind === 'owner_fix') && choice) return deny('owner_choice_already_recorded');
-          if (entry.kind === 'debt_confirmed' && (choice?.kind !== 'owner_debt' || choice.decisionId !== entry.decisionId)) {
-            return deny('owner_debt_decision_required');
-          }
-          if (finding.severity === 'P2' && (entry.kind === 'verified' || entry.kind === 'owner_verified') && choice?.kind !== 'owner_fix') {
-            return deny('owner_fix_decision_required');
-          }
+    const head = (await sql.query('SELECT plan_id FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE',
+      keys.slice(0, 2))).rows[0];
+    if (!head) return deny('goal_unavailable');
+    if (entry.kind === 'verdict' && (context.channel !== 'worker' || !sameSubject(context.principal.subject, entry.critique.reviewer)
+        || !samePlan(path, entry.critique.path) || entry.critique.planDigest !== keys[3]
+        || canonicalDigest(providerVerifiedModel(entry.usage)) !== canonicalDigest(entry.critique.servedModel))) {
+      return deny('critique_attestation_binding_mismatch');
+    }
+    if ('actor' in entry && !sameSubject(entry.actor, context.principal.subject)) return deny('critique_attestation_binding_mismatch');
+    if (entry.kind === 'owner_verified' || entry.kind === 'owner_debt' || entry.kind === 'owner_fix') {
+      const owner = (await sql.query('SELECT owner_id,owner_actor FROM v2.goals WHERE (scope_id,goal_id)=($1,$2)', keys.slice(0, 2))).rows[0];
+      if (context.channel === 'worker' || context.principal.role !== 'owner' || entry.actor.actorId !== owner?.owner_actor
+          || entry.actor.principalId !== owner?.owner_id) return deny('current_owner_required');
+      await assertControlGrant(sql, attestation.grant, { path: plan.path, taskId: null });
+    }
+    const saved = await sql.query(`SELECT body FROM v2.plan_critique_entries
+      WHERE (scope_id,goal_id,plan_id,plan_digest,entry_id)=($1,$2,$3,$4,$5) AND attested`, keys);
+    if (saved.rows[0]) {
+      if (canonicalDigest(saved.rows[0].body) !== canonicalDigest(entry)) return deny('critique_entry_conflict');
+      return;
+    }
+    if (entry.kind === 'schedule') {
+      const latest = await latestDraft(sql, plan);
+      if (latest && canonicalDigest(latest) !== canonicalDigest(plan.planning.parent)) return deny('critique_predecessor_required');
+      if (!latest && plan.planning.parent && head.plan_id !== plan.planning.parent.planId) return deny('critique_predecessor_required');
+    } else {
+      const state = critiqueState(plan, await history(sql, plan));
+      if (!state.schedule) return deny('critique_schedule_required');
+      if ('actor' in entry) {
+        const finding = state.open.find(item => item.findingId === entry.findingId) ?? deny('open_critique_objection_required');
+        const choice = state.ownerChoices.get(entry.findingId);
+        if (entry.kind === 'verified' && !sameSubject(finding.objector, entry.actor)) return deny('objector_verification_required');
+        if (entry.kind === 'owner_debt' || entry.kind === 'owner_fix' || entry.kind === 'debt_confirmed') {
+          if (finding.severity !== 'P2') return deny('invalid_severity_disposition');
+        }
+        if ((entry.kind === 'owner_debt' || entry.kind === 'owner_fix') && choice) return deny('owner_choice_already_recorded');
+        if (entry.kind === 'debt_confirmed' && (choice?.kind !== 'owner_debt' || choice.decisionId !== entry.decisionId)) {
+          return deny('owner_debt_decision_required');
+        }
+        if (finding.severity === 'P2' && (entry.kind === 'verified' || entry.kind === 'owner_verified') && choice?.kind !== 'owner_fix') {
+          return deny('owner_fix_decision_required');
         }
       }
-      const grant = attestation.grant && {
-        scope: scopeKey(attestation.grant.capability.resource.scope), grantId: attestation.grant.grantId,
-        revision: attestation.grant.revision, revokeEpoch: attestation.grant.revokeEpoch,
-        actorId: attestation.grant.grantee.actorId, principalId: attestation.grant.grantee.principalId,
-        resourceKind: attestation.grant.capability.resource.kind, resourceId: attestation.grant.capability.resource.resourceId,
-        action: attestation.grant.capability.action, purpose: attestation.grant.capability.purpose,
-        capabilityId: attestation.grant.capability.capabilityId, policyVersion: attestation.grant.policyVersion,
-      };
-      await sql.query(this.writer === 'v2_critique_writer' ? 'SET LOCAL ROLE v2_critique_writer' : 'SET LOCAL ROLE v2_runtime_admin');
-      await sql.query('SELECT v2.attest_plan_critique($1,$2,$3,$4,$5,$6,$7,$8,$9)', [...keys, entry,
-        entry.kind === 'schedule' ? plan : null, entry.kind === 'schedule' ? planBytes(plan) : null, grant ?? null]);
-      await sql.query('SET LOCAL ROLE v2_app');
-    });
+    }
+    const grant = attestation.grant && {
+      scope: scopeKey(attestation.grant.capability.resource.scope), grantId: attestation.grant.grantId,
+      revision: attestation.grant.revision, revokeEpoch: attestation.grant.revokeEpoch,
+      actorId: attestation.grant.grantee.actorId, principalId: attestation.grant.grantee.principalId,
+      resourceKind: attestation.grant.capability.resource.kind, resourceId: attestation.grant.capability.resource.resourceId,
+      action: attestation.grant.capability.action, purpose: attestation.grant.capability.purpose,
+      capabilityId: attestation.grant.capability.capabilityId, policyVersion: attestation.grant.policyVersion,
+    };
+    await sql.query(this.writer === 'v2_critique_writer' ? 'SET LOCAL ROLE v2_critique_writer' : 'SET LOCAL ROLE v2_runtime_admin');
+    await sql.query('SELECT v2.attest_plan_critique($1,$2,$3,$4,$5,$6,$7,$8,$9)', [...keys, entry,
+      entry.kind === 'schedule' ? plan : null, entry.kind === 'schedule' ? planBytes(plan) : null, grant ?? null]);
+    await sql.query('SET LOCAL ROLE v2_app');
   }
 }
 

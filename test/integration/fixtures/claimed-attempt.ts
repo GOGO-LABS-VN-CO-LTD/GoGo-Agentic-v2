@@ -38,6 +38,7 @@ import type { CritiqueAuthority } from '../../../src/planning/critique.ts';
 import type { PlanCandidate } from '../../../src/planning/candidates.ts';
 import { PostgresCritiqueLedger } from '../../../src/planning/critique-ledger.ts';
 import { ClaimedCritic, claimedCritiqueDispatch } from '../../../src/reasoning/claimed-critique.ts';
+import type { ClaimedCritiqueAttesterPort } from '../../../src/reasoning/claimed-critique.ts';
 import { runClaimedCritic } from '../../../src/reasoning/claimed-planning.ts';
 import { critiqueObservationTestRing, testCritiqueObservationOpener, testCritiqueObservationSealer } from '../../fixtures/critique-observation-double.ts';
 import { emptyGoalIntake } from '../../fixtures/goal-artifacts.ts';
@@ -181,13 +182,15 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
   const compose = (sealed: readonly string[], challenger: Pick<ContextCollector, 'use'>,
     beforePrepare: (turn: ClaimedTurn) => Promise<void> = () => Promise.resolve(),
     transport: (turn: ClaimedTurn, leaseId: string, prompt: string, signal: AbortSignal) => Promise<ClaimedDispatchOutcome> =
-    (bound, leaseId, text) => supervisor.dispatch(bound, leaseId, text)) => {
+    (bound, leaseId, text) => supervisor.dispatch(bound, leaseId, text),
+    // The worker's attester port (default: the attester core in process; a case may pass the socket client).
+    attesterPort: ClaimedCritiqueAttesterPort = attester) => {
     const dispatch = claimedCritiqueDispatch({ worker, sealed, reader: challenger, turn: criticTurn,
       prepare: async (turn, stop) => { await beforePrepare(turn); return turns.prepare(turn, stop); },
       critique: (turn, prompt, stop) => runClaimedCritic({ broker: workerBroker.transactions, policy, context: worker, planning, turn,
         turnDigest: canonicalDigest(turn), route: productionCriticRoute, leaseMs: CLAIMED_SYNTHESIS_LEASE_MS, signal: stop },
       { start: startClaimedPlanningTurn, store: criticStore(turn), dispatch: transport }, prompt) });
-    const claimed = new ClaimedCritic({ attester, ledger, dispatch });
+    const claimed = new ClaimedCritic({ attester: attesterPort, ledger, dispatch });
     const critic = { async review(context: TenantContext, candidate: PlanCandidate, critique: CritiqueAuthority, stop: AbortSignal) {
       const built = await claimedCritiqueRequests(context, attempt.goal, challenger, critique, claims, stop);
       if (built.kind !== 'ready') return built;

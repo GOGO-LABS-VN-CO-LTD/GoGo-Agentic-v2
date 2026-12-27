@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
+import { connect } from 'node:tls';
 import { z } from 'zod';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { ClaimedCritiqueAttester } from '../../src/planning/claimed-attester.ts';
@@ -23,6 +25,9 @@ import type { CritiqueRequest } from '../../src/planning/critique.ts';
 import { createPlannerDispatchClient } from '../../src/reasoning/planner-ipc-client.ts';
 import type { ClaimedAttempt } from './fixtures/claimed-attempt.ts';
 import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
+import { listenCritiqueAttester } from '../../deploy/g5/host/g5-critique-attester.ts';
+import { createCritiqueAttesterClient } from '../../src/reasoning/critique-attester-client.ts';
+import { frame, frameBody, readFrame, socketCall, statusCodes } from '../../src/brain/broker-ipc-wire.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { claimedCriticHarness } from './fixtures/claimed-attempt.ts';
 import { critiqueObservationTestRing, testCritiqueObservationOpener, testCritiqueObservationSealer } from '../fixtures/critique-observation-double.ts';
@@ -102,16 +107,52 @@ export async function telegramCritiqueAttesterCase(t: TestContext, db: CaseDb) {
   }));
   const asWorker = (statement: string, values: unknown[]) => claimed.workerBroker.transactions.run(claimed.worker,
     { purpose: 'reason', action: 'read' }, sql => sql.query(statement, values));
+  // TGP-P1b I6c slice 3 (tgp1b-i6c-design.md §1): the attester service on its real socket, running the attester core on
+  // its own login for its one commissioned worker; the worker's client sends lookup keys only. Every verdict row below
+  // goes through it, except the rotated-keyring row (a second core). `loseAck` names a slot: its verdict commits, then the
+  // service drops the answer once.
+  const socketDirectory = mkdtempSync('/tmp/v2-attester-');
+  t.after(() => rmSync(socketDirectory, { recursive: true, force: true }));
+  const certs = brokerFixtureCertificates(socketDirectory);
+  const socketPath = join(socketDirectory, 'rpc.sock');
+  let loseAck: string | undefined;
+  const service = await listenCritiqueAttester({ ...certs.trust, ...certs.broker, workerUri: 'urn:gogo:worker', path: socketPath },
+    () => Promise.resolve(claimed.worker), { schedule: (context, attempt) => attester.schedule(context, attempt),
+      async verdict(context, attempt, slot, request) {
+        const answered = await attester.verdict(context, attempt, slot, request);
+        if (loseAck === slot) { loseAck = undefined; throw new Error('attester_ack_lost'); }
+        return answered;
+      } });
+  t.after(() => service.close());
+  const attesterPin = { ...certs.trust, ...certs.worker, attesterUri: 'urn:gogo:broker', path: socketPath };
+  const socketAttester = createCritiqueAttesterClient(attesterPin, claimed.worker);
+  const entries = async () => z.coerce.number().parse((await withConnection(db.admin, sql => sql.query(`SELECT count(*) AS n
+    FROM v2.plan_critique_entries WHERE scope_id = $1 AND goal_id = $2`, [scope, claimed.goal.goalId]))).rows[0]?.n);
+  // A raw frame from the worker's identity, as the service reads it.
+  const rawFrame = async (body: string) => {
+    const socket = connect({ ca: certs.trust.ca, cert: certs.worker.cert, key: certs.worker.key, path: socketPath, rejectUnauthorized: true,
+      minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', checkServerIdentity: () => undefined });
+    try {
+      const call = socketCall(socket, AbortSignal.timeout(10_000));
+      await once(socket, 'secureConnect');
+      const request = frame(1 + Buffer.byteLength(body));
+      frameBody(request)[0] = 1;
+      frameBody(request).write(body, 1, 'utf8');
+      const response = readFrame(socket, call, 1, 1024);
+      socket.write(request);
+      return statusCodes[(await response)[0]!];
+    } finally { socket.destroy(); }
+  };
   // The worker login: the attester's envelope readback and the supervisor's envelope writer are refused.
   await assert.rejects(asWorker('SELECT v2.telegram_planning_critic_observation($1)', [firstTurn.turnId]),
     (error: unknown) => sqlState(error) === '42501' && error instanceof Error && error.message === 'telegram_planning_critic_observation_attester_only');
   await assert.rejects(login(db.app, [], sql => sql.query(`SELECT v2.record_telegram_planning_cli_observation($1, $2, '{}'::jsonb, '{}'::jsonb)`,
     [firstTurn.turnId, '00000000-0000-4000-8000-000000000001'])), state('42501'));
   // A verdict before the schedule (tgp1b-i6c2-schedule.md): parked, nothing written.
-  parked(await attester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), /^critique_schedule_required$/u);
+  parked(await socketAttester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), /^critique_schedule_required$/u);
   // The first slot runs to `observed` (status only); the attester then writes the schedule.
   assert.deepEqual(await compose(ready.requestDigests, ready.challenger).dispatch.run(claimed.worker, firstRequest, signal), { kind: 'observed' });
-  assert.equal((await attester.schedule(claimed.worker, attemptId)).kind, 'attested');
+  assert.equal((await socketAttester.schedule(claimed.worker, attemptId)).kind, 'attested');
   const durable = z.object({ observation: z.strictObject({ version: z.literal(1), keyId: z.string(), digest: z.string(), ciphertext: z.string() }),
     session_id: z.string(), invocation_id: z.string() }).parse((await withConnection(db.admin, sql => sql.query(`SELECT st.observation,
       c.session_id::text AS session_id, st.invocation_id FROM v2.telegram_planning_starts st JOIN v2.telegram_planning_cli_sessions c
@@ -135,7 +176,7 @@ export async function telegramCritiqueAttesterCase(t: TestContext, db: CaseDb) {
     [await sealer.seal({ ...facts, sessionId: '00000000-0000-4000-8000-0000000000ee' }, observation), /^critique_observation_binding$/u],
   ] as const) {
     await setObservation(value);
-    parked(await attester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), code);
+    parked(await socketAttester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), code);
     await setObservation(stored);
     assert.deepEqual(await verdicts(), []);
   }
@@ -143,16 +184,22 @@ export async function telegramCritiqueAttesterCase(t: TestContext, db: CaseDb) {
   parked(await new ClaimedCritiqueAttester(ledger, () => claimed.binding, testCritiqueObservationOpener(critiqueObservationTestRing({}),
     facts.environment, facts.scope)).verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), /^critique_observation_key_missing$/u);
   // The slot and request digest must be the sealed pair; a sealed request whose slot never ran has no observation.
-  parked(await attester.verdict(claimed.worker, attemptId, secondRequest.slot, firstDigest), /^claimed_attester_requests$/u);
-  parked(await attester.verdict(claimed.worker, attemptId, firstRequest.slot, 'f'.repeat(64)), /^claimed_critique_request$/u);
-  parked(await attester.verdict(claimed.worker, attemptId, secondRequest.slot, secondDigest),
+  parked(await socketAttester.verdict(claimed.worker, attemptId, secondRequest.slot, firstDigest), /^claimed_attester_requests$/u);
+  parked(await socketAttester.verdict(claimed.worker, attemptId, firstRequest.slot, 'f'.repeat(64)), /^claimed_critique_request$/u);
+  parked(await socketAttester.verdict(claimed.worker, attemptId, secondRequest.slot, secondDigest),
     /^claimed_(attester_critic_turn|critic_observation_missing)$/u);
   assert.deepEqual(await verdicts(), []);
   // The sealed pair over the untouched envelope: attested; the retry after a lost ACK answers the same entry.
-  const attested = await attester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest);
+  const attested = await socketAttester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest);
   assert.equal(attested.kind, 'attested', JSON.stringify(attested));
-  assert.deepEqual(await attester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), attested);
+  assert.deepEqual(await socketAttester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), attested);
   assert.equal((await verdicts()).length, 1);
+  // A verdict or proof smuggled into the request is denied by the service before the core runs: no new row.
+  const keyed = { version: 1, op: 'attestClaimedCritique', attemptId, slot: secondRequest.slot, requestDigest: secondDigest };
+  const rowsBefore = await entries();
+  assert.equal(await rawFrame(JSON.stringify({ ...keyed, verdict: { kind: 'verdict', slot: secondRequest.slot, entry: attested } })), 'denied');
+  assert.equal(await rawFrame(JSON.stringify({ ...keyed, proof: { sessionId: durable.session_id } })), 'denied');
+  assert.equal(await entries(), rowsBefore);
 
   // tgp1b-slice2-rulings.md point 2, on this settled turn over real logins: EXECUTE stays granted to v2_app and the
   // definer admits only a session login that is a member (directly or not) of v2_critique_writer. The attester login
@@ -184,7 +231,58 @@ export async function telegramCritiqueAttesterCase(t: TestContext, db: CaseDb) {
   await socketJournalCases({ db, claimed, compose, attester, spawn, sealer: harnessSealer, ring, manifestId, directory,
     challenger: ready.challenger, sealed: ready.requestDigests, crash: ready.requests[1]!, lost: ready.requests[2]!, verdicts });
 
-  const review = () => compose(ready.requestDigests, ready.challenger).critic.review(claimed.worker, ready.candidate, ready.critique, signal);
+  // Over the socket: the schedule answers the committed entry; a foreign client identity is dropped; an unknown attempt,
+  // a slot already attested under another digest, and a slot that is not the sealed request's park with exact codes.
+  const entriesBefore = await entries();
+  assert.deepEqual(await socketAttester.schedule(claimed.worker, attemptId), await attester.schedule(claimed.worker, attemptId));
+  const [, , , fourthRequest] = ready.requests;
+  const fourthDigest = ready.requestDigests[3];
+  assert.ok(fourthRequest && fourthDigest);
+  await assert.rejects(createCritiqueAttesterClient({ ...attesterPin, ...certs.wrongSan }, claimed.worker)
+    .verdict(claimed.worker, attemptId, fourthRequest.slot, fourthDigest));
+  parked(await socketAttester.verdict(claimed.worker, `tgp-attempt-${'0'.repeat(64)}`, fourthRequest.slot, fourthDigest),
+    /^claimed_attester_attempt$/u);
+  parked(await socketAttester.verdict(claimed.worker, attemptId, firstRequest.slot, fourthDigest), /^claimed_attester_verdict_conflict$/u);
+  parked(await socketAttester.verdict(claimed.worker, attemptId, fourthRequest.slot, firstDigest), /^claimed_attester_requests$/u);
+  assert.deepEqual(await compose(ready.requestDigests, ready.challenger).dispatch.run(claimed.worker, fourthRequest, signal), { kind: 'observed' });
+  // The Owner's direct-input authorization revoked before the append: the attester's recheck of the schedule evidence on
+  // the attested transaction parks it (0132), nothing is written; the restore reads again.
+  const authorizationId = claimed.claims.directInputUse?.authorizationId;
+  assert.ok(authorizationId);
+  const setRevoked = (expression: string) => superuser(`UPDATE v2.telegram_planning_input_authorizations SET revoked_at = ${expression}
+    WHERE scope_id = $1 AND authorization_id = $2`, [scope, authorizationId]);
+  assert.equal(await setRevoked('now()'), 1);
+  parked(await socketAttester.verdict(claimed.worker, attemptId, fourthRequest.slot, fourthDigest), /^claimed_schedule_direct_input$/u);
+  assert.equal(await setRevoked('NULL'), 1);
+  // The attempt's export grant expired before the append: the live fence parks it. The expiry is restored from its text.
+  const exportGrant = z.string().parse((await withConnection(db.admin, sql => sql.query(`SELECT grant_id
+    FROM v2.telegram_planning_attempt_grants WHERE scope_id = $1 AND attempt_id = $2 AND binding = 'caller_evidence_export'`,
+  [scope, attemptId]))).rows[0]?.grant_id);
+  const grantTables = ['grants', 'telegram_planning_attempt_grants'] as const;
+  const storedExpiry = new Map<string, string>();
+  for (const table of grantTables) {
+    storedExpiry.set(table, z.string().parse((await withConnection(db.admin, sql => sql.query(
+      `SELECT expires_at::text AS at FROM v2.${table} WHERE scope_id = $1 AND grant_id = $2`, [scope, exportGrant]))).rows[0]?.at));
+    assert.equal(await superuser(`UPDATE v2.${table} SET expires_at = issued_at + interval '1 millisecond' WHERE scope_id = $1 AND grant_id = $2`,
+      [scope, exportGrant]), 1, table);
+  }
+  parked(await socketAttester.verdict(claimed.worker, attemptId, fourthRequest.slot, fourthDigest), /^planning_grant_expired$/u);
+  for (const table of grantTables) {
+    assert.equal(await superuser(`UPDATE v2.${table} SET expires_at = $3::timestamptz WHERE scope_id = $1 AND grant_id = $2`,
+      [scope, exportGrant, storedExpiry.get(table)]), 1, table);
+  }
+  assert.equal(await entries(), entriesBefore);
+  // The worker's ClaimedCritic over the socket: the fourth verdict commits and its ACK is lost (the review errors); the
+  // retry finds it committed; the same keys answer the same entry. One new row.
+  const review = () => compose(ready.requestDigests, ready.challenger, undefined, undefined, socketAttester).critic.review(claimed.worker,
+    ready.candidate, ready.critique, signal);
+  loseAck = fourthRequest.slot;
+  await assert.rejects(review(), /claimed_attester_unavailable/u);
+  assert.equal(await entries(), entriesBefore + 1);
+  const fourth = await socketAttester.verdict(claimed.worker, attemptId, fourthRequest.slot, fourthDigest);
+  assert.equal(fourth.kind, 'attested', JSON.stringify(fourth));
+  assert.deepEqual(await attester.verdict(claimed.worker, attemptId, fourthRequest.slot, fourthDigest), fourth);
+  assert.equal(await entries(), entriesBefore + 1);
   const reviewed = await review();
   assert.deepEqual([reviewed.kind, 'ready' in reviewed && reviewed.ready], ['reviewed', true], JSON.stringify(reviewed));
   const committed = await verdicts();

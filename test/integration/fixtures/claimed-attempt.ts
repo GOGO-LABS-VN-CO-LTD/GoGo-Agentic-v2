@@ -203,7 +203,7 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
       }
       return claimed.review(context, attempt.claimRef.attemptId, candidate, built.requests, stop);
     } };
-    return { dispatch, critic };
+    return { dispatch, critic, claimed };
   };
   return { sessions, criticTurn, compose, ledger, attester, opener, ring, spawn, sealer, manifestId: sample.tool.manifestId };
 }

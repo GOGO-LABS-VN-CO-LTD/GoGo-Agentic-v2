@@ -8,17 +8,24 @@
 // what may clear a park (a durable Owner command or disposition at the right revision) are I6c-3.
 export const claimedCriticParkCodes = ['claimed_critic_unavailable', 'claimed_planning_reconciliation_required'] as const;
 
-// Validated by the strict wire schemas in schema.ts (claimedPlanningSchema, claimedCritiqueReplySchema).
-export type ClaimedPark = { code: string; slot: string; requestDigest: string };
+// Validated by the strict wire schemas in schema.ts (claimedPlanningSchema, claimedCritiqueReplySchema). The stage says
+// where the attempt stopped (tgp1b-park-clear-decision.md): `schedule` (the attester denied the schedule, before any
+// critic dispatch) and `publish` (the publish binding refused, e.g. `critique_unattested`) have no critic slot, so they
+// carry none; `critic` (the slot's run) and `verdict` (the attester denied the slot's verdict after observation) name the
+// sealed slot and request digest. A slot or digest is never invented for a stage that has none.
+export type ClaimedPark = { stage: 'schedule' | 'publish'; code: string }
+  | { stage: 'critic' | 'verdict'; code: string; slot: string; requestDigest: string };
 export type ClaimedPlanning = { attemptId: string; park: ClaimedPark | null };
-// The worker's critique activity reply: status, IDs and digests only (no review, no receipt body).
+// The worker's claimed planning activity reply: status, IDs and digests only (no review, no receipt body).
 export type ClaimedCritiqueReply = { kind: 'reviewed' } | ({ kind: 'parked' } & ClaimedPark) | { kind: 'invalid_input'; code: string };
 
 // The state after one critique reply. A parked attempt stays parked on its first record, whatever a later reply says.
 export function recordClaimedCritique(state: ClaimedPlanning, reply: ClaimedCritiqueReply): ClaimedPlanning {
   if (state.park) return state;
   if (reply.kind !== 'parked') return state;
-  return { ...state, park: { code: reply.code, slot: reply.slot, requestDigest: reply.requestDigest } };
+  const { kind, ...park } = reply;
+  void kind;
+  return { ...state, park };
 }
 
 // The next slot and the publish run only while the attempt is not parked.

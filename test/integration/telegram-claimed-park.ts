@@ -9,7 +9,7 @@ import { canonicalDigest } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { PRE_TURN_AUTH_EXIT } from '../../src/launcher/pins.ts';
 import type { DenialJournal } from '../../src/persistence/journal.ts';
-import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import type { CliSpawn } from '../../src/persistence/telegram-planning-trusted.ts';
 import { claimedPublishCommand } from '../../src/reasoning/claimed-critique.ts';
@@ -36,14 +36,16 @@ const unreportedRun: CliSpawn = () => Promise.resolve(JSON.parse('{"receipt":{},
 // the request digest (the durable Temporal state's record); the attester's committed schedule stays; zero deferred and
 // zero verdict entries; the next slot never starts; the publish binding parks. A restart (a new composition) and a
 // duplicate wake (two more re-runs) answer the same park, start no second CLI session, and leave the rows as they were.
+// Before Goal 601's first review, the Owner's direct-input authorization is revoked: the attester denies the schedule, so
+// the review parks at stage `schedule` with no slot or digest (tgp1b-park-clear-decision.md), zero rows, zero dispatch.
 // NOT here: the Goal workflow scheduling the activity under `patched('telegram-claimed-planning-v1')` (I6c-3).
 export async function telegramClaimedParkCases(t: TestContext, db: ParkDb) {
   const { attempt } = await twoGoalLane(db, 'pg-tgp-park');
-  await parkCase(t, db, await attempt(601), unavailableRun, 'claimed_critic_unavailable');
-  await parkCase(t, db, await attempt(602), unreportedRun, 'claimed_planning_reconciliation_required');
+  await parkCase(t, db, await attempt(601), unavailableRun, 'claimed_critic_unavailable', true);
+  await parkCase(t, db, await attempt(602), unreportedRun, 'claimed_planning_reconciliation_required', false);
 }
 
-async function parkCase(t: TestContext, db: ParkDb, claimed: ClaimedAttempt, run: CliSpawn, code: string) {
+async function parkCase(t: TestContext, db: ParkDb, claimed: ClaimedAttempt, run: CliSpawn, code: string, scheduleFirst: boolean) {
   const ready = await handedOff(claimed);
   const directory = mkdtempSync(join(tmpdir(), 'tgp-park-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -63,7 +65,31 @@ async function parkCase(t: TestContext, db: ParkDb, claimed: ClaimedAttempt, run
       (SELECT count(*)::int FROM v2.telegram_planning_turns WHERE scope_id = $1 AND attempt_id = $3 AND slot LIKE 'critique-%') AS turns`,
     [scope, claimed.goal.goalId, claimed.claimRef.attemptId]))).rows[0]);
   const review = () => compose(ready.requestDigests, ready.challenger).critic.review(claimed.worker, ready.candidate, ready.critique, signal);
-  const expected = { kind: 'parked', code, slot: firstRequest.slot, requestDigest: firstDigest };
+  const expected = { kind: 'parked', stage: 'critic', code, slot: firstRequest.slot, requestDigest: firstDigest };
+  const empty = { schedules: 0, verdicts: 0, deferred: 0, sessions: 0, turns: 0 };
+
+  if (scheduleFirst) {
+    const authorizationId = claimed.claims.directInputUse?.authorizationId;
+    assert.ok(authorizationId);
+    const setRevoked = (expression: string) => withConnection(db.admin, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL session_replication_role = replica');
+      return (await sql.query(`UPDATE v2.telegram_planning_input_authorizations SET revoked_at = ${expression}
+        WHERE scope_id = $1 AND authorization_id = $2`, [scope, authorizationId])).rowCount;
+    }));
+    assert.equal(await setRevoked('now()'), 1);
+    // The worker's ClaimedCritic over the requests already built: the schedule is the first step and it is denied.
+    for (let wake = 0; wake < 2; wake++) {
+      const denied = await compose(ready.requestDigests, ready.challenger).claimed.review(claimed.worker, claimed.claimRef.attemptId,
+        ready.candidate, ready.requests, signal);
+      assert.deepEqual(denied, { kind: 'parked', stage: 'schedule', code: 'claimed_schedule_direct_input' }, JSON.stringify(denied));
+      const scheduleState = recordClaimedCritique({ attemptId: claimed.claimRef.attemptId, park: null }, claimedCritiqueReplySchema.parse(denied));
+      assert.deepEqual(scheduleState.park, { stage: 'schedule', code: 'claimed_schedule_direct_input' });
+      assert.equal(claimedMayProceed(scheduleState), false);
+    }
+    assert.deepEqual(await rows(), empty);
+    assert.equal(sessions.length, 0);
+    assert.equal(await setRevoked('NULL'), 1);
+  }
 
   const first = await review();
   assert.deepEqual(first, expected, JSON.stringify(first));
@@ -74,7 +100,8 @@ async function parkCase(t: TestContext, db: ParkDb, claimed: ClaimedAttempt, run
   assert.equal(sessions.length, 1, code);
   // The durable Temporal state records the park; nothing proceeds.
   const state = recordClaimedCritique({ attemptId: claimed.claimRef.attemptId, park: null }, claimedCritiqueReplySchema.parse(first));
-  assert.deepEqual(state, { attemptId: claimed.claimRef.attemptId, park: { code, slot: firstRequest.slot, requestDigest: firstDigest } });
+  assert.deepEqual(state, { attemptId: claimed.claimRef.attemptId,
+    park: { stage: 'critic', code, slot: firstRequest.slot, requestDigest: firstDigest } });
   assert.equal(claimedMayProceed(state), false);
 
   // Restart (a new composition) and a duplicate wake: the same park, no second session, the rows unchanged.

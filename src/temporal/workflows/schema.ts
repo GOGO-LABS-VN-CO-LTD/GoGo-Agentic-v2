@@ -103,11 +103,16 @@ function recoveryMatchesSnapshot({ goal, lineage, recovery }: Snapshot): boolean
 // critique activity reply (status, IDs and digests only: a review or receipt field is rejected).
 const claimedCode = z.string().regex(/^[a-z][a-z0-9_]{0,127}$/u);
 const claimedSlot = z.string().min(1).max(64);
-export const claimedParkSchema = z.strictObject({ code: claimedCode, slot: claimedSlot, requestDigest: digest }) satisfies z.ZodType<ClaimedPark>;
+const claimedSlotPark = { code: claimedCode, slot: claimedSlot, requestDigest: digest };
+export const claimedParkSchema = z.discriminatedUnion('stage', [
+  z.strictObject({ stage: z.enum(['schedule', 'publish']), code: claimedCode }),
+  z.strictObject({ stage: z.enum(['critic', 'verdict']), ...claimedSlotPark }),
+]) satisfies z.ZodType<ClaimedPark>;
 export const claimedPlanningSchema = z.strictObject({ attemptId: id, park: claimedParkSchema.nullable() }) satisfies z.ZodType<ClaimedPlanning>;
-export const claimedCritiqueReplySchema = z.discriminatedUnion('kind', [
+export const claimedCritiqueReplySchema = z.union([
   z.strictObject({ kind: z.literal('reviewed') }),
-  z.strictObject({ kind: z.literal('parked'), code: claimedCode, slot: claimedSlot, requestDigest: digest }),
+  z.strictObject({ kind: z.literal('parked'), stage: z.enum(['schedule', 'publish']), code: claimedCode }),
+  z.strictObject({ kind: z.literal('parked'), stage: z.enum(['critic', 'verdict']), ...claimedSlotPark }),
   z.strictObject({ kind: z.literal('invalid_input'), code: claimedCode }),
 ]) satisfies z.ZodType<ClaimedCritiqueReply>;
 

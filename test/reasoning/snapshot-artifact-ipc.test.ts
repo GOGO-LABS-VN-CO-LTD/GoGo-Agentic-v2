@@ -12,10 +12,14 @@ import { frame, frameBody, pinnedCa, readFrame, socketCall, statusCodes } from '
 import { sha256 } from '../../src/contracts/digests.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { gogo } from '../contracts/fixtures.ts';
+import { snapshotTarget, telegramSnapshotWriter } from '../../src/context/telegram-snapshot.ts';
+import { telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts';
+import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import { planningTestClaims, planningTestKey } from '../fixtures/telegram-planning-manifest.ts';
 import { brokerFixtureCertificates } from '../integration/broker-ipc-fixture.ts';
 
 // TGP-P1b I6 (#574, tgp1b-snapshot-key-design.md §2, §4): the snapshot reader also holds the snapshot keyring. The trusted
-// writer's identity seals with a stored snapshot key ID (the active one, pinned for the whole write); the reasoning
+// writer's identity seals only under the active snapshot key ID (pinned once per attempt, tgp1b-i6a-decisions.md ruling 2); the reasoning
 // worker's identity opens a stored artifact by its stored ID, ciphertext and original binding. Nothing else: a worker seal,
 // a writer open, another peer, an intake or unknown ID, other key bytes or a changed binding is denied. Rotation keeps
 // every stored version opening. Driven over the raw wire so the RED run against the read-only reader fails at the reply.
@@ -113,6 +117,9 @@ void test('#574 I6 snapshot artifact keys: writer seals, worker opens, nothing e
   assert.equal((await worker(3, { keyId: 'telegram-snapshot-v1', ciphertext: String(v2.value?.ciphertext), binding })).status, 'denied');
   assert.deepEqual(readFileSync(join(keys.directory, 'telegram-snapshot-v1.key')), firstBytes);
 
+  // Active-only seal (tgp1b-i6a-decisions.md ruling 2, RED a): after the rotation a fresh v1 seal is denied.
+  assert.equal((await writer(2, { keyId: 'telegram-snapshot-v1', binding, plaintext: Buffer.from(bytes).toString('base64') })).status, 'denied');
+
   // The src clients: the writer pins the active ID for a write and seals; the worker opens through ArtifactDecryptor. A
   // worker-identity sealer and a writer-identity opener are denied; an absent reader fails within the client bound.
   const sealer = createSnapshotSealClient({ ...certs.trust, ...certs.wrongWorkload, readerUri, path });
@@ -149,4 +156,67 @@ void test('#574 I6 snapshot artifact keys: writer seals, worker opens, nothing e
     () => Promise.reject(new Error('no read')));
   t.after(() => readOnly.close());
   assert.equal((await call(certs.trust, certs.worker, join(directory, 'ro.sock'), 3, { ...v1, binding })).status, 'denied');
+});
+
+// tgp1b-i6a-decisions.md ruling 3: the pg-free envelope opens an artifact sealed by the brain.ts implementation before the
+// extraction (fixed key 1..32, key ID telegram-snapshot-v1), and brain.ts re-exports the same class.
+void test('#574 I6 the extracted artifact envelope opens a pre-extraction artifact; brain.ts re-exports it', async () => {
+  const { ArtifactEncryption: Extracted } = await import('../../src/persistence/artifact-encryption.ts');
+  assert.equal(Extracted, ArtifactEncryption);
+  const plaintext = new TextEncoder().encode('envelope before the extraction\n');
+  const sealedBefore = Buffer.from('01df9e86bc0a707f897f73d8f8a382121bcc0959719e803e7eca06057e18a1ff6d820b05517a449dae280ec8a8182d3d0d30324afc07b25bbeef6c7b', 'hex');
+  const fixture = { scope: gogo, brainId: 'gogo-brain', reference: { evidenceId: 'tgp-file-fixture', revision: 1, digest: sha256(plaintext) } };
+  const key = new Uint8Array(32).map((_, index) => index + 1);
+  const envelope = new Extracted(() => Promise.resolve(key));
+  assert.deepEqual(await envelope.open('telegram-snapshot-v1', sealedBefore, fixture), Buffer.from(plaintext));
+  await assert.rejects(envelope.open('telegram-snapshot-v2', sealedBefore, fixture));
+  await assert.rejects(envelope.open('telegram-snapshot-v1', sealedBefore, { ...fixture, brainId: 'other-brain' }));
+});
+
+// tgp1b-i6a-decisions.md ruling 2 (RED b, writer side): the writer reads the active ID once per snapshot attempt and seals
+// every file under it; a rotation between two file seals fails the attempt before the provisioning transaction opens
+// (the pool is never touched). A fresh attempt pins the new active ID.
+void test('#574 I6 a rotation between two file seals fails the snapshot attempt before any transaction', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'tgp-i6b-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const certs = brokerFixtureCertificates(directory);
+  const keys = { directory: join(directory, 'snapshot-keys'), prefix: 'telegram-snapshot' };
+  await provisionKeyring(keys);
+  const path = join(directory, 'rpc.sock');
+  const reader = await listenSnapshotReader({ ...certs.trust, ...certs.broker, workerUri, writerUri, path }, scope,
+    () => Promise.reject(new Error('no read')), { keyring: openKeyring(keys) });
+  t.after(() => reader.close());
+  const sealer = createSnapshotSealClient({ ...certs.trust, ...certs.wrongWorkload, readerUri: 'urn:gogo:broker', path });
+  const environmentId = 'tg-production';
+  const route = { routeId: telegramIntakeRouteId(environmentId, gogo, '1001', '-2001'), scope: gogo, botId: '1001', chatId: '-2001',
+    ownerUserId: '4001', repository: 'GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox', baseRef: 'main', allowedPaths: ['src', 'test'] };
+  const claims = planningTestClaims({ environmentId, scope: gogo, route, signerKeyId: planningTestKey().signerKeyId });
+  const target = snapshotTarget(claims, route);
+  const commit = 'c'.repeat(40);
+  const read = { commit, files: target.paths.map(file => ({ path: file, bytes: new TextEncoder().encode(`${commit}:${file}`) })) };
+  const attempt = { path: { scope: gogo, goalId: 'goal-i6b' }, attemptId: 'tgp-attempt-' + '1'.repeat(64), environmentId,
+    collectorPrincipalId: 'telegram-snapshot-reader', observedAt: '2026-12-27T00:00:00.000Z' };
+  let touched = 0;
+  const pool = { connect: () => { touched += 1; return Promise.reject(new Error('pool touched')); } } as unknown as ConnectionPool;
+  let pins = 0;
+  const sealedUnder: string[] = [];
+  let rotateAfterFirst = true;
+  let chain = Promise.resolve();
+  const seal = { seal: (keyId: string, plaintext: Uint8Array, sealedBinding: Parameters<typeof sealer.seal>[2]) => {
+    const run = chain.then(async () => {
+      const sealed = await sealer.seal(keyId, plaintext, sealedBinding);
+      sealedUnder.push(keyId);
+      if (rotateAfterFirst) { rotateAfterFirst = false; await rotateKeyring(keys); }
+      return sealed;
+    });
+    chain = run.then(() => undefined, () => undefined);
+    return run;
+  } };
+  const readers = [{ scope: gogo, principalId: 'gogo-worker', actorId: 'gogo-worker-actor', purpose: 'reason', export: true }];
+  const write = telegramSnapshotWriter(pool, seal, () => { pins += 1; return sealer.active(); }, readers);
+  await assert.rejects(write(attempt, claims, target, read), /evidence_denied/u);
+  assert.deepEqual([pins, sealedUnder, touched], [1, ['telegram-snapshot-v1'], 0]);
+  // The retry pins v2 once; both seals succeed and only then the provisioning transaction is reached.
+  await assert.rejects(write(attempt, claims, target, read), /pool touched/u);
+  assert.deepEqual([pins, sealedUnder, touched], [2, ['telegram-snapshot-v1', 'telegram-snapshot-v2', 'telegram-snapshot-v2'], 1]);
 });

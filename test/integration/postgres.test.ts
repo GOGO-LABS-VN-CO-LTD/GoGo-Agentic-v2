@@ -1199,6 +1199,16 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
   }
 
+  // TGP-P1b I6b (#574, tgp1b-snapshot-key-design.md §4, tgp1b-i6a-decisions.md ruling 2): the claimed path over a real
+  // snapshot-reader listener holding a versioned keyring in a temp directory; seal and open only through its IPC.
+  await t.test('#574 TGP-P1b I6b claimed path seals and opens snapshot files only through the snapshot reader keyring',
+    { timeout: 60_000 }, async suite => {
+      const { db, caseJournal } = await telegramDatabase(suite, 'v2_telegram_i6b_custody');
+      const { telegramSnapshotCustodyCase } = await import('./telegram-snapshot-custody.ts');
+      await telegramSnapshotCustodyCase(suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, journal: caseJournal,
+        owner: contexts.gogo });
+    });
+
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
     const binding = (activityId: string, attempt = 1) => Object.freeze({
       temporal: Object.freeze({ workflowId: 'goal-' + 'f'.repeat(64), runId: 'run-s10', activityId, attempt }),

@@ -29,6 +29,7 @@ import type { Held } from './fixtures/lock-barrier.ts';
 import { telegramProductionLaneFixture, telegramText } from './fixtures/telegram-lane.ts';
 import { commissionTelegramPlanning, projectGoalCreate } from './fixtures/telegram-planning-lane.ts';
 import { prepareClaimedSynthesis } from './telegram-planning-start.ts';
+import type { SnapshotCustody } from './telegram-planning-start.ts';
 import { telegramSnapshotTestKey } from './telegram-planning-turns.ts';
 
 // TGP-P1b I5 (#574, tgp1b-i5-scope.md): the writers that can take a fresh claimed attempt's authority away, raced against
@@ -75,7 +76,7 @@ function heldRecovery(db: RaceDatabase, label: string) {
 
 // One lane, one commission at two planner turns, two Goals (Topics 601 and 602); `attempt` claims one Goal and prepares
 // its synthesis turn.
-async function twoGoalLane(db: RaceDatabase, tag: string) {
+export async function twoGoalLane(db: Pick<RaceDatabase, 'admin' | 'app' | 'journal' | 'owner'>, tag: string) {
   const { admin, app, journal, owner } = db;
   const lane = await telegramProductionLaneFixture(admin, app, journal, owner, tag);
   lane.temporal.down = false;
@@ -86,7 +87,8 @@ async function twoGoalLane(db: RaceDatabase, tag: string) {
   const intake = lane.intakeCommission;
   const decrypt: ArtifactDecryptor = (keyId, ciphertext, sealed) => keyId === intake.keyId
     ? intake.encryption.open(keyId, ciphertext, sealed) : snapshots.open(keyId, ciphertext, sealed);
-  const attempt = async (topic: number): Promise<ClaimedAttempt> => {
+  // `custody` (I6b): the snapshot reader's keyring over IPC in place of the in-process test key, with the worker's decryptor.
+  const attempt = async (topic: number, custody?: { custody: SnapshotCustody; decrypt: ArtifactDecryptor }): Promise<ClaimedAttempt> => {
     const goal = lane.goal(topic);
     const { binding, workerBroker, worker } = commission;
     const claimed = await claimTelegramPlanning(workerBroker.transactions, worker, await projectGoalCreate(admin, goal), binding);
@@ -95,14 +97,15 @@ async function twoGoalLane(db: RaceDatabase, tag: string) {
     const { receipt } = claimed;
     const claims = claimed.manifest.claims;
     const claimRef = { attemptId: receipt.attemptId, planId: receipt.planId, grantId: receipt.grant.grantId, grantSetDigest: receipt.grantSetDigest };
-    const prepared = await prepareClaimedSynthesis({ admin, claims, worker, workerBroker, binding, decrypt }, { goal, receipt, claimRef });
-    return { admin, workerBroker, worker, binding, claims, goal, receipt, claimRef, decrypt, ...prepared };
+    const prepared = await prepareClaimedSynthesis({ admin, claims, worker, workerBroker, binding, decrypt }, { goal, receipt, claimRef },
+      custody?.custody);
+    return { admin, workerBroker, worker, binding, claims, goal, receipt, claimRef, decrypt: custody?.decrypt ?? decrypt, ...prepared };
   };
-  return { commission, attempt };
+  return { lane, commission, attempt };
 }
 
 // Synthesis settled, candidate and critique requests assembled, the handoff sealed.
-async function handedOff(attempt: ClaimedAttempt) {
+export async function handedOff(attempt: ClaimedAttempt) {
   const { store } = await settleClaimedSynthesis(attempt);
   const assembled = await assembleClaimedAttempt(attempt, store);
   const turns = new TelegramPlanningTurns(attempt.workerBroker.transactions, attempt.worker, () => attempt.binding);
@@ -113,7 +116,8 @@ async function handedOff(attempt: ClaimedAttempt) {
 }
 
 // All four critic slots attested and the publish bound: what remains is the publish itself.
-async function boundForPublish(t: TestContext, db: RaceDatabase, attempt: ClaimedAttempt) {
+export async function boundForPublish(t: TestContext, db: Pick<RaceDatabase, 'admin' | 'runtimeAdmin' | 'journal'>,
+  attempt: ClaimedAttempt) {
   const ready = await handedOff(attempt);
   const directory = mkdtempSync(join(tmpdir(), 'tgp-i5-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -139,7 +143,7 @@ async function boundForPublish(t: TestContext, db: RaceDatabase, attempt: Claime
     claimedWorkerCommands(attempt, afterFence).execute(attempt.worker, command) };
 }
 
-const published = async (bound: Awaited<ReturnType<typeof boundForPublish>>, attempt: ClaimedAttempt) => {
+export const published = async (bound: Awaited<ReturnType<typeof boundForPublish>>, attempt: ClaimedAttempt) => {
   const after = await bound.state();
   assert.deepEqual(after, { ...bound.before, plans: 1, inbox: 1, revision: after.revision, plan_id: attempt.claimRef.planId,
     admission_open: false, sequence: bound.before.sequence + 1 });

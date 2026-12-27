@@ -47,9 +47,10 @@ export type ClaimedAttempt = Readonly<{
   turn: ClaimedTurn; turnDigest: string; decrypt: ArtifactDecryptor;
 }>;
 
-// Only the snapshot key opens for the claimed readers (the direct input is rebuilt by the 0128 definer).
+// Only the snapshot key (the fixture key, or a versioned snapshot keyring ID, I6) opens for the claimed readers (the direct input is rebuilt by the 0128 definer).
 export const snapshotOnly = (decrypt: ArtifactDecryptor): ArtifactDecryptor => (keyId, ciphertext, sealed) =>
-  keyId === 'telegram-snapshot-key' ? decrypt(keyId, ciphertext, sealed) : Promise.reject(new Error('claimed_evidence_key'));
+  keyId === 'telegram-snapshot-key' || /^telegram-snapshot-v[1-9][0-9]{0,8}$/u.test(keyId) ? decrypt(keyId, ciphertext, sealed)
+    : Promise.reject(new Error('claimed_evidence_key'));
 
 export function claimedAttemptPorts(attempt: ClaimedAttempt) {
   const planning = new TelegramPlanningAttempts(attempt.workerBroker.transactions, attempt.worker, () => attempt.binding);

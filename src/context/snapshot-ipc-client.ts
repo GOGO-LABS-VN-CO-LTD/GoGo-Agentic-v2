@@ -8,7 +8,7 @@ import { snapshotActiveOpcode, SnapshotActiveReply, snapshotArtifactCap, Snapsho
   SnapshotReadReply, SnapshotReadRequest, snapshotReadOpcode, snapshotReplyCap, snapshotRequestCap, SnapshotSealReply,
   snapshotSealOpcode } from './snapshot-ipc-wire.ts';
 import { sha256 } from '../contracts/digests.ts';
-import type { ArtifactDecryptor, ArtifactEncryption } from '../persistence/brain.ts';
+import type { ArtifactDecryptor, ArtifactEncryption } from '../persistence/artifact-encryption.ts';
 import type { SnapshotReader } from './telegram-snapshot.ts';
 
 export type SnapshotReaderClientPin = CaPin & TlsCredentials & Readonly<{ readerUri: string; path?: string }>;

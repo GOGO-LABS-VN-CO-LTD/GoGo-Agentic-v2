@@ -92,8 +92,22 @@ export async function readClaimedReviewEvidence(sql: Sql, worker: TenantContext,
     await sql.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))', [key]);
   }
   const refs = z.array(ScopedEvidence).min(1).max(64).parse(items);
-  const facts = ReviewFacts.parse((await sql.query('SELECT v2.telegram_planning_review_evidence($1,$2,$3,$4::jsonb) AS facts',
-    [id.parse(claim.attemptId), id.parse(claim.planId), id.parse(claim.grantId), JSON.stringify(refs)])).rows[0]?.facts);
+  // Every failure on this path names itself: the SQLSTATE of a refused statement, or the paths and codes (never the
+  // values: they carry ciphertext) of a malformed answer.
+  let raw: unknown;
+  try {
+    raw = (await sql.query('SELECT v2.telegram_planning_review_evidence($1,$2,$3,$4::jsonb) AS facts',
+      [id.parse(claim.attemptId), id.parse(claim.planId), id.parse(claim.grantId), JSON.stringify(refs)])).rows[0]?.facts;
+  } catch (error) {
+    const code = error instanceof Error && 'code' in error ? String(error.code) : 'unknown';
+    throw new Error(`claimed_review_query_failed ${code}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+  const parsed = ReviewFacts.safeParse(raw);
+  if (!parsed.success) {
+    throw new Error(`claimed_review_facts_invalid ${parsed.error.issues.map(issue => `${issue.path.join('.') || '<root>'}:${issue.code}`).join(',')}`,
+      { cause: parsed.error });
+  }
+  const facts = parsed.data;
   if ('denied' in facts) return deny(`claimed_review_${facts.denied}`);
   const direct = facts.direct ? directInputCollected(facts.direct, worker, binding, now) : undefined;
   const files = new Map(facts.files.map(file => [canonicalDigest(file.evidence), file]));

@@ -45,7 +45,7 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 211,
+      "minimum": 212,
       "requiredCases": ["G4 #272 Telegram catalog replay with PostgreSQL"]
     },
     {

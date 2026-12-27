@@ -12,6 +12,7 @@ import { claimedOwnerQuestions } from '../planning/telegram-synthesis-prompt.ts'
 import type { PlanningClaimsBinding } from '../planning/telegram-planning-manifest.ts';
 import { modelIdentity } from '../reasoning/routes.ts';
 import type { ArtifactDecryptor } from './brain.ts';
+import { claimedPlanId } from './commands.ts';
 import type { CommandAuthority } from './commands.ts';
 import { scopeKey } from './postgres.ts';
 import type { Sql } from './postgres.ts';
@@ -45,7 +46,7 @@ export type ClaimedPlanPorts = Readonly<{
 }>;
 
 // Claimed plan IDs are derived by the claim (0115); one never resolves through the generic authority.
-export const claimedPlanId = /^tgp-plan-[0-9a-f]{64}$/u;
+export { claimedPlanId };
 
 const Attempt = z.object({ attempt_id: id, goal_id: id, plan_id: id, grant_id: id, manifest_digest: digest,
   worker_actor: id, worker_principal: id, request_revision: z.coerce.number().int().positive() });

@@ -1250,6 +1250,15 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await telegramCritiqueAttesterCase(suite, { admin: db.admin, app: db.app, attester, journal: caseJournal, owner: contexts.gogo });
   });
 
+  // TGP-P1b I6c-1 claimed evidence factory (#574, tgp1b-i6c-design.md §2): the worker's production composition.
+  await t.test('#574 TGP-P1b I6c claimed evidence factory binds readers and the worker Commands to the sealed attempt',
+    { timeout: 60_000 }, async suite => {
+      const { db, caseJournal } = await telegramDatabase(suite, 'v2_telegram_i6c_factory');
+      const { telegramClaimedEvidenceFactoryCase } = await import('./telegram-claimed-evidence-factory.ts');
+      await telegramClaimedEvidenceFactoryCase(suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, journal: caseJournal,
+        owner: contexts.gogo });
+    });
+
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
     const binding = (activityId: string, attempt = 1) => Object.freeze({
       temporal: Object.freeze({ workflowId: 'goal-' + 'f'.repeat(64), runId: 'run-s10', activityId, attempt }),

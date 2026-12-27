@@ -105,8 +105,7 @@ BEGIN
       AND t.body#>>'{invocation,route}' = 'claude_cli') THEN
     RAISE EXCEPTION 'telegram_planning_observation_supervisor_only' USING ERRCODE = '42501';
   END IF;
-  -- A missing or JSON-null digest is SQL NULL: the pattern match must be TRUE, not merely not FALSE.
-  IF jsonb_typeof(envelope) IS DISTINCT FROM 'object' OR NOT COALESCE(envelope->>'digest' ~ '^[0-9a-f]{64}$', false) THEN
+  IF jsonb_typeof(envelope) <> 'object' OR envelope->>'digest' !~ '^[0-9a-f]{64}$' THEN
     RAISE EXCEPTION 'telegram_planning_observation_invalid' USING ERRCODE = '22023';
   END IF;
   IF st.observation IS NOT NULL THEN

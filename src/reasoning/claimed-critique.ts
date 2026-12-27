@@ -114,9 +114,7 @@ export type ClaimedCritiqueAttesterPort = Readonly<{
 // to `observed`, then asks the attester for the verdict by lookup keys (attempt, slot, request digest) and gets back
 // `attested(entryId, entryDigest)` or `parked(code)`. A slot that already has an attested verdict is not run again. A lost
 // ACK (either side) re-runs the same keys: the slot settles from storage and the attester answers the committed verdict.
-// tgp1b-i6c2-schedule.md §2, tgp1b-park-clear-decision.md: every stop is a park naming its stage and code, for the durable
-// Temporal state: `schedule` (the attester denied the schedule, before any critic dispatch: no slot), `critic` (the slot's
-// run) and `verdict` (the attester denied the slot's verdict after observation) also name the slot and request digest;
+// tgp1b-i6c2-schedule.md §2: every stop is a park naming its code, slot and request digest, for the durable Temporal state;
 // the committed schedule stays, nothing is deferred and no verdict is written, and the next slot does not start. An
 // unavailable critic parks `claimed_critic_unavailable`; a start whose outcome is not known yet (in progress, or waiting for
 // the trusted reconciler) parks `claimed_planning_reconciliation_required`. A re-run after either reads the same
@@ -129,20 +127,20 @@ export class ClaimedCritic {
     const { attester, ledger, dispatch } = this.ports;
     const { plan } = candidate;
     const scheduled = await attester.schedule(context, attemptId);
-    if (scheduled.kind === 'parked') return { kind: 'parked' as const, stage: 'schedule' as const, code: scheduled.code };
+    if (scheduled.kind === 'parked') return { kind: 'parked' as const, code: scheduled.code };
     const done = new Set(critiqueState(plan, await ledger.read(context, plan)).verdicts.map(entry => entry.slot));
     for (const request of requests) {
       if (done.has(request.slot)) continue;
       signal.throwIfAborted();
       const requestDigest = canonicalDigest(request);
-      const park = (stage: 'critic' | 'verdict', code: string) => ({ kind: 'parked' as const, stage, code, slot: request.slot, requestDigest });
+      const park = (code: string) => ({ kind: 'parked' as const, code, slot: request.slot, requestDigest });
       const result = await dispatch.run(context, request, signal);
       signal.throwIfAborted();
-      if (result.kind === 'unavailable') return park('critic', 'claimed_critic_unavailable');
+      if (result.kind === 'unavailable') return park('claimed_critic_unavailable');
       if (result.kind === 'invalid_input') return result;
-      if (result.kind === 'unconfirmed') return park('critic', 'claimed_planning_reconciliation_required');
+      if (result.kind === 'unconfirmed') return park('claimed_planning_reconciliation_required');
       const verdict = await attester.verdict(context, attemptId, request.slot, requestDigest);
-      if (verdict.kind === 'parked') return park('verdict', verdict.code);
+      if (verdict.kind === 'parked') return park(verdict.code);
       done.add(request.slot);
     }
     return { kind: 'reviewed' as const, ...critiqueState(plan, await ledger.read(context, plan)) };

@@ -1266,18 +1266,18 @@ void test('PostgreSQL + pgvector persistence and restore', {
     g5Uri.username = 'g5_exec_app';
     g5Uri.password = g5Password;
     const g5Worker = postgresPool(g5Uri.href, 1);
-    let g5Closed: Promise<void> | undefined;
-    const closeG5 = () => g5Closed ??= close(g5Worker);
-    suite.after(async () => {
-      await closeG5();
-      await inspect(host, sql => sql.query('DROP ROLE g5_exec_app'));
-    });
+    // The role goes before the park database is created: migrating a database while it exists grants to it (0054
+    // `GRANT SELECT ... ON v2.g5_worker_key_pin TO g5_exec_app`), and that grant would block the DROP ROLE.
+    let g5Dropped: Promise<void> | undefined;
+    const dropG5 = () => g5Dropped ??= close(g5Worker).finally(() => inspect(host, sql => sql.query('DROP ROLE IF EXISTS g5_exec_app')))
+      .then(() => undefined);
+    suite.after(dropG5);
     try {
       await telegramCritiqueAttesterCase(suite, { admin: db.admin, app: db.app, attester: db.attester, g5Worker, journal: caseJournal,
         owner: contexts.gogo });
     } finally {
       // The pool cap is shared by the whole run: this database's pools go before the park database opens its own.
-      await Promise.all([closeG5(), release()]);
+      await Promise.all([dropG5(), release()]);
     }
     // TGP-P1b slice 4 (tgp1b-i6c2-schedule.md §2): an unavailable and an unreported critic park durably, on their own lane.
     const park = await telegramDatabase(suite, 'v2_telegram_i6_park');

@@ -7,7 +7,11 @@ import { createServer } from 'node:tls';
 import type { TLSSocket } from 'node:tls';
 import { frame, frameBody, pinnedCa, pinnedPeerUri, readFrame, socketCall, statusCodes, unixPath } from '../../../src/brain/broker-ipc-wire.ts';
 import type { CaPin, TlsCredentials } from '../../../src/brain/broker-ipc-wire.ts';
-import { snapshotReaderSocketPath, SnapshotReadRequest, snapshotReadOpcode, snapshotRequestCap } from '../../../src/context/snapshot-ipc-wire.ts';
+import { snapshotActiveOpcode, snapshotArtifactCap, SnapshotOpenRequest, snapshotOpenOpcode, snapshotReaderSocketPath, SnapshotReadRequest,
+  snapshotReadOpcode, snapshotRequestCap, SnapshotSealRequest, snapshotSealOpcode } from '../../../src/context/snapshot-ipc-wire.ts';
+import { sha256 } from '../../../src/contracts/digests.ts';
+import { ArtifactEncryption } from '../../../src/persistence/brain.ts';
+import type { Keyring } from './g5-artifact-keyring.ts';
 import type { SnapshotReadRequest as Target } from '../../../src/context/snapshot-ipc-wire.ts';
 import { snapshotFileBytesLimit } from '../../../src/context/telegram-snapshot.ts';
 import type { SnapshotRead } from '../../../src/context/telegram-snapshot.ts';
@@ -20,7 +24,10 @@ import type { SnapshotRead } from '../../../src/context/telegram-snapshot.ts';
 // as a regular file whose bytes match its Git blob ID. It never writes: the worker verifies and the trusted writer pins.
 // Owner/infra items, not set up here: the reader UID and socket directory, its certificate and the worker's client
 // certificate, the App (contents:read on the one repository) and its key file's custody, the commissioned read scope.
-export type SnapshotReaderPin = CaPin & TlsCredentials & Readonly<{ workerUri: string; path?: string }>;
+// `writerUri` (I6): the trusted snapshot writer's client identity, admitted only for the active-ID and seal operations.
+export type SnapshotReaderPin = CaPin & TlsCredentials & Readonly<{ workerUri: string; writerUri?: string; path?: string }>;
+// I6 (tgp1b-snapshot-key-design.md §2): the snapshot keyring this reader holds. Absent, the reader stays read-only.
+export type SnapshotArtifactKeys = Readonly<{ keyring: Keyring }>;
 export type SnapshotReadScope = Readonly<Target>;
 type Read = (target: Target, signal: AbortSignal) => Promise<SnapshotRead>;
 
@@ -28,7 +35,7 @@ const sameScope = (target: Target, scope: SnapshotReadScope) => target.repositor
   && target.repositoryId === scope.repositoryId && target.installationId === scope.installationId && target.baseRef === scope.baseRef
   && target.paths.length === scope.paths.length && target.paths.every((path, index) => path === scope.paths[index]);
 
-export async function listenSnapshotReader(pin: SnapshotReaderPin, scopeInput: SnapshotReadScope, read: Read) {
+export async function listenSnapshotReader(pin: SnapshotReaderPin, scopeInput: SnapshotReadScope, read: Read, keys?: SnapshotArtifactKeys) {
   const scope = SnapshotReadRequest.parse(scopeInput);
   const path = unixPath(pin.path ?? snapshotReaderSocketPath);
   let ready = false;
@@ -37,11 +44,13 @@ export async function listenSnapshotReader(pin: SnapshotReaderPin, scopeInput: S
     ca: pinnedCa(pin), cert: pin.cert, key: pin.key, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', requestCert: true,
     rejectUnauthorized: true, handshakeTimeout: 5_000,
   }, socket => {
-    if (!ready || pinnedPeerUri(socket, 'client') !== pin.workerUri) {
+    const peer = pinnedPeerUri(socket, 'client');
+    const role = peer === pin.workerUri ? 'worker' : pin.writerUri !== undefined && peer === pin.writerUri ? 'writer' : undefined;
+    if (!ready || !role) {
       socket.destroy();
       return;
     }
-    void serve(socket).catch(() => socket.destroy());
+    void serve(socket, role).catch(() => socket.destroy());
   });
   server.maxConnections = 4;
   server.on('connection', (socket: Socket) => {
@@ -49,14 +58,51 @@ export async function listenSnapshotReader(pin: SnapshotReaderPin, scopeInput: S
     socket.once('close', () => connections.delete(socket));
   });
 
-  async function serve(socket: TLSSocket) {
+  // I6: the snapshot keyring's envelope, keyed only by IDs the keyring resolves (an intake or unknown ID resolves to none).
+  const encryption = keys && new ArtifactEncryption(keyId => keys.keyring.unwrap(keyId));
+  const artifact = async (opcode: number, role: 'worker' | 'writer', body: Buffer): Promise<object> => {
+    if (!keys || !encryption) throw new Error('denied');
+    if (opcode === snapshotActiveOpcode) {
+      if (role !== 'writer' || body.length !== 0) throw new Error('denied');
+      return { keyId: await keys.keyring.activeId().catch(() => { throw new Error('denied'); }) };
+    }
+    const json: unknown = JSON.parse(body.toString('utf8'));
+    if (opcode === snapshotSealOpcode) {
+      if (role !== 'writer') throw new Error('denied');
+      const request = SnapshotSealRequest.parse(json);
+      const plaintext = Buffer.from(request.plaintext, 'base64');
+      if (plaintext.byteLength > snapshotFileBytesLimit || sha256(plaintext) !== request.binding.reference.digest) throw new Error('denied');
+      const sealed = await encryption.seal(request.keyId, plaintext, request.binding).catch(() => { throw new Error('denied'); });
+      return { keyId: request.keyId, ciphertext: sealed.toString('base64') };
+    }
+    if (opcode === snapshotOpenOpcode) {
+      if (role !== 'worker') throw new Error('denied');
+      const request = SnapshotOpenRequest.parse(json);
+      const opened = await encryption.open(request.keyId, Buffer.from(request.ciphertext, 'base64'), request.binding)
+        .catch(() => { throw new Error('denied'); });
+      if (opened.byteLength > snapshotFileBytesLimit || sha256(opened) !== request.binding.reference.digest) throw new Error('denied');
+      return { plaintext: opened.toString('base64') };
+    }
+    throw new Error('denied');
+  };
+
+  async function serve(socket: TLSSocket, role: 'worker' | 'writer') {
     const call = socketCall(socket);
     const timer = setTimeout(call.stop, 5_000);
     timer.unref();
-    const request = await readFrame(socket, call, 2, snapshotRequestCap).finally(() => clearTimeout(timer));
+    // The frame bound is the largest operation's; each operation is bounded again once its opcode is known.
+    const request = await readFrame(socket, call, 1, Math.max(snapshotRequestCap, snapshotArtifactCap)).finally(() => clearTimeout(timer));
     let reply: Buffer;
     try {
-      if (request[0] !== snapshotReadOpcode) throw new Error('denied');
+      if (request[0] !== snapshotReadOpcode) {
+        const json = JSON.stringify(await artifact(request[0]!, role, request.subarray(1)));
+        reply = frame(1 + Buffer.byteLength(json));
+        frameBody(reply)[0] = statusCodes.indexOf('ok');
+        frameBody(reply).write(json, 1, 'utf8');
+        if (!socket.destroyed) socket.end(reply);
+        return;
+      }
+      if (role !== 'worker' || request.length > snapshotRequestCap) throw new Error('denied');
       const target = SnapshotReadRequest.parse(JSON.parse(request.subarray(1).toString('utf8')));
       if (!sameScope(target, scope)) throw new Error('denied');
       const result = await read(target, AbortSignal.timeout(60_000));

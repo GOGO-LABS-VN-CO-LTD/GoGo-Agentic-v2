@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { EvidenceRefSchema, id, ScopeSchema } from '../contracts/scope.ts';
 import { snapshotFileBytesLimit } from './telegram-snapshot.ts';
 
 // TGP-P1b step 5 (#574, Owner 2026-12-26: dev/policy/decisions-log.md): the worker <-> GitHub snapshot reader wire. The
@@ -31,3 +32,19 @@ export const SnapshotReadReply = z.strictObject({
   files: z.array(z.strictObject({ path: snapshotPath, bytes: z.base64() })).min(1).max(snapshotMaxPaths),
 });
 export type SnapshotReadReply = z.infer<typeof SnapshotReadReply>;
+
+// TGP-P1b I6 (#574, tgp1b-snapshot-key-design.md §2): the same reader process holds the snapshot keyring. The trusted
+// writer's identity asks for the active snapshot key ID (opcode 4, no body) and seals each verified file under the ID it
+// pinned for the whole write (opcode 2); the reasoning worker's identity opens a stored artifact by its stored ID,
+// ciphertext and original binding (opcode 3). Each operation is admitted for one peer identity only.
+export const snapshotSealOpcode = 2;
+export const snapshotOpenOpcode = 3;
+export const snapshotActiveOpcode = 4;
+// One file at the byte limit, sealed (version, nonce, tag: 29 bytes) and base64-encoded, plus its binding.
+export const snapshotArtifactCap = 1 + Math.ceil((snapshotFileBytesLimit + 29) * 4 / 3) + 16 * 1024;
+const ArtifactBinding = z.strictObject({ scope: ScopeSchema, brainId: id, reference: EvidenceRefSchema });
+export const SnapshotSealRequest = z.strictObject({ keyId: id, binding: ArtifactBinding, plaintext: z.base64() });
+export const SnapshotOpenRequest = z.strictObject({ keyId: id, binding: ArtifactBinding, ciphertext: z.base64() });
+export const SnapshotSealReply = z.strictObject({ keyId: id, ciphertext: z.base64() });
+export const SnapshotOpenReply = z.strictObject({ plaintext: z.base64() });
+export const SnapshotActiveReply = z.strictObject({ keyId: id });

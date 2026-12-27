@@ -374,11 +374,11 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
   const replan = verb === 'replan' || verb === 'prepare-replan' || verb === 'replan-owner-evidence';
   const handover = verb === 'handover' || verb === 'status';
   const attemptVerb = ['export', 'attest', 'attest-export', 'attest-import'].includes(verb ?? '') || readback || handover;
-  const workerOnly = attemptVerb || verb === 'await-claim' || verb === 'resume-claim' || (replan && verb !== 'replan-owner-evidence');
+  const workerOnly = attemptVerb || verb === 'await-claim' || verb === 'resume-claim' || verb === 'resume-probe' || (replan && verb !== 'replan-owner-evidence');
   // For resume, this identifies the predecessor. The scheduler picks the successor.
   const claimRequestId = workerOnly && !replan ? id.parse(args[4]) : undefined;
-  // The renewal probe resolves and checks both principals in read-only snapshots, without lock_open_gate.
-  const readOnly = verb === 'renew-probe' ? { readOnly: true } as const : undefined;
+  // The renewal and resume probes resolve and check their principals in read-only snapshots, without lock_open_gate.
+  const readOnly = verb === 'renew-probe' || verb === 'resume-probe' ? { readOnly: true } as const : undefined;
   const owner = workerOnly ? undefined : await host.resolve('owner', readOnly);
   const finalize = verb === 'finalize' || verb === 'abandon';
   const quarantineVerb = verb === 'quarantines' || verb === 'quarantine-reject' || verb === 'quarantine-adopt';
@@ -1501,6 +1501,24 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
         throw error;
       });
       return { ...result, admitted };
+    }
+    if (verb === 'resume-probe') {
+      // Read-only (#587), same arguments as resume-claim: the worker's own claim-successor checks, in READ ONLY snapshots
+      // with no turn or Goal lock, no write, no Temporal and no model start. `drift` exits 1.
+      const context = worker!.context;
+      const readClaim = { ...dispatchRead, readOnly: true } as const;
+      const predecessor = await db.run(context, readClaim, sql => readSchedulerClaim(sql, path.scope, claimRequestId!));
+      requirePilot(predecessor, 'resume_probe_claim');
+      const request = ResumeClaimSchema.parse({ path: predecessor.claim.path, planDigest: digest.parse(reviewId),
+        scopeEpoch: z.string().regex(/^(0|[1-9][0-9]*)$/u).transform(Number).parse(confirmation),
+        predecessorRequestId: predecessor.claim.requestId, checkpointDigest: args[5],
+        expectedGeneration: z.string().regex(/^(0|[1-9][0-9]*)$/u).transform(Number).parse(args[6]), commandId: args[7] });
+      const classified = await schedulerFor(request).scheduler.classifyResume(context, request);
+      const record = { probe: 'resume-classification', goalId: request.path.goalId, planId: request.path.planId,
+        taskId: request.path.taskId, planDigest: request.planDigest, scopeEpoch: request.scopeEpoch,
+        predecessorRequestId: request.predecessorRequestId, checkpointDigest: request.checkpointDigest,
+        expectedGeneration: request.expectedGeneration, commandId: request.commandId, ...classified };
+      return JSON.parse(canonicalize(1, record)) as typeof record;
     }
     if (verb === 'renew-export') {
       const [, , kind, successorId, commandId, nonce, ttlSeconds] = args;

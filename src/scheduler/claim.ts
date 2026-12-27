@@ -5,10 +5,12 @@ import type { PlanVersion } from '../contracts/domain.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, id, PlanPathSchema, revision, samePlan, sameSubject, sameTask, TaskPathSchema } from '../contracts/scope.ts';
-import { goalKey, latestPlanDecision, loadPlan, lockGoal, requestGoalClosed } from '../persistence/commands.ts';
+import { goalKey, HeadSchema, latestPlanDecision, loadPlan, lockGoal, requestGoalClosed } from '../persistence/commands.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
+import { proveRenewalContinuity, renewalTips } from '../persistence/renewal-continuity.ts';
 import { checkClaimCheckpoint } from '../persistence/run-checkpoint.ts';
+import type { GoalHeadContinuity } from '../persistence/run-checkpoint.ts';
 
 const binding = { planDigest: digest, scopeEpoch: revision };
 const QueueSchema = z.strictObject({ path: PlanPathSchema, ...binding });
@@ -54,7 +56,7 @@ async function currentPlan(sql: Sql, context: TenantContext, queue: Queue, locke
       || approval.planDigest !== queue.planDigest || approval.scopeEpoch !== queue.scopeEpoch
       || approval.planRevision !== plan.revision || approval.effectiveConfigDigest !== plan.effectiveConfigDigest
       || approval.grantSnapshotDigest !== plan.grantSnapshotDigest) return null;
-  return { plan, approvalId: approval.approvalId };
+  return { plan, approval, approvalId: approval.approvalId };
 }
 
 export async function completedTasks(sql: Sql, plan: PlanVersion, expectedDigest: string) {
@@ -169,6 +171,29 @@ async function hasExecutionEvidence(sql: Sql, path: SchedulerClaim['path'], pred
   return row?.needs_reconcile !== false;
 }
 
+// The checkpointed head may have moved by run renewals alone since CP2 (#587). Every other ref stays full-digest.
+function renewalContinuity(sql: Sql, request: ResumeClaim, current: NonNullable<Awaited<ReturnType<typeof currentPlan>>>,
+  steps?: { count: number }): GoalHeadContinuity {
+  return async (head, original, checkpoint) => {
+    const edges = await proveRenewalContinuity(sql, { path: request.path, environmentId: checkpoint.environmentId,
+      logicalRunId: checkpoint.logicalRunId, requestRevision: checkpoint.requestRevision, scopeEpoch: request.scopeEpoch,
+      generation: request.expectedGeneration, plan: current.plan, approval: current.approval }, head, original);
+    if (steps && edges) steps.count = edges.length;
+    return edges !== null;
+  };
+}
+
+const sameResumeBinding = (receipt: NonNullable<Awaited<ReturnType<typeof readClaimSuccession>>>, request: ResumeClaim) =>
+  receipt.checkpointDigest === request.checkpointDigest && receipt.expectedGeneration === request.expectedGeneration
+    && receipt.commandId === request.commandId;
+
+export type ResumeClassification = { status: 'committed' | 'ready' | 'needs_renew' | 'drift'; reasons: string[];
+  checkpoint: 'exact' | 'renewed' | null; renewalSteps: number;
+  successor: { requestId: string; commandId: string; leaseEpoch?: number } | null;
+  renewals: { kind: string; root: { grantId: string; revision: number; revokeEpoch: number };
+    tip: { grantId: string; revision: number; revokeEpoch: number } | null; expiresAt: string | null; live: boolean }[];
+  observedAt: string };
+
 export class Scheduler {
   constructor(private readonly broker: ConnectionBroker,
     private readonly checkClaim?: (sql: Sql) => Promise<void>,
@@ -256,6 +281,8 @@ export class Scheduler {
         if (receipt.checkpointDigest !== checkpointDigest || receipt.expectedGeneration !== expectedGeneration) {
           return { status: 'stale_checkpoint' } as const;
         }
+        // A lost ACK replays only the same tuple: checkpoint, generation and command ID (#587).
+        if (!sameResumeBinding(receipt, request)) return deny('command_id_conflict');
         const claim = { ...prior.claim, requestId: receipt.requestId };
         return { ...receipt, status: 'resumed', resumeFrom: 'claim_successor', claim } as const;
       }
@@ -274,7 +301,8 @@ export class Scheduler {
         return { status: 'stale_checkpoint' } as const;
       }
       await this.checkClaim?.(sql);
-      const checkpoint = await checkClaimCheckpoint(sql, path, checkpointDigest, prior.claim);
+      const checkpoint = await checkClaimCheckpoint(sql, path, checkpointDigest, prior.claim,
+        renewalContinuity(sql, request, current));
       if (!checkpoint) return { status: 'stale_checkpoint' } as const;
       const { reconcileRequired, logicalRunId, requestRevision } = checkpoint;
       if (postLease && verifyPostLease && !await verifyPostLease(sql, logicalRunId)) {
@@ -306,6 +334,57 @@ export class Scheduler {
       return { logicalRunId, requestRevision, predecessorRequestId, requestId, checkpointDigest, expectedGeneration, commandId,
         ...(leaseEpoch !== undefined && { leaseEpoch }),
         status: 'resumed', resumeFrom: 'claim_successor', claim: { ...prior.claim, requestId } } as const;
+    });
+  }
+
+  // Read-only twin of `resume` for the host kit (#587): the same tuple, receipt, head, plan and checkpoint checks
+  // (including renewal continuity) plus the three renewal tips, in one READ ONLY snapshot with no turn lock, no Goal
+  // lock and no write. `committed`: the receipt for exactly this tuple exists, resume replays it. `ready`: no receipt,
+  // the checkpoint holds and every tip is live. `needs_renew`: the same, but a tip has expired. `drift`: anything else.
+  // Claim expiry, lease, execution evidence and local absence remain `resume`'s own checks.
+  classifyResume(context: TenantContext, input: ResumeClaim): Promise<ResumeClassification> {
+    requireWorker(context);
+    const request = ResumeClaimSchema.parse(input);
+    const { path, planDigest, scopeEpoch, predecessorRequestId, checkpointDigest, expectedGeneration } = request;
+    requireContext(context, path.scope, context.scopeEpoch);
+    return this.broker.run(context, { ...dispatch, readOnly: true }, async sql => {
+      const { rows: [authority] } = await sql.query('SELECT v2.claim_successor_dispatch($1,$2) AS allowed', [...goalKey(path)]);
+      if (authority?.allowed !== true) return deny('scheduler_resume_denied');
+      const observedAt = z.date().parse((await sql.query('SELECT clock_timestamp() AS now')).rows[0]?.now);
+      const report = (status: ResumeClassification['status'], reasons: string[],
+        extra: Partial<Omit<ResumeClassification, 'status' | 'reasons' | 'observedAt'>> = {}): ResumeClassification =>
+        ({ status, reasons, checkpoint: null, renewalSteps: 0, successor: null, renewals: [], ...extra,
+          observedAt: observedAt.toISOString() });
+      const prior = await readSchedulerClaim(sql, path.scope, predecessorRequestId);
+      if (!prior || !sameTask(prior.claim.path, path) || prior.claim.planDigest !== planDigest
+          || prior.claim.scopeEpoch !== scopeEpoch) return report('drift', ['predecessor_claim']);
+      const { rows: heads } = await sql.query('SELECT * FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)', [...goalKey(path)]);
+      const head = heads.length === 1 ? HeadSchema.parse(heads[0]) : deny('goal_unavailable');
+      if (await requestGoalClosed(sql, path, head)) return report('drift', ['terminal']);
+      if (head.plan_id !== path.planId || head.scope_epoch !== scopeEpoch) return report('drift', ['goal_head_binding']);
+      const receipt = await readClaimSuccession(sql, path, predecessorRequestId, 'predecessor');
+      if (receipt) {
+        if (!sameResumeBinding(receipt, request)) return report('drift', ['receipt_binding']);
+        return report('committed', [], { successor: { requestId: receipt.requestId, commandId: receipt.commandId,
+          ...(receipt.leaseEpoch !== undefined && { leaseEpoch: receipt.leaseEpoch }) } });
+      }
+      if (head.recovery_generation !== expectedGeneration) return report('drift', ['recovery_generation']);
+      const current = await currentPlan(sql, context, request, head);
+      if (!current || current.approvalId !== prior.claim.approvalId) return report('drift', ['plan_binding']);
+      const steps = { count: 0 };
+      if (!await checkClaimCheckpoint(sql, path, checkpointDigest, prior.claim, renewalContinuity(sql, request, current, steps))) {
+        return report('drift', ['checkpoint']);
+      }
+      const checkpoint = steps.count ? 'renewed' : 'exact';
+      const renewals = (await renewalTips(sql, { path, plan: current.plan, approval: current.approval })).map(({ kind, root, tip }) => ({
+        kind, root: { grantId: root.grantId, revision: root.revision, revokeEpoch: root.revokeEpoch },
+        tip: tip ? { grantId: tip.grantId, revision: tip.revision, revokeEpoch: tip.revokeEpoch } : null,
+        expiresAt: tip?.expiresAt ?? null, live: tip !== undefined && Date.parse(tip.expiresAt) > observedAt.getTime() }));
+      const extra = { checkpoint, renewalSteps: steps.count, renewals } as const;
+      const broken = renewals.filter(renewal => !renewal.tip);
+      if (broken.length) return report('drift', broken.map(renewal => 'renewal_chain:' + renewal.kind), extra);
+      const expired = renewals.filter(renewal => !renewal.live);
+      return report(expired.length ? 'needs_renew' : 'ready', expired.map(renewal => 'renewal_expired:' + renewal.kind), extra);
     });
   }
 

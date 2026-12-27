@@ -206,6 +206,8 @@ void test('CI requires direct Temporal cases in each slot', async t => {
   await writeFile(join(directory, 'npm'), '#!/bin/sh\ntest "$1" = run && test "$2" = "$EXPECTED_SCRIPT" && cat tap.log\n', { mode: 0o700 });
 
   await symlink(fileURLToPath(new URL('../../tools', import.meta.url)), join(directory, 'tools'));
+  // #576 review F-01: integration-cognee is graded by tools/integration-one-gate.ts, which needs tsx.
+  await symlink(fileURLToPath(new URL('../../node_modules', import.meta.url)), join(directory, 'node_modules'));
 
   const temporalShards = integrationShards.filter(shard => shard.kind === 'temporal');
   assert.deepEqual(temporalShards.map(shard => shard.name).sort(),
@@ -226,14 +228,31 @@ void test('CI requires direct Temporal cases in each slot', async t => {
       `ok 1 - container builder\n# Subtest: ${title}\n        ok 1 - nested case\n` +
       Array.from({ length: count }, (_, i) => `    ok ${i + 1} - direct case\n`).join('') +
       `${outcome}\n# tests ${count + 3}\n# fail 0\n# skipped 0\n# todo 0\n`;
-    const cases = (name === dispatchPlannerSlot || name === critiqueASlot || name === critiqueBSlot || name === transitionCloseSlot) ? pilotReportsFor(name) : [
+    // #576 review F-01: integration-cognee uses the trusted-admission parser, which also needs the suite plan and one
+    // complete TAP summary, so its reports carry them; the refused shapes are the same as for the awk-graded slots.
+    const strict = (count: number, options: { suite?: string; outcome?: string; skipped?: number; todo?: number } = {}) => {
+      const suite = options.suite ?? title;
+      return ['TAP version 13', `# Subtest: ${suite}`, '        # Subtest: nested case', '        ok 1 - nested case', '        1..1',
+        ...Array.from({ length: count }, (_, i) => `    ok ${i + 1} - direct case ${i}`), `    1..${count}`,
+        `ok 1 - ${suite}${options.outcome ?? ''}`, '1..1', `# tests ${count + 2}`, `# pass ${count + 2}`, '# fail 0', '# cancelled 0',
+        `# skipped ${options.skipped ?? 0}`, `# todo ${options.todo ?? 0}`, ''].join('\n');
+    };
+    const cognee = name === 'integration-cognee' ? [
+      { label: 'full suite', log: strict(minimum), passes: true },
+      { label: 'helper and nested cases do not replace a direct case', log: strict(minimum - 1), passes: false },
+      { label: 'wrong suite', log: strict(minimum, { suite: 'Other suite' }), passes: false },
+      { label: 'skipped suite', log: strict(minimum, { outcome: ' # SKIP' }), passes: false },
+      { label: 'skipped test', log: strict(minimum, { skipped: 1 }), passes: false },
+      { label: 'TODO test', log: strict(minimum, { todo: 1 }), passes: false },
+    ] : undefined;
+    const cases = cognee ?? ((name === dispatchPlannerSlot || name === critiqueASlot || name === critiqueBSlot || name === transitionCloseSlot) ? pilotReportsFor(name) : [
       { label: 'full suite', log: report(minimum), passes: true },
       { label: 'helper and nested cases do not replace a direct case', log: report(minimum - 1), passes: false },
       { label: 'wrong suite', log: report(minimum).replaceAll(title, 'Other suite'), passes: false },
       { label: 'skipped suite', log: report(minimum, `ok 2 - ${title} # SKIP`), passes: false },
       { label: 'skipped test', log: report(minimum).replace('# skipped 0', '# skipped 1'), passes: false },
       { label: 'TODO test', log: report(minimum).replace('# todo 0', '# todo 1'), passes: false },
-    ];
+    ]);
     for (const { label, log, passes } of cases) {
       await t.test(`${name}: ${label}`, async () => {
         await writeFile(join(directory, 'tap.log'), log);

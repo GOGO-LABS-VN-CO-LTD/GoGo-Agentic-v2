@@ -435,6 +435,11 @@ jobs:
           set -o pipefail
           npm run "$TEMPORAL_SCRIPT" 2>&1 | tee temporal-integration.log
           case "$TEMPORAL_SLOT" in
+            integration-cognee)
+              # #576 review F-01: the trusted-admission parser (one TAP summary, unique direct ordinals, policy floor).
+              node --import tsx tools/integration-one-gate.ts "$TEMPORAL_SLOT" temporal-integration.log
+              exit
+              ;;
             integration-temporal-pilot|integration-temporal-pilot-dispatch-planner|integration-temporal-pilot-transition-close|integration-temporal-pilot-critique|integration-temporal-pilot-critique-a|integration-temporal-pilot-critique-b)
               node tools/trusted-admission/temporal-pilot.ts temporal-integration.log "$TEMPORAL_MINIMUM" "$TEMPORAL_SLOT"
               exit

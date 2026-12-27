@@ -77,6 +77,10 @@ export function planCogneeRun(root: string, env: CogneeEnv, host: CogneeHost): C
 
   if (hosted.length === hostedKeys.length) {
     if (env.GITHUB_ACTIONS !== 'true') refuse('GITHUB_ACTIONS must be true on hosted CI');
+    // Review F-02: hosted mode never applies inside the admission guest, which must pass the guest checks below.
+    if (env.HOME === guestHome || env.DOCKER_HOST === guestDockerHost || env.V2_DOCKER_HOST === guestDockerHost) {
+      refuse('hosted CI keys in the admission guest environment');
+    }
     const temp = directory(env.RUNNER_TEMP ?? '', 'RUNNER_TEMP');
     const modelsDir = directory(env.F05_HOSTED_MODELS_DIR ?? '', 'F05_HOSTED_MODELS_DIR');
     if (inside(temp, checkout) || !inside(modelsDir, temp) || modelsDir === temp) {

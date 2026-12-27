@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -227,6 +227,8 @@ void test('#576 the wrapper refuses every other environment before any oracle ca
     ['not admission', () => ({ host: { uid: () => 0 } })],
     ['Ryuk enabled', () => ({ env: { ...guestEnv, TESTCONTAINERS_RYUK_DISABLED: undefined } })],
     ['mixed guest and hosted', f => ({ env: { ...guestEnv, F05_HOSTED_MODELS_DIR: f.hostedModels } })],
+    // Review F-02: a complete, valid hosted environment layered onto the admission guest environment.
+    ['full guest plus complete hosted', f => ({ env: { ...guestEnv, ...f.hostedEnv } })],
     ['scratch inside the checkout', f => ({ host: { guestScratchParent: f.checkout } })],
     ['hosted cache outside RUNNER_TEMP', f => ({ env: { ...f.hostedEnv, F05_HOSTED_MODELS_DIR: f.cache } })],
     ['hosted without GITHUB_ACTIONS=true', f => ({ env: { ...f.hostedEnv, GITHUB_ACTIONS: 'false' } })],
@@ -254,16 +256,22 @@ void test('#576 the wrapper refuses every other environment before any oracle ca
 
 // ---- TAP gate (TA, guest-like, integration-one) and the hosted temporal step ----
 
-function cogneeTap(direct: number, options: { nested?: boolean; suffix?: string; twice?: boolean } = {}) {
+type TapOptions = { nested?: boolean; suffix?: string; twice?: boolean; unrelated?: boolean; repeatOrdinal?: boolean };
+function cogneeTap(direct: number, options: TapOptions = {}) {
   assert.ok(gate?.kind === 'tap');
   const cases = Array.from({ length: direct }, (_, i) => [
     `    # Subtest: F-05 case ${i}`,
     ...(options.nested && i === 0 ? ['        # Subtest: nested', '        ok 1 - nested', '        1..1'] : []),
-    `    ok ${i + 1} - F-05 case ${i}${i === direct - 1 ? options.suffix ?? '' : ''}`,
+    `    ok ${options.repeatOrdinal && i === direct - 1 ? i : i + 1} - F-05 case ${i}${i === direct - 1 ? options.suffix ?? '' : ''}`,
   ]).flat();
   const total = direct + 1 + (options.nested ? 1 : 0);
   const stream = ['TAP version 13', `# Subtest: ${gate.title}`, ...cases, `    1..${direct}`, `ok 1 - ${gate.title}`, '1..1',
     `# tests ${total}`, '# suites 0', `# pass ${total}`, '# fail 0', '# cancelled 0', '# skipped 0', '# todo 0'].join('\n');
+  // A second, differently named, passing TAP stream after the Cognee suite (review F-01).
+  const unrelated = ['TAP version 13', '# Subtest: unrelated.test.ts', '    ok 1 - unrelated case', '    1..1',
+    'ok 1 - unrelated.test.ts', '1..1', '# tests 2', '# suites 0', '# pass 2', '# fail 0', '# cancelled 0', '# skipped 0',
+    '# todo 0'].join('\n');
+  if (options.unrelated) return `${stream}\n${unrelated}\n`;
   return options.twice ? `${stream}\n${stream}\n` : `${stream}\n`;
 }
 
@@ -273,6 +281,8 @@ void test('#576 integration-cognee TAP: one named suite with 35 direct passes, n
   assert.ok(slotGateProblem(slot, cogneeTap(35, { suffix: ' # SKIP not configured' }), policyText), 'SKIP');
   assert.ok(slotGateProblem(slot, cogneeTap(35, { suffix: ' # TODO later' }), policyText), 'TODO');
   assert.ok(slotGateProblem(slot, cogneeTap(35, { twice: true }), policyText), 'two TAP summaries');
+  assert.ok(slotGateProblem(slot, cogneeTap(35, { unrelated: true }), policyText), 'a second, unrelated TAP stream');
+  assert.ok(slotGateProblem(slot, cogneeTap(35, { repeatOrdinal: true }), policyText), 'a repeated direct ordinal');
 });
 
 void test('#576 the hosted temporal gate applies the same floor to integration-cognee', t => {
@@ -284,9 +294,15 @@ void test('#576 the hosted temporal gate applies the same floor to integration-c
   assert.equal(rest[0], 'npm run "$TEMPORAL_SCRIPT" 2>&1 | tee temporal-integration.log');
   const work = mkdtempSync(join(tmpdir(), 'cognee-hosted-gate-'));
   t.after(() => rmSync(work, { recursive: true, force: true }));
+  // The step runs from the checkout root: the gate script, its policy and tsx resolve from there.
+  for (const entry of ['tools', 'node_modules', 'package.json']) symlinkSync(join(repository, entry), join(work, entry));
+  // Review F-01: Cognee goes through the trusted-admission parser, run from the symlinked checkout layout.
+  const gateCommand = 'node --import tsx tools/integration-one-gate.ts "$TEMPORAL_SLOT" temporal-integration.log';
+  const runnable = rest.slice(1).join('\n');
+  assert.equal(runnable.split(gateCommand).length, 2, 'the Cognee case runs the integration-one gate once');
   const grade = (tap: string) => {
     writeFileSync(join(work, 'temporal-integration.log'), tap);
-    return spawnSync('bash', ['-eo', 'pipefail', '-c', rest.slice(1).join('\n')], { cwd: work, encoding: 'utf8',
+    return spawnSync('bash', ['-eo', 'pipefail', '-c', runnable], { cwd: work, encoding: 'utf8',
       env: { PATH: process.env.PATH, TEMPORAL_SLOT: slot, TEMPORAL_TITLE: gate.title, TEMPORAL_MINIMUM: String(gate.minimum) } }).status;
   };
   assert.equal(grade(cogneeTap(35)), 0);
@@ -294,4 +310,7 @@ void test('#576 the hosted temporal gate applies the same floor to integration-c
   assert.notEqual(grade(cogneeTap(35, { suffix: ' # SKIP not configured' })), 0);
   assert.notEqual(grade(cogneeTap(35, { suffix: ' # TODO later' })), 0);
   assert.notEqual(grade(cogneeTap(35, { twice: true })), 0);
+  // Review F-01: a valid suite followed by another passing stream, and 35 ok lines with a repeated ordinal.
+  assert.deepEqual({ unrelated: grade(cogneeTap(35, { unrelated: true })) !== 0, repeatedOrdinal: grade(cogneeTap(35, { repeatOrdinal: true })) !== 0 },
+    { unrelated: true, repeatedOrdinal: true }, 'both are refused');
 });

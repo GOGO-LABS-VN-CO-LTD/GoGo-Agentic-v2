@@ -226,9 +226,13 @@ void test('#574 trusted claimed-turn definers are split between the adapter and 
   }
   assert.deepEqual(held('claimed_evidence_valid'), ['v2_policy']);
   // tgp1b-3c.md Q1 (0124): the CLI critic's entry and facts belong to the launcher supervisor; the shared CAS body is private.
-  for (const fn of ['dispatch_claimed_cli_turn', 'record_telegram_planning_cli_receipt', 'record_telegram_planning_session_end']) {
+  // 0133: its receipt commits only with the sealed critic envelope; the receipt-only writer is held by nobody, and the
+  // attester's readback of the envelope is v2_app gated to the critique writer's login inside the definer.
+  for (const fn of ['dispatch_claimed_cli_turn', 'record_telegram_planning_cli_observation', 'record_telegram_planning_session_end']) {
     assert.deepEqual(held(fn), ['v2_planner_supervisor'], fn);
   }
+  assert.deepEqual(held('record_telegram_planning_cli_receipt'), []);
+  assert.deepEqual(held('telegram_planning_critic_observation'), ['v2_app']);
   assert.deepEqual(held('claimed_dispatch_cas'), ['v2_policy']);
   const bootstrap = readFileSync(new URL('../../deploy/g5/bootstrap.sql', import.meta.url), 'utf8');
   // The bootstrap groups end with the planner roles and the artifact key registrar (0130).

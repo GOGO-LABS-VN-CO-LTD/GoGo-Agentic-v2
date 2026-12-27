@@ -1089,7 +1089,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const caseAdmin = pool(name);
     const caseApp = pool(name, 'app', 2);
     const caseRuntimeAdmin = pool(name, 'runtime_admin');
-    suite.after(async () => { await Promise.all([close(caseRuntimeAdmin), close(caseApp), close(caseAdmin)]); });
+    // The critique attester's login (0131, 0133): the claimed schedule and verdicts.
+    const caseAttester = pool(name, 'critique_attester');
+    suite.after(async () => { await Promise.all([close(caseAttester), close(caseRuntimeAdmin), close(caseApp), close(caseAdmin)]); });
     await inspect(caseAdmin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
       GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
     if (through) await applyHistoricalMigrations(caseAdmin, through);
@@ -1097,7 +1099,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await seedDeployment(caseAdmin);
     await seed(caseAdmin);
     await inspect(caseAdmin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton AND NOT restore_required'));
-    const db = { admin: caseAdmin, app: caseApp, runtimeAdmin: caseRuntimeAdmin, broker: fixtureBroker(caseApp, caseJournal) };
+    const db = { admin: caseAdmin, app: caseApp, runtimeAdmin: caseRuntimeAdmin, attester: caseAttester, broker: fixtureBroker(caseApp, caseJournal) };
     return { db, caseJournal, directory, journalKey };
   }
 
@@ -1176,7 +1178,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const race = pool('v2_telegram_publish', undefined, 2);
       suite.after(() => close(race));
       const { telegramPublishCase } = await import('./telegram-publish.ts');
-      await telegramPublishCase(suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, journal: caseJournal, owner: contexts.gogo,
+      await telegramPublishCase(suite, { admin: db.admin, app: db.app, attester: db.attester, journal: caseJournal, owner: contexts.gogo,
         race });
     });
 
@@ -1196,8 +1198,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const recovery = pool(name, 'recovery');
       suite.after(() => Promise.all([close(race), close(recovery)]).then(() => undefined));
       const races = await import('./telegram-claimed-races.ts');
-      await races[cases](suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, recovery, journal: caseJournal,
-        owner: contexts.gogo, race });
+      await races[cases](suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, recovery, attester: db.attester,
+        journal: caseJournal, owner: contexts.gogo, race });
     });
   }
 
@@ -1207,8 +1209,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     { timeout: 60_000 }, async suite => {
       const { db, caseJournal } = await telegramDatabase(suite, 'v2_telegram_i6b_custody');
       const { telegramSnapshotCustodyCase } = await import('./telegram-snapshot-custody.ts');
-      await telegramSnapshotCustodyCase(suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, journal: caseJournal,
-        owner: contexts.gogo });
+      await telegramSnapshotCustodyCase(suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, attester: db.attester,
+        journal: caseJournal, owner: contexts.gogo });
     });
 
   // TGP-P1b I6 brain key registry (#574, tgp1b-brainkey-decision.md, 0130): built through 0129, rotated, upgraded.
@@ -1244,10 +1246,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('#574 TGP-P1b I6 claimed critique attester writes through v2_critique_writer only', { timeout: 60_000 }, async suite => {
     const name = 'v2_telegram_i6_attester';
     const { db, caseJournal } = await telegramDatabase(suite, name);
-    const attester = pool(name, 'critique_attester');
-    suite.after(() => close(attester).then(() => undefined));
     const { telegramCritiqueAttesterCase } = await import('./telegram-critique-attester.ts');
-    await telegramCritiqueAttesterCase(suite, { admin: db.admin, app: db.app, attester, journal: caseJournal, owner: contexts.gogo });
+    await telegramCritiqueAttesterCase(suite, { admin: db.admin, app: db.app, attester: db.attester, journal: caseJournal, owner: contexts.gogo });
   });
 
   // TGP-P1b I6c-1 claimed evidence factory (#574, tgp1b-i6c-design.md §2): the worker's production composition.
@@ -1255,8 +1255,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     { timeout: 60_000 }, async suite => {
       const { db, caseJournal } = await telegramDatabase(suite, 'v2_telegram_i6c_factory');
       const { telegramClaimedEvidenceFactoryCase } = await import('./telegram-claimed-evidence-factory.ts');
-      await telegramClaimedEvidenceFactoryCase(suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, journal: caseJournal,
-        owner: contexts.gogo });
+      await telegramClaimedEvidenceFactoryCase(suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, attester: db.attester,
+        journal: caseJournal, owner: contexts.gogo });
     });
 
   // TGP-P1b I6c-2 claimed critique schedule (#574, tgp1b-i6c2-schedule.md §1, 0132): derived and attested by the attester core.
@@ -1264,10 +1264,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     { timeout: 90_000 }, async suite => {
       const name = 'v2_telegram_i6c2_schedule';
       const { db, caseJournal } = await telegramDatabase(suite, name);
-      const attester = pool(name, 'critique_attester');
-      suite.after(() => close(attester).then(() => undefined));
       const { telegramClaimedScheduleCase } = await import('./telegram-claimed-schedule.ts');
-      await telegramClaimedScheduleCase(suite, { admin: db.admin, app: db.app, attester, journal: caseJournal, owner: contexts.gogo });
+      await telegramClaimedScheduleCase(suite, { admin: db.admin, app: db.app, attester: db.attester, journal: caseJournal, owner: contexts.gogo });
     });
 
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {

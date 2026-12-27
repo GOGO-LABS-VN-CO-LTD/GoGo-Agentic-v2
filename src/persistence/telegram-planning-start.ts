@@ -173,6 +173,8 @@ const ClaimedState = z.strictObject({ dispatchState: z.enum(['pending', 'dispatc
   author: z.unknown(), reconciled: z.boolean(), invocation: z.unknown(), settlement: z.unknown(), receipt: z.boolean(),
   leaseRemainingMs: z.number().nonnegative() });
 
+const CriticProjection = z.strictObject({ digest });
+
 export function observationBinding(turn: ClaimedTurn, digestValue: string) {
   return { scope: turn.invocation.scope, brainId: 'reasoning-readback', reference: {
     evidenceId: canonicalDigest({ scope: turn.invocation.scope, attemptId: turn.attemptId, invocation: turn.invocation.invocationId }),
@@ -182,7 +184,7 @@ export function observationBinding(turn: ClaimedTurn, digestValue: string) {
 
 // What the sealed observation and the independent settlement must agree on: the request, the served model, the outcome
 // and the billed cost. Units are the verifier's readback alone (tgp1b-cap.md §2).
-const agreedFacts = (record: UsageSettlement) => canonicalDigest({ providerRequestId: record.providerRequestId,
+export const agreedFacts = (record: UsageSettlement) => canonicalDigest({ providerRequestId: record.providerRequestId,
   served: record.served, servedSource: record.servedSource ?? null, outcome: record.outcome, invocation: record.invocation,
   cost: record.cost.kind === 'provider_billed' ? record.cost.amount : record.cost.kind });
 
@@ -260,6 +262,26 @@ export class ClaimedPlanningStore {
     // The sealed observation's own receipt, agreeing with the trusted settlement above (I3b: the critique readback).
     return { usage, output: observation.output, outputDigest: canonicalDigest(observation.output), observationDigest: stored.digest,
       author: state.author == null ? undefined : ClaimedAuthor.parse(state.author), receipt: observation.receipt };
+  }
+
+  // TGP-P1b I6c-2 (0133, tgp1b-obskey-decision.md option 3): a critic turn settles from the receipt the supervisor
+  // committed with its sealed envelope. The worker reads the envelope's digest only (claimed_turn_state projects nothing
+  // else for a `claude_cli` turn) and never opens or sees the review; the attester reads it back and opens it.
+  async settleCritic() {
+    if (this.turn.role !== 'challenger' || this.turn.invocation.route !== 'claude_cli') return deny('claimed_turn_binding');
+    const state = await this.#state();
+    if (!state) return undefined;
+    const projected = CriticProjection.safeParse(state.observation).data;
+    if (state.observation != null && !projected) return deny('claimed_critic_observation_projection');
+    if (!projected) {
+      const usage = await this.#settleClaimed(null);
+      if (usage) return { usage, observationDigest: null };
+      if (state.leaseRemainingMs > 0) throw new ClaimedTurnInProgress(state.leaseRemainingMs);
+      return deny('claimed_planning_reconciliation_required');
+    }
+    if (!state.receipt) return deny('claimed_planning_reconciliation_required');
+    const usage = await this.#settleClaimed(projected.digest) ?? deny('claimed_planning_reconciliation_required');
+    return { usage, observationDigest: projected.digest };
   }
 
   // The planner's reply is sealed as the attempt's candidate only after a verified, succeeded settlement on the pinned

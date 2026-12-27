@@ -33,7 +33,7 @@ import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import type { PlanningClaimReceipt, PlanningClaimRef } from '../../src/persistence/telegram-planning-claim.ts';
 import { ClaimedPlanningStore, CLAIMED_SYNTHESIS_LEASE_MS, startClaimedPlanningTurn } from '../../src/persistence/telegram-planning-start.ts';
 import type { ClaimedStart } from '../../src/persistence/telegram-planning-start.ts';
-import { ClaimedCliDispatch, ClaimedPlannerDispatch, ClaimedProviderRequests, ClaimedReceiptVerifier, ClaimedReconcilePoll,
+import { ClaimedCliDispatch, cliObservation, ClaimedPlannerDispatch, ClaimedProviderRequests, ClaimedReceiptVerifier, ClaimedReconcilePoll,
   ClaimedReconciler, claimedDispatchCorrelation } from '../../src/persistence/telegram-planning-trusted.ts';
 import type { ClaimedDispatchOutcome, CliJournal } from '../../src/persistence/telegram-planning-trusted.ts';
 import { resolveClaimedPlanBindings } from '../../src/persistence/telegram-planning-authority.ts';
@@ -44,7 +44,8 @@ import { claimedRuntimeDigestVersion } from '../../src/planning/telegram-claimed
 import { modelIdentity } from '../../src/reasoning/routes.ts';
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
-import { runClaimedCritique } from '../../src/reasoning/claimed-planning.ts';
+import { runClaimedCritic } from '../../src/reasoning/claimed-planning.ts';
+import { critiqueObservationTestRing, testCritiqueObservationSealer } from '../fixtures/critique-observation-double.ts';
 import { createPlannerDispatchClient } from '../../src/reasoning/planner-ipc-client.ts';
 import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
 
@@ -54,12 +55,14 @@ const denied = (code: string) => (error: unknown) => error instanceof Error && e
 // TGP-P1b (#574, tgp1b-3c.md Q1, tgp1b-step3-review F-01..F-06) against real roles: four critic slots of the winner's
 // attempt, each a claimed turn on the pinned Claude CLI route, prepared and started by the worker (one call, 0 OpenRouter
 // micros, on the same G3 window) and dispatched by the launcher supervisor.
-// * lost ACK: two concurrent IPC requests and a replay spawn one session; the worker never sees the answer, a differing
-//   observation is refused before it is stored, and the reconciler poll closes the start with the supervisor's recorded
-//   end of the bound session, with no OpenRouter lookup; one lost_response settlement.
+// * lost ACK: two concurrent IPC requests and a replay spawn one session; the worker never sees the answer. 0133: the
+//   supervisor committed its sealed envelope with the receipt, so the worker settles the succeeded run from that receipt
+//   by the envelope digest alone (claimed_turn_state projects nothing else); the worker cannot write a critic observation
+//   even with the right digest, and nothing is queued for the reconciler; one settlement.
 // * held: the session launched and its exit record was lost; after its lease the poll alerts (route claude_cli), the
 //   supervisor's restart reports it ambiguous, nothing is released, nothing respawns.
-// * answered: runClaimedCritique starts, dispatches over the socket and completes with the review, which a replay returns.
+// * observed: runClaimedCritic starts, dispatches over the socket and settles `observed` from the receipt (no review on
+//   the worker's wire); a replay settles from storage.
 // The worker, the planner adapter and the verifier cannot reach the CLI entry; the API-only writers refuse a CLI turn.
 // Commits four critic starts (window calls +4); the held and the refused revoked start keep their reservations.
 export async function telegramPlanningCliDispatchCases(input: {
@@ -509,6 +512,8 @@ export async function telegramPlanningCliDispatchCases(input: {
     `SELECT v2.dispatch_claimed_cli_turn('${lostTurn.turnId}', '${lostStart.leaseId}', '${lostTurn.tool.manifestId}', '${session}')`,
     `SELECT v2.record_telegram_planning_cli_launch('${lostTurn.turnId}', '${session}')`,
     `SELECT v2.record_telegram_planning_cli_receipt('${lostTurn.turnId}', '${session}', '${'0'.repeat(64)}', '{}'::jsonb)`,
+    `SELECT v2.record_telegram_planning_cli_observation('${lostTurn.turnId}', '${session}', '{}'::jsonb, '{}'::jsonb)`,
+    `SELECT v2.telegram_planning_critic_observation('${lostTurn.turnId}')`,
     `SELECT v2.record_telegram_planning_session_end('${lostTurn.turnId}', 'p', '${session}', '${evidence}'::jsonb)`,
     'SELECT v2.open_claimed_cli_sessions()',
     `SELECT v2.claimed_dispatch_cas('${lostTurn.turnId}', '${lostStart.leaseId}', 'challenger', 'claude_cli')`,
@@ -523,6 +528,9 @@ export async function telegramPlanningCliDispatchCases(input: {
   await assert.rejects(new ClaimedPlannerDispatch(admin, environmentId, () => Promise.reject(new Error('posted')))
     .dispatch(lostTurn, lostStart.leaseId, 'Critique'), denied('claimed_turn_binding'));
   assert.equal((await asRole('v2_planner_adapter', 'SELECT v2.dispatch_claimed_turn($1,$2) AS d', [lostTurn.turnId, lostStart.leaseId]))?.d, null);
+  // 0133: the supervisor's old receipt writer is closed (a receipt without its sealed envelope cannot commit).
+  await assert.rejects(asRole('v2_planner_supervisor', `SELECT v2.record_telegram_planning_cli_receipt($1,$2,$3,'{}'::jsonb)`,
+    [lostTurn.turnId, session, '0'.repeat(64)]), (error: unknown) => sqlState(error) === '42501');
   // The supervisor's entry refuses another launcher pin and binds nothing.
   assert.equal((await asRole('v2_planner_supervisor', 'SELECT v2.dispatch_claimed_cli_turn($1,$2,$3,$4) AS d',
     [lostTurn.turnId, lostStart.leaseId, live.turn.tool.manifestId, session]))?.d, null);
@@ -544,7 +552,9 @@ export async function telegramPlanningCliDispatchCases(input: {
       served: lostTurn.invocation.requested, servedSource: 'provider_reported' as const, providerRequestId: null, completedTurn: true as const },
     output };
   };
-  const supervisor = new ClaimedCliDispatch(admin, environmentId, lostTurn.tool.manifestId, spawn, journal);
+  // TEST DOUBLE ONLY: the seal/open port's test box (the libsodium codec lands with its dependency).
+  const sealers = [testCritiqueObservationSealer(critiqueObservationTestRing(), 'critique-observation-test-v1', environmentId, claims.scope)];
+  const supervisor = new ClaimedCliDispatch(admin, environmentId, lostTurn.tool.manifestId, spawn, journal, sealers);
   const runs: Promise<unknown>[] = [];
   const server = await listenPlannerAdapter({ ...certs.trust, ...certs.broker, workerUri: 'urn:gogo:worker', path }, {
     dispatch: (turn: ClaimedTurn, leaseId: string, prompt: string) => {
@@ -564,7 +574,7 @@ export async function telegramPlanningCliDispatchCases(input: {
     // Every racer runs on `race`; the one-connection `admin` pool only observes.
     const { race } = input;
     assert.ok(race, 'the revoke-vs-dispatch races need their own pool');
-    const raceSupervisor = new ClaimedCliDispatch(race, environmentId, lostTurn.tool.manifestId, spawn, journal);
+    const raceSupervisor = new ClaimedCliDispatch(race, environmentId, lostTurn.tool.manifestId, spawn, journal, sealers);
     const revokeHeld = holdInTransaction('CLI revoke-first');
     const revoking = pending(revokeTelegramPlanningDirectInput(race, binding, 'direct-input-1', revokeHeld.hook));
     const revokePid = await holderPid(revokeHeld, [revoking]);
@@ -596,9 +606,12 @@ export async function telegramPlanningCliDispatchCases(input: {
       new ClaimedReceiptVerifier(admin, environmentId, () => Promise.resolve({ kind: 'missing' })));
     const lostReceipt = { raw: { source: 'claude_result' as const, eventId: sessions[0]!, usage: { input_tokens: 4, output_tokens: 2 } },
       served: lostTurn.invocation.requested, servedSource: 'provider_reported' as const, providerRequestId: null, completedTurn: true as const };
-    // The session has launched but its receipt cannot commit until release.
-    await assert.rejects(store(lostTurn).observe({ output: { findings: [] }, receipt: lostReceipt }), denied('claimed_planning_observation_mismatch'));
-    await assert.rejects(store(lostTurn).observe({ output, receipt: lostReceipt }), denied('claimed_planning_observation_mismatch'));
+    // The session has launched but its receipt cannot commit until release. 0133: the worker never writes a critic
+    // observation, whatever its digest.
+    for (const observed of [{ output: { findings: [] }, receipt: lostReceipt }, { output, receipt: lostReceipt }]) {
+      await assert.rejects(store(lostTurn).observe(observed), (error: unknown) => sqlState(error) === '42501'
+        && error instanceof Error && error.message === 'telegram_planning_observation_supervisor_only');
+    }
     assert.equal((await one('SELECT observation IS NULL AS empty FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2',
       [scope, lostTurn.turnId]))?.empty, true);
     release();
@@ -628,7 +641,7 @@ export async function telegramPlanningCliDispatchCases(input: {
     const failingJournal: CliJournal = { ...journal, write: () => Promise.reject(new Error('journal_disk')) };
     const casHeld = holdInTransaction('CLI CAS-first');
     const heldRun = pending(new ClaimedCliDispatch(race, environmentId, heldTurn.tool.manifestId,
-      ({ sessionId }) => spawn({ sessionId }), failingJournal, randomUUID, () => undefined, { afterCas: casHeld.hook })
+      ({ sessionId }) => spawn({ sessionId }), failingJournal, sealers, randomUUID, () => undefined, { afterCas: casHeld.hook })
       .dispatch(heldTurn, heldStart.leaseId, 'Critique'));
     const casPid = await holderPid(casHeld, [heldRun]);
     const revokeAfter = pending(revokeTelegramPlanningDirectInput(race, binding, 'direct-input-1'));
@@ -647,15 +660,34 @@ export async function telegramPlanningCliDispatchCases(input: {
     assert.equal(await superuser(`UPDATE v2.telegram_planning_input_authorizations SET revoked_at = NULL
       WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)`, authorization), 1);
 
-    // F-06: the worker's observation differing from the supervisor's bound receipt is refused and not stored.
-    await assert.rejects(store(lostTurn).observe({ output: { findings: [] }, receipt: lostReceipt }), denied('claimed_planning_observation_mismatch'));
-    assert.equal((await one('SELECT observation IS NULL AS empty FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2',
-      [scope, lostTurn.turnId]))?.empty, true);
+    // 0133: the supervisor committed its sealed envelope with the receipt, in one transaction: the envelope's digest is the
+    // canonical observation digest the receipt binds. The worker cannot write it again, not even the stored envelope itself.
+    const committed = z.object({ observation: z.strictObject({ version: z.literal(1), keyId: z.string(), digest: z.string(), ciphertext: z.string() }),
+      envelope_digest: z.string() }).parse(await one(`SELECT st.observation, r.envelope_digest FROM v2.telegram_planning_starts st
+      JOIN v2.telegram_planning_receipts r ON (r.scope_id, r.turn_id) = (st.scope_id, st.turn_id) WHERE st.scope_id = $1 AND st.turn_id = $2`,
+    [scope, lostTurn.turnId]));
+    assert.equal(committed.observation.digest, committed.envelope_digest);
+    assert.equal(committed.envelope_digest, cliObservation(lostReceipt, output).envelope);
+    assert.equal(Buffer.from(committed.observation.ciphertext, 'base64').toString('utf8').includes('Kiểm tra'), false);
+    for (const observed of [{ output: { findings: [] }, receipt: lostReceipt }, { output, receipt: lostReceipt }]) {
+      await assert.rejects(store(lostTurn).observe(observed), (error: unknown) => sqlState(error) === '42501');
+    }
+    await assert.rejects(workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read' }, sql => sql.query(
+      'SELECT v2.record_telegram_planning_observation($1,$2::jsonb)', [lostTurn.turnId, JSON.stringify(committed.observation)])),
+    (error: unknown) => sqlState(error) === '42501');
+    // The worker's readback projects the envelope's digest only.
+    const projected = await workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read' }, async sql =>
+      (await sql.query('SELECT v2.claimed_turn_state($1) AS s', [lostTurn.turnId])).rows[0]?.s as { observation: unknown; receipt: boolean });
+    assert.deepEqual([projected.observation, projected.receipt], [{ digest: committed.envelope_digest }, true]);
 
-    // Both leases end. The worker's lost turn is parked; other-session or generic proofs are refused.
+    // Both leases end. The lost ACK's turn settles from the supervisor's receipt (no reconciler); other-session or generic
+    // proofs are refused.
     assert.equal(await superuser(`UPDATE v2.telegram_planning_starts SET lease_expires_at = clock_timestamp()
       WHERE scope_id = $1 AND turn_id = ANY($2)`, [scope, [lostTurn.turnId, heldTurn.turnId]]), 2);
-    await assert.rejects(store(lostTurn).settle(), denied('claimed_planning_reconciliation_required'));
+    const lostSettled = await store(lostTurn).settleCritic();
+    assert.ok(lostSettled);
+    assert.deepEqual([lostSettled.usage.outcome, lostSettled.observationDigest], ['succeeded', committed.envelope_digest]);
+    assert.equal(canonicalDigest((await store(lostTurn).settleCritic())?.usage), canonicalDigest(lostSettled.usage));
     await assert.rejects(asRole('v2_planner_supervisor', 'SELECT v2.record_telegram_planning_session_end($1,$2,$3,$4::jsonb)',
       [lostTurn.turnId, 'tgp-proof-other-session', randomUUID(), evidence]), (error: unknown) => sqlState(error) === '22023');
     await assert.rejects(asRole('v2_planner_verifier', 'SELECT v2.record_telegram_planning_stop_proof($1,$2,$3,NULL,$4,$5::jsonb)',
@@ -666,12 +698,11 @@ export async function telegramPlanningCliDispatchCases(input: {
         heldStart.leaseId), matches: 1, providerRequestId: 'gen-cli-forged',
         evidence: { evidenceId: 'gen-cli-forged', revision: 1, digest: 'e'.repeat(64) } })]))?.ok, false);
 
-    // The reconciler poll: the held CLI start is alerted (route claude_cli); the lost one is not (its end is recorded) and
-    // is closed from the queue with that proof. No OpenRouter lookup for either.
+    // The reconciler poll: the held CLI start is alerted (route claude_cli); the observed one is neither queued nor alerted
+    // (its envelope and receipt are committed). No OpenRouter lookup for either.
     const reconciler = new ClaimedReconciler(admin, environmentId);
     const queue = await reconciler.queue(live.goal.scope);
-    assert.deepEqual(queue.filter(row => row.route === 'claude_cli').map(row => row.route === 'claude_cli' ? [row.turnId, row.proofId, row.sessionId] : []),
-      [[lostTurn.turnId, stop.proof_id, sessions[0]]]);
+    assert.deepEqual(queue.filter(row => row.turnId === lostTurn.turnId || row.turnId === heldTurn.turnId), []);
     const lookups: string[] = [];
     const delivered: { turnId: string; route: string }[] = [];
     const poll = new ClaimedReconcilePoll(reconciler, [live.goal.scope], alert => { delivered.push(alert); return Promise.resolve(alert.alertId); },
@@ -680,39 +711,31 @@ export async function telegramPlanningCliDispatchCases(input: {
     await poll.tick();
     assert.deepEqual(delivered.filter(alert => [lostTurn.turnId, heldTurn.turnId].includes(alert.turnId))
       .map(alert => [alert.turnId, alert.route]), [[heldTurn.turnId, 'claude_cli']]);
-    // No OpenRouter correlation lookup for either CLI start (API rows elsewhere in the scope may still be looked up).
     const cliCorrelations = [[lostTurn, lostStart], [heldTurn, heldStart]].map(([turn, started]) =>
       claimedDispatchCorrelation((turn as ClaimedTurn).invocation.invocationId, (started as { leaseId: string }).leaseId));
     assert.deepEqual(lookups.filter(entry => cliCorrelations.includes(entry)), []);
-    // The tick itself closed the lost start from its recorded end: reconciled before any manual call, gone from the queue.
     const closed = async (turn: ClaimedTurn) => (await one(`SELECT reconciliation IS NOT NULL AS done FROM v2.telegram_planning_starts
       WHERE scope_id = $1 AND turn_id = $2`, [scope, turn.turnId]))?.done;
-    assert.deepEqual([await closed(lostTurn), await closed(heldTurn)], [true, false]);
-    assert.deepEqual((await reconciler.queue(live.goal.scope)).filter(row => row.turnId === lostTurn.turnId), []);
-    assert.equal(await reconciler.reconcile(lostTurn, stop.proof_id), 'reconciled');
-    const lostSettled = await store(lostTurn).settle();
-    assert.ok(lostSettled);
-    assert.deepEqual([lostSettled.usage.outcome, lostSettled.output], ['lost_response', null]);
-    assert.equal(canonicalDigest((await store(lostTurn).settle())?.usage), canonicalDigest(lostSettled.usage));
+    assert.deepEqual([await closed(lostTurn), await closed(heldTurn)], [false, false]);
+    assert.equal(stop.session_id, sessions[0]);
 
     // F-05: the supervisor's restart: the held session launched with no exit record is reported ambiguous and left held.
     const events: string[] = [];
     await new ClaimedCliDispatch(admin, environmentId, heldTurn.tool.manifestId, () => Promise.reject(new Error('respawned')), journal,
-      randomUUID, event => events.push(`${event.code}:${event.turnId ?? ''}`)).recover([live.goal.scope]);
+      sealers, randomUUID, event => events.push(`${event.code}:${event.turnId ?? ''}`)).recover([live.goal.scope]);
     assert.deepEqual(events, [`claimed_cli_session_ambiguous:${heldTurn.turnId}`]);
     assert.equal(await reconciler.reconcile(heldTurn, 'tgp-proof-missing'), 'unproven');
     assert.equal(sessions.length, 2);
 
-    // F-01: the answered turn through runClaimedCritique: start, IPC dispatch, sealed observation, verified settlement,
-    // the review returned; a replay returns the same review from storage without dispatching.
+    // The observed turn through runClaimedCritic: start, IPC dispatch (status and IDs only), settlement from the
+    // supervisor's receipt by the envelope digest; a replay settles from storage without dispatching.
     let dispatched = 0;
     const ports = { start: startClaimedPlanningTurn, store: store(answeredTurn),
       dispatch: (turn: ClaimedTurn, leaseId: string, prompt: string, signal: AbortSignal) => { dispatched += 1; return client(turn, leaseId, prompt, signal); } };
-    const critique = await runClaimedCritique(startInput(answeredTurn), ports, 'Critique');
-    assert.equal(critique.kind, 'critiqued');
-    assert.ok(critique.kind === 'critiqued' && canonicalDigest(critique.review) === canonicalDigest(output));
-    assert.ok(critique.kind === 'critiqued' && critique.usage.outcome === 'succeeded' && critique.usage.providerRequestId === null);
-    assert.deepEqual(await runClaimedCritique(startInput(answeredTurn), ports, 'Critique'), critique);
+    const critique = await runClaimedCritic(startInput(answeredTurn), ports, 'Critique');
+    assert.equal(critique.kind, 'observed');
+    assert.ok(critique.kind === 'observed' && critique.usage.outcome === 'succeeded' && critique.usage.providerRequestId === null);
+    assert.deepEqual(await runClaimedCritic(startInput(answeredTurn), ports, 'Critique'), critique);
     assert.deepEqual([dispatched, sessions.length], [1, 3]);
     // F-03: once observed, the verifier's generic receipt writer still refuses the CLI turn, even with a provider row present.
     const answeredReceipt = await one('SELECT envelope_digest, settlement FROM v2.telegram_planning_receipts WHERE scope_id = $1 AND turn_id = $2',

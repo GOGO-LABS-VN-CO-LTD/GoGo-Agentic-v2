@@ -17,6 +17,7 @@ import { createPlannerDispatchClient } from '../../src/reasoning/planner-ipc-cli
 import { lost } from '../../src/reasoning/receipt.ts';
 import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import { gogo } from '../contracts/fixtures.ts';
+import { critiqueObservationTestRing, testCritiqueObservationOpener, testCritiqueObservationSealer } from '../fixtures/critique-observation-double.ts';
 import { fakeOpenRouter } from '../fixtures/fake-openrouter.ts';
 import { brokerFixtureCertificates } from '../integration/broker-ipc-fixture.ts';
 import { planningTestClaims, planningTestKey, planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
@@ -367,13 +368,13 @@ void test('#574 poll releases the abort listener after each elapsed interval', a
 // first CAS per start binds its session; the launch commits once and never after a recorded end; the receipt needs the
 // launched bound session; the end is per session (same proof replays, another conflicts).
 type CliDb = { bound?: string; launched: boolean; proof?: { proofId: string; session: string; evidence: string };
-  receipt?: { session: string; envelope: string; settlement: string }; fail: Set<string>; calls: string[] };
+  receipt?: { session: string; envelope: string; settlement: string; sealed?: string }; fail: Set<string>; calls: string[] };
 function cliDbPool(critic: ClaimedTurn, db: CliDb) {
   const answer = (row: Record<string, unknown>) => Promise.resolve({ rows: [row], rowCount: 1 });
   const fail = (fn: string) => { if (db.fail.delete(fn)) throw new Error(`${fn}_db_down`); };
   return { end: () => Promise.resolve(), connect: () => Promise.resolve({ release: () => undefined,
     query: (statement: string, args: unknown[] = []) => {
-      for (const fn of ['dispatch_claimed_cli_turn', 'record_telegram_planning_cli_launch', 'record_telegram_planning_cli_receipt',
+      for (const fn of ['dispatch_claimed_cli_turn', 'record_telegram_planning_cli_launch', 'record_telegram_planning_cli_observation',
         'record_telegram_planning_session_end', 'open_claimed_cli_sessions']) {
         if (!statement.includes(fn)) continue;
         db.calls.push(fn);
@@ -388,11 +389,16 @@ function cliDbPool(critic: ClaimedTurn, db: CliDb) {
           if (ok) db.launched = true;
           return answer({ ok });
         }
-        if (fn === 'record_telegram_planning_cli_receipt') {
+        if (fn === 'record_telegram_planning_cli_observation') {
+          // 0133: the sealed envelope and the receipt in one call; the receipt binds the envelope's digest.
+          const sealed = JSON.parse(String(args[2])) as { digest: string };
           if (args[1] !== db.bound || !db.launched) return answer({ ok: false });
-          if (db.receipt && db.receipt.envelope === args[2]) assert.deepEqual(JSON.parse(String(args[3])), JSON.parse(db.receipt.settlement));
-          db.receipt ??= { session: String(args[1]), envelope: String(args[2]), settlement: String(args[3]) };
-          return answer({ ok: db.receipt.envelope === args[2] });
+          if (db.receipt && db.receipt.envelope === sealed.digest) {
+            assert.deepEqual(JSON.parse(String(args[3])), JSON.parse(db.receipt.settlement));
+            assert.equal(String(args[2]), db.receipt.sealed);
+          }
+          db.receipt ??= { session: String(args[1]), envelope: sealed.digest, settlement: String(args[3]), sealed: String(args[2]) };
+          return answer({ ok: db.receipt.envelope === sealed.digest });
         }
         if (fn === 'record_telegram_planning_session_end') {
           if (args[2] !== db.bound) throw Object.assign(new Error('telegram_planning_stop_proof_invalid'), { code: '22023' });
@@ -417,6 +423,10 @@ const criticTurn = () => buildClaimedTurn({ receipt, claims, facts, slot: `criti
   route: CLI_CRITIC_ROUTE });
 const spawnFor = (critic: ClaimedTurn) => ({ sessionId }: { sessionId: string }) =>
   Promise.resolve({ receipt: sessionReceipt(critic, sessionId), output: { findings: [] } });
+// TEST DOUBLE ONLY: the critic observation box behind the seal/open port (tgp1b-sealbox-decision.md (a) lands with its
+// dependency); the sealer and opener share one test ring.
+const observationRing = critiqueObservationTestRing();
+const sealers = [testCritiqueObservationSealer(observationRing, 'critique-observation-test-v1', environmentId, claims.scope)];
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const sessionReceipt = (critic: ClaimedTurn, sessionId: string, served: unknown = critic.invocation.requested) => ({
   raw: { source: 'claude_result' as const, eventId: sessionId, usage: { input_tokens: 3 } },
@@ -438,7 +448,7 @@ void test('#574 launcher supervisor: one CLI critic session per claimed start, f
     sessions.push(sessionId);
     await opened;
     return { receipt: sessionReceipt(critic, sessionId), output: { findings: [] } };
-  }, journal, () => uuid(++n));
+  }, journal, sealers, () => uuid(++n));
   const first = supervisor.dispatch(critic, leaseId, 'Critique this plan');
   const second = supervisor.dispatch(critic, leaseId, 'Critique this plan');
   assert.deepEqual(await second, { kind: 'refused' });
@@ -446,18 +456,19 @@ void test('#574 launcher supervisor: one CLI critic session per claimed start, f
   const won = await first;
   assert.deepEqual(await supervisor.dispatch(critic, leaseId, 'Critique this plan'), { kind: 'refused' });
   assert.deepEqual(sessions, [uuid(1)]);
-  assert.equal(won.kind, 'answered');
-  assert.ok(won.kind === 'answered' && won.result.ok && won.result.billedMicros === 0);
-  // Launch before the spawn, then receipt and end of exactly that session; the exit record is gone once both are stored.
+  // 0133: status and IDs only; the review is sealed to the attester and never answered to the worker.
+  assert.deepEqual(won, { kind: 'observed', turnId: critic.turnId, sessionId: uuid(1) });
+  // Launch before the spawn, then the sealed envelope with the receipt and the end of exactly that session; the exit
+  // record is gone once both are stored.
   assert.deepEqual(db.calls.filter(call => call !== 'dispatch_claimed_cli_turn'),
-    ['record_telegram_planning_cli_launch', 'record_telegram_planning_cli_receipt', 'record_telegram_planning_session_end']);
+    ['record_telegram_planning_cli_launch', 'record_telegram_planning_cli_observation', 'record_telegram_planning_session_end']);
   assert.deepEqual([db.receipt?.session, db.proof?.session], [uuid(1), uuid(1)]);
   assert.equal(db.receipt?.envelope, cliObservation(sessionReceipt(critic, uuid(1)), { findings: [] }).envelope);
   const facts = JSON.parse(String(db.receipt?.settlement)) as { providerRequestId: unknown; outcome: string };
   assert.deepEqual([facts.providerRequestId, facts.outcome], [null, 'succeeded']);
   assert.equal(records.size, 0);
   await assert.rejects(supervisor.dispatch(turn, leaseId, 'Plan this objective'), /claimed_turn_binding/u);
-  await assert.rejects(new ClaimedCliDispatch(pool, environmentId, 'reasoning-launcher-openrouter', () => Promise.reject(new Error('spawned')), journal)
+  await assert.rejects(new ClaimedCliDispatch(pool, environmentId, 'reasoning-launcher-openrouter', () => Promise.reject(new Error('spawned')), journal, sealers)
     .dispatch(critic, leaseId, 'Critique this plan'), /claimed_turn_binding/u);
 
   // The same supervisor behind the adapter's mTLS wire: two concurrent requests and a replay after the winner's lost ACK.
@@ -472,7 +483,7 @@ void test('#574 launcher supervisor: one CLI critic session per claimed start, f
   const wiredSessions: string[] = [];
   const wired = new ClaimedCliDispatch(cliDbPool(critic, wireDb), environmentId, critic.tool.manifestId, async ({ sessionId }) => {
     wiredSessions.push(sessionId); await hold; return { receipt: sessionReceipt(critic, sessionId), output: { findings: [] } };
-  }, memoryJournal().journal, () => uuid(++n));
+  }, memoryJournal().journal, sealers, () => uuid(++n));
   const server = await listenPlannerAdapter({ ...certs.trust, ...certs.broker, workerUri, path }, {
     dispatch: (claimed: ClaimedTurn, lease: string, prompt: string) => { const run = wired.dispatch(claimed, lease, prompt); runs.push(run.catch(() => 0)); return run; } });
   t.after(() => server.close());
@@ -499,7 +510,7 @@ void test('#574 launcher supervisor: another session or an unpinned model is nev
   // A Claude result naming session B for bound session A: no receipt, the end of A is proven, the worker parks.
   const foreign: CliDb = { launched: false, fail: new Set(), calls: [] };
   assert.deepEqual(await new ClaimedCliDispatch(cliDbPool(critic, foreign), environmentId, critic.tool.manifestId,
-    () => Promise.resolve({ receipt: sessionReceipt(critic, uuid(99)), output: { findings: [] } }), memoryJournal().journal, () => uuid(1))
+    () => Promise.resolve({ receipt: sessionReceipt(critic, uuid(99)), output: { findings: [] } }), memoryJournal().journal, sealers, () => uuid(1))
     .dispatch(critic, leaseId, 'Critique this plan'), { kind: 'parked' });
   assert.equal(foreign.receipt, undefined);
   assert.equal(foreign.proof?.session, uuid(1));
@@ -507,28 +518,28 @@ void test('#574 launcher supervisor: another session or an unpinned model is nev
   const rerouted: CliDb = { launched: false, fail: new Set(), calls: [] };
   const answer = await new ClaimedCliDispatch(cliDbPool(critic, rerouted), environmentId, critic.tool.manifestId,
     ({ sessionId }) => Promise.resolve({ receipt: sessionReceipt(critic, sessionId, { provider: 'claude', family: 'claude', model: 'claude-haiku-5-5' }),
-      output: { findings: [] } }), memoryJournal().journal, () => uuid(2)).dispatch(critic, leaseId, 'Critique this plan');
-  assert.ok(answer.kind === 'answered' && !answer.result.ok && answer.result.code === 'planner_model_mismatch');
+      output: { findings: [] } }), memoryJournal().journal, sealers, () => uuid(2)).dispatch(critic, leaseId, 'Critique this plan');
+  assert.deepEqual(answer, { kind: 'observed', turnId: critic.turnId, sessionId: uuid(2) });
   const facts = JSON.parse(rerouted.receipt!.settlement) as { outcome: string };
   assert.equal(facts.outcome, 'failed');
   // A child that died with no output: no receipt, its end proven, parked.
   const died: CliDb = { launched: false, fail: new Set(), calls: [] };
   assert.deepEqual(await new ClaimedCliDispatch(cliDbPool(critic, died), environmentId, critic.tool.manifestId,
-    () => Promise.reject(new Error('exit 137')), memoryJournal().journal, () => uuid(3)).dispatch(critic, leaseId, 'Critique this plan'),
+    () => Promise.reject(new Error('exit 137')), memoryJournal().journal, sealers, () => uuid(3)).dispatch(critic, leaseId, 'Critique this plan'),
   { kind: 'parked' });
   assert.deepEqual([died.receipt, died.proof?.session], [undefined, uuid(3)]);
   // A launch the database refuses (lease ended, an end recorded): nothing is spawned, the session is proven never launched.
   const refusedLaunch: CliDb = { launched: true, fail: new Set(), calls: [] };
   let spawned = 0;
   assert.deepEqual(await new ClaimedCliDispatch(cliDbPool(critic, refusedLaunch), environmentId, critic.tool.manifestId,
-    () => { spawned += 1; return Promise.reject(new Error('spawned')); }, memoryJournal().journal, () => uuid(5)).dispatch(critic, leaseId, 'Critique this plan'),
+    () => { spawned += 1; return Promise.reject(new Error('spawned')); }, memoryJournal().journal, sealers, () => uuid(5)).dispatch(critic, leaseId, 'Critique this plan'),
   { kind: 'parked' });
   assert.deepEqual([spawned, refusedLaunch.proof?.session, refusedLaunch.receipt], [0, uuid(5), undefined]);
   // A receipt the database no longer admits never blocks the session's end: recorded, the record removed, parked.
   const late: CliDb = { launched: false, fail: new Set(), calls: [], receipt: { session: uuid(4), envelope: 'f'.repeat(64), settlement: '{}' } };
   const lateJournal = memoryJournal();
   assert.deepEqual(await new ClaimedCliDispatch(cliDbPool(critic, late), environmentId, critic.tool.manifestId, spawnFor(critic),
-    lateJournal.journal, () => uuid(4)).dispatch(critic, leaseId, 'Critique this plan'), { kind: 'parked' });
+    lateJournal.journal, sealers, () => uuid(4)).dispatch(critic, leaseId, 'Critique this plan'), { kind: 'parked' });
   assert.deepEqual([late.proof?.session, lateJournal.records.size], [uuid(4), 0]);
 });
 
@@ -543,71 +554,73 @@ void test('#574 launcher supervisor: recovery after restart resolves only first-
   // (a) The DB fails on the end after the receipt: the exit record survives; the restart replays both, idempotently.
   const a: CliDb = { launched: false, fail: new Set(['record_telegram_planning_session_end']), calls: [] };
   const ja = memoryJournal();
-  await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, a), environmentId, critic.tool.manifestId, spawnOk, ja.journal, () => uuid(1))
+  await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, a), environmentId, critic.tool.manifestId, spawnOk, ja.journal, sealers, () => uuid(1))
     .dispatch(critic, leaseId, 'Critique this plan'), /session_end_db_down/u);
   assert.equal(ja.records.size, 1);
-  assert.equal(a.calls.includes('record_telegram_planning_cli_receipt'), true);
+  assert.equal(a.calls.includes('record_telegram_planning_cli_observation'), true);
+  const sealedBefore = a.receipt?.sealed;
+  assert.ok(sealedBefore);
   assert.equal(JSON.stringify(a.proof), undefined);
   const events: string[] = [];
-  await new ClaimedCliDispatch(cliDbPool(critic, a), environmentId, critic.tool.manifestId, noSpawn, ja.journal, () => uuid(9),
+  await new ClaimedCliDispatch(cliDbPool(critic, a), environmentId, critic.tool.manifestId, noSpawn, ja.journal, sealers, () => uuid(9),
     event => events.push(event.code)).recover([gogo]);
   assert.deepEqual([a.receipt?.session, a.proof?.session, ja.records.size], [uuid(1), uuid(1), 0]);
+  // The replay committed the journaled envelope byte for byte (a fresh seal would differ: random nonce).
+  assert.equal(a.receipt?.sealed, sealedBefore);
   assert.deepEqual(events, ['claimed_cli_session_recovered']);
   // (b) A crash between the CAS and the launch: never launched, proven ended; a late launch of that session is refused.
   const b: CliDb = { launched: false, fail: new Set(['record_telegram_planning_cli_launch']), calls: [] };
-  await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, b), environmentId, critic.tool.manifestId, noSpawn, memoryJournal().journal, () => uuid(2))
+  await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, b), environmentId, critic.tool.manifestId, noSpawn, memoryJournal().journal, sealers, () => uuid(2))
     .dispatch(critic, leaseId, 'Critique this plan'), /cli_launch_db_down/u);
   events.length = 0;
-  await new ClaimedCliDispatch(cliDbPool(critic, b), environmentId, critic.tool.manifestId, noSpawn, memoryJournal().journal, () => uuid(9),
+  await new ClaimedCliDispatch(cliDbPool(critic, b), environmentId, critic.tool.manifestId, noSpawn, memoryJournal().journal, sealers, () => uuid(9),
     event => events.push(event.code)).recover([gogo]);
   assert.deepEqual([b.launched, b.proof?.session, events], [false, uuid(2), ['claimed_cli_session_never_launched']]);
   // (c) Launched, then the exit record could not be written: ambiguous. Nothing is recorded or respawned.
   const c: CliDb = { launched: false, fail: new Set(), calls: [] };
   await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, c), environmentId, critic.tool.manifestId, spawnOk, memoryJournal(new Set(['write'])).journal,
-    () => uuid(3)).dispatch(critic, leaseId, 'Critique this plan'), /journal_disk/u);
+    sealers, () => uuid(3)).dispatch(critic, leaseId, 'Critique this plan'), /journal_disk/u);
   events.length = 0;
-  await new ClaimedCliDispatch(cliDbPool(critic, c), environmentId, critic.tool.manifestId, noSpawn, memoryJournal().journal, () => uuid(9),
+  await new ClaimedCliDispatch(cliDbPool(critic, c), environmentId, critic.tool.manifestId, noSpawn, memoryJournal().journal, sealers, () => uuid(9),
     event => events.push(event.code)).recover([gogo]);
   assert.deepEqual([c.launched, c.receipt, c.proof, events], [true, undefined, undefined, ['claimed_cli_session_ambiguous']]);
 });
 
-// F-01: the worker's critic turn completes on its own path through runClaimedCritique: sealed answer, verified
-// settlement on the pinned critic, the review returned (never the planner's author); a replay returns the same review.
-void test('#574 claimed critique: completes through runClaimedCritique, replays from storage, never authors', async () => {
-  const { runClaimedCritique } = await import('../../src/reasoning/claimed-planning.ts');
+// I6c-2 (0133): the worker's critic turn settles from the supervisor's receipt by the envelope digest only. An
+// `observed` reply settles; an `answered` reply (a review on the worker's wire) is refused; a replay settles from storage
+// without a second dispatch; the planner's author is never called.
+void test('#574 claimed critic: settles observed from the receipt, refuses an answered review, replays from storage', async () => {
+  const { runClaimedCritic } = await import('../../src/reasoning/claimed-planning.ts');
   const { settlement } = await import('../../src/reasoning/receipt.ts');
   const critic = criticTurn();
   const cliReceipt = sessionReceipt(critic, uuid(1));
-  const output = { findings: [{ note: 'Kiểm tra giờ mở cửa' }] };
-  const settledWith = (usage: ReturnType<typeof settlement>, value: unknown = output) => ({ usage, output: value as never,
-    outputDigest: canonicalDigest(value), observationDigest: 'a'.repeat(64), author: undefined, receipt: cliReceipt });
-  let stored: ReturnType<typeof settledWith> | undefined;
-  const observed: unknown[] = [];
+  let stored: { usage: ReturnType<typeof settlement>; observationDigest: string | null } | undefined;
   let dispatches = 0;
-  let authored = 0;
-  const ports = (outcome: ClaimedDispatchOutcome, onObserve = settlement(critic.invocation, cliReceipt, true)) => ({
+  const ports = (outcome: ClaimedDispatchOutcome, onDispatch = settlement(critic.invocation, cliReceipt, true)) => ({
     start: () => Promise.resolve({ leaseId, deadline: performance.now() + 60_000 }) as never,
-    store: { observe: (value: unknown) => { observed.push(value); stored = settledWith(onObserve); return Promise.resolve(); },
-      settle: () => Promise.resolve(stored), author: () => { authored += 1; return Promise.reject(new Error('claimed_planning_author_unavailable')); } } as never,
-    dispatch: () => { dispatches += 1; return Promise.resolve(outcome); } });
+    store: { settleCritic: () => Promise.resolve(stored) } as never,
+    dispatch: () => { dispatches += 1; stored = { usage: onDispatch, observationDigest: 'a'.repeat(64) }; return Promise.resolve(outcome); } });
   const input = { turn: critic, route: CLI_CRITIC_ROUTE, signal: new AbortController().signal } as never;
-  const answered: ClaimedDispatchOutcome = { kind: 'answered', result: { ok: true, receipt: cliReceipt, proposal: output, billedMicros: 0 } };
-  const done = await runClaimedCritique(input, ports(answered), 'Critique this plan');
-  assert.equal(done.kind, 'critiqued');
-  assert.ok(done.kind === 'critiqued' && canonicalDigest(done.review) === canonicalDigest(output));
-  assert.deepEqual(observed, [{ output, receipt: cliReceipt }]);
-  const replay = await runClaimedCritique(input, ports(answered), 'Critique this plan');
-  assert.deepEqual(replay, done);
-  assert.deepEqual([dispatches, authored], [1, 0]);
-  // A settlement served by another model, or a failure, completes as failed.
+  const observed: ClaimedDispatchOutcome = { kind: 'observed', turnId: critic.turnId, sessionId: uuid(1) };
+  const done = await runClaimedCritic(input, ports(observed), 'Critique this plan');
+  assert.deepEqual(done, { kind: 'observed', usage: stored!.usage, observationDigest: 'a'.repeat(64) });
+  assert.deepEqual(await runClaimedCritic(input, ports(observed), 'Critique this plan'), done);
+  assert.equal(dispatches, 1);
+  // A review on the worker's wire is refused, even with a settled receipt behind it.
+  stored = undefined;
+  const answered: ClaimedDispatchOutcome = { kind: 'answered', result: { ok: true, receipt: cliReceipt, proposal: {}, billedMicros: 0 } };
+  await assert.rejects(runClaimedCritic(input, ports(answered), 'Critique this plan'), /claimed_critic_answer_refused/u);
+  stored = undefined;
+  await assert.rejects(runClaimedCritic(input, ports({ ...observed, turnId: turn.turnId }), 'Critique this plan'), /claimed_turn_binding/u);
+  // A settlement served by another model, or a receipt without an envelope, completes as failed.
   stored = undefined;
   const wrongModel = settlement(critic.invocation, { ...cliReceipt, served: { provider: 'claude', family: 'claude', model: 'claude-haiku-5-5' } }, true);
-  assert.equal((await runClaimedCritique(input, ports(answered, wrongModel), 'Critique this plan')).kind, 'failed');
+  assert.equal((await runClaimedCritic(input, ports(observed, wrongModel), 'Critique this plan')).kind, 'failed');
+  stored = { usage: settlement(critic.invocation, cliReceipt, true), observationDigest: null };
+  assert.equal((await runClaimedCritic(input, ports(observed), 'Critique this plan')).kind, 'failed');
   stored = undefined;
-  observed.length = 0;
-  await assert.rejects(runClaimedCritique(input, ports({ kind: 'parked' }), 'Critique this plan'), /claimed_planning_reconciliation_required/u);
-  assert.equal(observed.length, 0);
-  await assert.rejects(runClaimedCritique({ turn, route: productionPlannerRoute, signal: new AbortController().signal } as never,
+  await assert.rejects(runClaimedCritic(input, ports({ kind: 'parked' }), 'Critique this plan'), /claimed_planning_reconciliation_required/u);
+  await assert.rejects(runClaimedCritic({ turn, route: productionPlannerRoute, signal: new AbortController().signal } as never,
     ports({ kind: 'parked' }), 'x'), /claimed_turn_binding/u);
 });
 
@@ -618,7 +631,8 @@ void test('#574 launcher supervisor: file exit records survive a restart and are
   const { statSync, writeFileSync, readdirSync } = await import('node:fs');
   const directory = join(mkdtempSync(join(tmpdir(), 'cli-journal-')), 'exits');
   t.after(() => rmSync(join(directory, '..'), { recursive: true, force: true }));
-  const record = { version: 1 as const, turn: criticTurn(), leaseId, sessionId: uuid(7), run: null, exitedAt: '2026-12-26T00:00:00.000Z' };
+  const record = { version: 2 as const, turn: criticTurn(), leaseId, sessionId: uuid(7), run: null, exitedAt: '2026-12-26T00:00:00.000Z',
+    envelope: null };
   const first = await fileCliJournal(directory);
   await first.write(record);
   assert.equal(statSync(directory).mode & 0o777, 0o700);
@@ -634,29 +648,67 @@ void test('#574 launcher supervisor: file exit records survive a restart and are
   await assert.rejects(reopened.remove('../escape'), /claimed_cli_session_invalid/u);
 });
 
-// F-01/F-06 seam: the answer the worker receives over the mTLS wire seals to exactly the envelope the supervisor bound
-// its receipt to (the worker's observe() digest), so an answered critique never lands on 'mismatch'.
-void test('#574 launcher supervisor: the wired answer seals to the receipt envelope', async t => {
-  const { ClaimedCliDispatch } = await import('../../src/persistence/telegram-planning-trusted.ts');
-  const { canonicalize, sha256 } = await import('../../src/contracts/digests.ts');
-  const { ClaimedObservation } = await import('../../src/persistence/telegram-planning-trusted.ts');
+// I6c-2 (0133) seam: over the mTLS wire the worker receives status and IDs only. The supervisor's sealed envelope carries
+// the canonical observation digest its receipt binds (the same digest the worker settles by); only the attester's opener
+// recovers the review, and only against the slot's own durable facts.
+void test('#574 launcher supervisor: the wire answers status only and the sealed envelope binds the receipt digest', async t => {
+  const { ClaimedCliDispatch, cliObservation } = await import('../../src/persistence/telegram-planning-trusted.ts');
   const critic = criticTurn();
   const db: CliDb = { launched: false, fail: new Set(), calls: [] };
   const directory = mkdtempSync(join(tmpdir(), 'cli-wire-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const certs = brokerFixtureCertificates(directory);
   const path = join(directory, 'rpc.sock');
-  // Output with keys out of order and a nested array: the supervisor's canonical JSON must survive the wire.
+  // Output with keys out of order and a nested array: the supervisor's canonical JSON must survive the seal.
   const output = { summary: 'Ổn', findings: [{ severity: 'minor', note: 'Kiểm tra giờ mở cửa', refs: [2, 1] }], z: null, a: 1.5 };
   const supervisor = new ClaimedCliDispatch(cliDbPool(critic, db), environmentId, critic.tool.manifestId,
-    ({ sessionId }) => Promise.resolve({ receipt: sessionReceipt(critic, sessionId), output }), memoryJournal().journal, () => uuid(11));
+    ({ sessionId }) => Promise.resolve({ receipt: sessionReceipt(critic, sessionId), output }), memoryJournal().journal, sealers, () => uuid(11));
   const server = await listenPlannerAdapter({ ...certs.trust, ...certs.broker, workerUri, path }, supervisor);
   t.after(() => server.close());
   const client = createPlannerDispatchClient({ ...certs.trust, ...certs.worker, adapterUri, path });
   const answer = await client(critic, leaseId, 'Critique this plan', AbortSignal.timeout(10_000));
-  assert.ok(answer.kind === 'answered' && answer.result.ok);
-  const observed = ClaimedObservation.parse({ output: answer.result.proposal, receipt: answer.result.receipt });
-  assert.equal(sha256(Buffer.from(canonicalize(1, observed))), db.receipt?.envelope);
+  assert.deepEqual(answer, { kind: 'observed', turnId: critic.turnId, sessionId: uuid(11) });
+  assert.equal(JSON.stringify(answer).includes('Kiểm tra'), false);
+  const expected = cliObservation(sessionReceipt(critic, uuid(11)), output);
+  const envelope = JSON.parse(db.receipt!.sealed!) as { digest: string; ciphertext: string };
+  assert.equal(envelope.digest, expected.envelope);
+  assert.equal(db.receipt?.envelope, expected.envelope);
+  assert.equal(Buffer.from(envelope.ciphertext, 'base64').toString('utf8').includes('Kiểm tra'), false);
+  const opener = testCritiqueObservationOpener(observationRing, environmentId, claims.scope);
+  const facts = { environment: environmentId, scope: claims.scope, attemptId: critic.attemptId, turnId: critic.turnId, slot: critic.slot,
+    requestDigest: critic.requestDigest!, invocationId: critic.invocation.invocationId, sessionId: uuid(11) };
+  const opened = await opener.open(envelope, facts);
+  assert.equal(canonicalDigest(opened.observation), expected.envelope);
+  assert.deepEqual(opened.observation.output, output);
+  await assert.rejects(opener.open(envelope, { ...facts, sessionId: uuid(12) }), /critique_observation_binding/u);
+});
+
+// The worker's wire refuses a review shape it does not expect: `observed` needs a session UUID and nothing else.
+void test('#574 planner wire: observed carries status and IDs only', async () => {
+  const { PlannerDispatchReply } = await import('../../src/reasoning/planner-ipc-wire.ts');
+  assert.equal(PlannerDispatchReply.safeParse({ kind: 'observed', turnId: 't', sessionId: uuid(1) }).success, true);
+  assert.equal(PlannerDispatchReply.safeParse({ kind: 'observed', turnId: 't', sessionId: uuid(1), output: {} }).success, false);
+  assert.equal(PlannerDispatchReply.safeParse({ kind: 'observed', turnId: 't', sessionId: 'not-a-session' }).success, false);
+});
+
+// The supervisor seals or records nothing it cannot bind: no sealer for the turn's environment and scope denies before
+// the compare-and-set; a sealer that fails after the run parks the turn with no receipt and still proves the end.
+void test('#574 launcher supervisor: unsealable runs record no receipt', async () => {
+  const { ClaimedCliDispatch } = await import('../../src/persistence/telegram-planning-trusted.ts');
+  const critic = criticTurn();
+  const none: CliDb = { launched: false, fail: new Set(), calls: [] };
+  await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, none), environmentId, critic.tool.manifestId, spawnFor(critic),
+    memoryJournal().journal, [testCritiqueObservationSealer(observationRing, 'critique-observation-test-v1', 'tg-other', claims.scope)],
+    () => uuid(1)).dispatch(critic, leaseId, 'Critique this plan'), /claimed_cli_sealer_missing/u);
+  assert.deepEqual(none.calls, []);
+  const failing: CliDb = { launched: false, fail: new Set(), calls: [] };
+  const events: string[] = [];
+  const broken = [{ ...sealers[0]!, seal: () => Promise.reject(new Error('box_down')) }];
+  const journal = memoryJournal();
+  assert.deepEqual(await new ClaimedCliDispatch(cliDbPool(critic, failing), environmentId, critic.tool.manifestId, spawnFor(critic),
+    journal.journal, broken, () => uuid(2), event => events.push(event.code)).dispatch(critic, leaseId, 'Critique this plan'), { kind: 'parked' });
+  assert.deepEqual([failing.receipt, failing.proof?.session, journal.records.size, events], [undefined, uuid(2), 0, ['claimed_cli_seal_failed']]);
+  assert.equal(failing.calls.includes('record_telegram_planning_cli_observation'), false);
 });
 
 void test('#574 observed success requires billing on API and a non-null answer on Claude CLI', async () => {
@@ -684,12 +736,12 @@ void test('#574 committed CLI receipt replays across a UTC month boundary', asyn
     return Promise.resolve({ receipt: { ...receipt, raw: { ...receipt.raw, total_cost_usd: '0.01' } }, output: {} });
   };
   await assert.rejects(new ClaimedCliDispatch(pool, environmentId, critic.tool.manifestId, spawn,
-    { ...journal, remove: () => Promise.reject(new Error('remove_failed')) }, () => uuid(1)).dispatch(critic, leaseId, 'Critique'), /remove_failed/u);
+    { ...journal, remove: () => Promise.reject(new Error('remove_failed')) }, sealers, () => uuid(1)).dispatch(critic, leaseId, 'Critique'), /remove_failed/u);
   const original = db.receipt?.settlement;
   assert.ok(original && db.proof && records.size === 1);
   t.mock.timers.tick(1);
   const events: string[] = [];
-  await new ClaimedCliDispatch(pool, environmentId, critic.tool.manifestId, () => assert.fail('respawned'), journal, () => uuid(9),
+  await new ClaimedCliDispatch(pool, environmentId, critic.tool.manifestId, () => assert.fail('respawned'), journal, sealers, () => uuid(9),
     event => events.push(event.code)).recover([gogo]);
   assert.deepEqual(events, ['claimed_cli_session_recovered']);
   assert.equal(records.size, 0);

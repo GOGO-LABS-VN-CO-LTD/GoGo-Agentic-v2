@@ -63,7 +63,7 @@ export function critiqueEntryKey(entry: CritiqueEntry) {
   return `${category}:${entry.findingId}`;
 }
 
-async function history(sql: Sql, plan: PlanVersion): Promise<CritiqueRecord[]> {
+export async function critiqueHistory(sql: Sql, plan: PlanVersion): Promise<CritiqueRecord[]> {
   const { path } = plan;
   const parent = plan.planning.parent;
   const result = await sql.query(`WITH RECURSIVE history(plan_id,plan_digest,revision) AS (
@@ -131,7 +131,7 @@ export class PostgresCritiqueLedger implements CritiqueLedger {
     private readonly writer: 'v2_runtime_admin' | 'v2_critique_writer' = 'v2_runtime_admin') {}
 
   read(context: TenantContext, plan: PlanVersion) {
-    return this.broker.run(context, { purpose: 'command', action: 'read' }, sql => history(sql, plan));
+    return this.broker.run(context, { purpose: 'command', action: 'read' }, sql => critiqueHistory(sql, plan));
   }
 
   append(context: TenantContext, input: PlanVersion, entryInput: CritiqueEntry, proof?: object) {
@@ -198,7 +198,7 @@ export class PostgresCritiqueLedger implements CritiqueLedger {
       if (latest && canonicalDigest(latest) !== canonicalDigest(plan.planning.parent)) return deny('critique_predecessor_required');
       if (!latest && plan.planning.parent && head.plan_id !== plan.planning.parent.planId) return deny('critique_predecessor_required');
     } else {
-      const state = critiqueState(plan, await history(sql, plan));
+      const state = critiqueState(plan, await critiqueHistory(sql, plan));
       if (!state.schedule) return deny('critique_schedule_required');
       if ('actor' in entry) {
         const finding = state.open.find(item => item.findingId === entry.findingId) ?? deny('open_critique_objection_required');
@@ -296,7 +296,7 @@ export type PlanReviewAuthority = {
 
 export async function requirePlanCritique(sql: Sql, context: TenantContext, plan: PlanVersion,
   authority: PlanReviewAuthority | undefined, publishing = false) {
-  const records = await history(sql, plan);
+  const records = await critiqueHistory(sql, plan);
   const state = critiqueState(plan, records);
   if (!state.ready || !state.schedule) return deny('independent_plan_critique_required');
   if (publishing && (await latestDraft(sql, plan))?.digest !== planDigest(plan)) return deny('critique_predecessor_required');
@@ -366,5 +366,5 @@ export async function requirePlanCritique(sql: Sql, context: TenantContext, plan
 }
 
 export async function readPlanCritique(sql: Sql, plan: PlanVersion) {
-  return critiqueState(plan, await history(sql, plan));
+  return critiqueState(plan, await critiqueHistory(sql, plan));
 }

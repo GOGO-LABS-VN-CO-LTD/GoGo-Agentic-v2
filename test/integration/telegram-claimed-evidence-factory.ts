@@ -28,7 +28,7 @@ const signal = new AbortController().signal;
 // * positive: direct input and two snapshot files, a fresh composition (restart) publishes exactly once, a replay adds
 //   nothing, and the publish review opens no key but the snapshot key (zero intake-key lookups).
 export async function telegramClaimedEvidenceFactoryCase(t: TestContext, db: { admin: ConnectionPool; app: ConnectionPool;
-  runtimeAdmin: ConnectionPool; journal: DenialJournal; owner: TenantContext }) {
+  runtimeAdmin: ConnectionPool; attester: ConnectionPool; journal: DenialJournal; owner: TenantContext }) {
   const began = performance.now();
   const { lane, attempt } = await twoGoalLane(db, 'pg-i6c-factory');
   const first = await attempt(601);
@@ -75,7 +75,7 @@ export async function telegramClaimedEvidenceFactoryCase(t: TestContext, db: { a
   assert.equal(await challenger.use(first.worker, first.goal, [first.turn.evidence[0]!], 'export', signal, consume), 'consumed');
 
   // The candidate reviewed (critic slots attested) and the publish bound, readers from the factory.
-  const bound = await boundForPublish(t, { admin: db.admin, runtimeAdmin: db.runtimeAdmin, journal: db.journal }, first);
+  const bound = await boundForPublish(t, { admin: db.admin, attester: db.attester, journal: db.journal }, first);
 
   // RED 4: worker Commands composed without claimed ports; its generic authority would allow anything.
   let generic = 0;

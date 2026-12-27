@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { CliReceipt } from '../contracts/cli.ts';
 import { plannerRefusals } from '../entry/production-planning.ts';
+import { claudeSessionId } from '../persistence/telegram-planning-trusted.ts';
 import type { ClaimedDispatchOutcome } from '../persistence/telegram-planning-trusted.ts';
 import { ClaimedTurnSchema } from '../persistence/telegram-planning-turns.ts';
 import { MAX_PROMPT_BYTES } from './routes.ts';
@@ -30,4 +31,6 @@ export const PlannerDispatchReply: z.ZodType<ClaimedDispatchOutcome> = z.union([
   z.strictObject({ kind: z.literal('refused') }),
   z.strictObject({ kind: z.literal('parked') }),
   z.strictObject({ kind: z.literal('answered'), result: PlannerResultSchema }),
+  // A critic turn (0133): status and IDs only, never a review.
+  z.strictObject({ kind: z.literal('observed'), turnId: z.string().min(1).max(256), sessionId: claudeSessionId }),
 ]);

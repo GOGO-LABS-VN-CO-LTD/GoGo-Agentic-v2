@@ -11,6 +11,7 @@ import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { DenialJournal } from '../../src/persistence/journal.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import { critiqueObservationTestRing, testCritiqueObservationOpener } from '../fixtures/critique-observation-double.ts';
 import { ClaimedCritiqueAttester } from '../../src/planning/claimed-attester.ts';
 import type { ClaimedAttestation } from '../../src/planning/claimed-attester.ts';
 import { PostgresCritiqueLedger } from '../../src/planning/critique-ledger.ts';
@@ -47,8 +48,11 @@ export async function telegramClaimedScheduleCase(t: TestContext, db: { admin: C
       [scopeKey(claimed.goal.scope), claimed.goal.goalId]))).rows).map(row => row.body as CritiqueEntry);
   const ledger = new PostgresCritiqueLedger(fixtureBroker(db.attester, db.journal, true), fixtureBroker(db.attester, db.journal, true),
     'v2_critique_writer');
+  // The schedule never opens an observation: an opener over an empty test ring.
+  const unusedOpener = (claimed: ClaimedAttempt) => testCritiqueObservationOpener(critiqueObservationTestRing({}), claimed.binding.environmentId,
+    claimed.claims.scope);
   const attesterOf = (claimed: ClaimedAttempt, afterDerive?: () => Promise<void>) =>
-    new ClaimedCritiqueAttester(ledger, () => claimed.binding, afterDerive);
+    new ClaimedCritiqueAttester(ledger, () => claimed.binding, unusedOpener(claimed), afterDerive);
   const parked = (outcome: ClaimedAttestation, code: RegExp) => {
     assert.equal(outcome.kind, 'parked', JSON.stringify(outcome));
     if (outcome.kind === 'parked') assert.match(outcome.code, code);
@@ -183,7 +187,7 @@ export async function telegramClaimedScheduleCase(t: TestContext, db: { admin: C
   const directory = mkdtempSync(join(tmpdir(), 'tgp-i6c2-schedule-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const { compose } = await claimedCriticHarness(first, { turns: ready.turns, facts: ready.facts, directory,
-    attestor: fixtureBroker(db.attester, db.journal, true), writer: 'v2_critique_writer' });
+    attestor: fixtureBroker(db.attester, db.journal, true) });
   const reviewed = await compose(ready.requestDigests, ready.challenger).critic.review(first.worker, ready.candidate, ready.critique, signal);
   assert.deepEqual([reviewed.kind, 'ready' in reviewed && reviewed.ready], ['reviewed', true], JSON.stringify(reviewed));
   assert.deepEqual(await rows(first), committed);
@@ -199,7 +203,7 @@ export async function telegramClaimedScheduleCase(t: TestContext, db: { admin: C
   // attempt just attested with): the derivation runs and the narrow write itself is refused by PostgreSQL (42501).
   // The outcome is captured so a park before the write fails here with its code instead of passing silently.
   const workerLedger = new PostgresCritiqueLedger(second.workerBroker.transactions, fixtureBroker(db.app, db.journal, true), 'v2_critique_writer');
-  const direct = await new ClaimedCritiqueAttester(workerLedger, () => second.binding).schedule(second.worker, second.claimRef.attemptId)
+  const direct = await new ClaimedCritiqueAttester(workerLedger, () => second.binding, unusedOpener(second)).schedule(second.worker, second.claimRef.attemptId)
     .then(outcome => ({ outcome, error: undefined }), (error: unknown) => ({ outcome: undefined, error }));
   assert.equal(sqlState(direct.error), '42501', JSON.stringify(direct.outcome ?? String(direct.error)));
   assert.deepEqual(await rows(second), []);

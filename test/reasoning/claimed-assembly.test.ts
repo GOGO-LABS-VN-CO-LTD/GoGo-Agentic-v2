@@ -16,7 +16,7 @@ import { critiqueEvidenceReader } from '../../src/planning/critique-ledger.ts';
 import { assembleClaimedCandidate, claimedCritique, claimedCritiqueRequests } from '../../src/reasoning/claimed-assembly.ts';
 import { claimedCritiqueDispatch, claimedPublishCommand, publishClaimedCandidate } from '../../src/reasoning/claimed-critique.ts';
 import type { ClaimedCriticPorts } from '../../src/reasoning/claimed-critique.ts';
-import { ClaimedTurnInProgress, observationBinding } from '../../src/persistence/telegram-planning-start.ts';
+import { ClaimedTurnInProgress } from '../../src/persistence/telegram-planning-start.ts';
 import { criticSlot } from '../../src/persistence/telegram-planning-turns.ts';
 import { productionCriticRoute } from '../../src/entry/production-planning.ts';
 import { DomainDenial } from '../../src/contracts/scope.ts';
@@ -204,9 +204,9 @@ void test('#574 claimed publish review: every read is a citation, whatever stage
 });
 
 // TGP-P1b I3b (tgp1b-i3a-decisions.md 5): the claimed critic dispatch. Only a sealed request runs, as the canonical critic
-// turn of its digest, over the challenger export of that turn's evidence; the confirmed readback carries all six
-// DispatchReceipt fields from the trusted settlement and the sealed observation, and a restart returns the same fields.
-void test('#574 claimed critic dispatch: sealed requests only, six trusted readback fields, waits never defer', async () => {
+// turn of its digest, over the challenger export of that turn's evidence. I6c-2 (0133): the worker's reply is status only
+// (`observed`), never the review or its receipt; a restart returns the same status.
+void test('#574 claimed critic dispatch: sealed requests only, status-only readback, waits never defer', async () => {
   const assembled = await assembly();
   assert.ok(assembled.kind === 'assembled');
   const critique = claimedCritique({ candidate: assembled.candidate, authority: assembled.authority, claims, owner: worker, settlement });
@@ -225,30 +225,27 @@ void test('#574 claimed critic dispatch: sealed requests only, six trusted readb
   const usage = observedSettlement(criticTurn(requestDigest), { output: review, receipt: cliReceipt(session) });
   assert.equal(usage.kind, 'settlement');
   const observationDigest = 'a'.repeat(64);
-  const critiqued = { kind: 'critiqued' as const, review, reviewDigest: canonicalDigest(review), observationDigest,
-    usage: usage as never, receipt: cliReceipt(session) };
+  const critiqued = { kind: 'observed' as const, observationDigest, usage: usage as never };
   const calls: string[] = [];
   const prompts: string[] = [];
   let outcome: () => Promise<unknown> = () => Promise.resolve(critiqued);
   const ports = (change: Partial<ClaimedCriticPorts> = {}): ClaimedCriticPorts => ({
     worker: context, sealed: built.requestDigests, reader: spy(), turn: criticTurn,
     prepare: (turn) => { calls.push('prepare'); return Promise.resolve({ kind: 'prepared', turnId: turn.turnId, turnDigest: canonicalDigest(turn), turn }); },
-    critique: (_turn, prompt) => { calls.push('critique'); prompts.push(prompt); return outcome() as never; },
-    queueAndNotify: () => Promise.resolve(), ...change });
+    critique: (_turn, prompt) => { calls.push('critique'); prompts.push(prompt); return outcome() as never; }, ...change });
   const run = (change: Partial<ClaimedCriticPorts> = {}, caller = context, which = request) =>
     claimedCritiqueDispatch(ports(change)).run(caller, which, signal);
   stages.length = 0;
   const confirmed = await run();
   const turn = criticTurn(requestDigest);
-  assert.deepEqual(confirmed, { kind: 'confirmed', output: review, receipt: { requestDigest, sessionId: session,
-    invocationId: turn.invocation.invocationId, outputDigest: canonicalDigest(review),
-    receipt: observationBinding(turn, observationDigest).reference, usage: cliReceipt(session) } });
+  assert.deepEqual(confirmed, { kind: 'observed' });
+  assert.equal(JSON.stringify(confirmed).includes('clear'), false);
   assert.deepEqual([calls, stages], [['prepare', 'critique'], ['export']]);
   // The Owner task is the direct input itself; every evidence item is in the prompt.
   const sent = JSON.parse(prompts[0]!) as { ownerTask: { objective: string }; evidence: { ref: unknown }[] };
   assert.equal(sent.ownerTask.objective, 'Thêm kiểm tra cho src/index.ts');
   assert.deepEqual(sent.evidence.map(item => item.ref), [turn.input, ...turn.evidence].map(item => item.ref));
-  // Restart: the settled readback again, the same six fields.
+  // Restart: the settled readback again, the same status.
   assert.deepEqual(await run(), confirmed);
   // Refused before any prepare or critic call: another caller (even an equal copy), a request the handoff did not seal,
   // a turn that is not that request's canonical critic turn.
@@ -268,8 +265,9 @@ void test('#574 claimed critic dispatch: sealed requests only, six trusted readb
   }
   outcome = () => Promise.reject(new DomainDenial('claimed_planning_dispatch_refused'));
   await assert.rejects(run(), /claimed_planning_dispatch_refused/u);
-  // The sealed receipt naming another session than the trusted settlement's bound one is a readback mismatch.
-  outcome = () => Promise.resolve({ ...critiqued, receipt: cliReceipt('00000000-0000-4000-8000-0000000000bb') });
+  // A settlement of another invocation is a readback mismatch.
+  outcome = () => Promise.resolve({ ...critiqued, usage: observedSettlement(criticTurn(built.requestDigests[1]!),
+    { output: review, receipt: cliReceipt(session) }) });
   await assert.rejects(run(), /critique_readback_mismatch/u);
   // A run with no reported usage defers as unavailable; any other failed settlement is the reply's fault.
   const unavailable = { raw: { source: 'unavailable' as const, reason: 'not_reported' as const }, served: null, providerRequestId: null };

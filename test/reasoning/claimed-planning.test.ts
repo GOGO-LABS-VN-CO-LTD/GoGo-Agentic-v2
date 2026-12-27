@@ -76,6 +76,15 @@ void test('#574 claimed synthesis: a dispatch parked for a missing request ID re
   assert.deepEqual(log, ['settle', 'start', 'adapter:lease']);
 });
 
+// I6c-2 (0133): status and IDs only belong to a critic slot; the synthesis turn refuses an `observed` reply unobserved.
+void test('#574 claimed synthesis: an observed (critic-only) reply is refused and records no observation', async () => {
+  const { value, log } = ports({});
+  const observed = { ...value, dispatch: (_turn: unknown, leaseId: string) => { log.push(`adapter:${leaseId}`);
+    return Promise.resolve({ kind: 'observed' as const, turnId: 'tgp-turn-x', sessionId: '00000000-0000-4000-8000-000000000001' }); } };
+  await assert.rejects(runClaimedSynthesis(input, observed, 'Plan this objective'), /claimed_planning_observed_refused/u);
+  assert.deepEqual(log, ['settle', 'start', 'adapter:lease']);
+});
+
 void test('#574 claimed synthesis: a lost adapter answer records no observation and is not retried by the worker', async () => {
   const { value, log } = ports({ lostAck: true });
   await assert.rejects(runClaimedSynthesis(input, value, 'Plan this objective'), /unavailable/u);

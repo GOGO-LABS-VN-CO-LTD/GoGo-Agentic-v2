@@ -2,27 +2,34 @@ import type { Collected, ContextCollector } from '../context/collection.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { DomainDenial, deny } from '../contracts/scope.ts';
-import type { CritiqueDispatch, CritiqueRequest } from '../planning/critique.ts';
+import type { CritiqueRequest } from '../planning/critique.ts';
+import { critiqueState } from '../planning/critique-ledger.ts';
+import type { CritiqueLedger } from '../planning/critique-ledger.ts';
+import type { ClaimedAttestation } from '../planning/claimed-attester.ts';
 import type { PlanCandidate } from '../planning/candidates.ts';
 import { CommandSchema } from '../persistence/commands.ts';
 import type { Commands } from '../persistence/commands.ts';
 import type { PlanningClaimRef } from '../persistence/telegram-planning-claim.ts';
-import { ClaimedTurnInProgress, observationBinding } from '../persistence/telegram-planning-start.ts';
+import { ClaimedTurnInProgress } from '../persistence/telegram-planning-start.ts';
 import { criticSlot } from '../persistence/telegram-planning-turns.ts';
 import type { ClaimedPrepareOutcome, ClaimedTurn, TelegramPlanningTurns } from '../persistence/telegram-planning-turns.ts';
-import type { runClaimedCritique } from './claimed-planning.ts';
+import type { ClaimedCriticOutcome } from './claimed-planning.ts';
 import { buildCritiquePrompt } from './prompt.ts';
 import { MAX_PROMPT_BYTES, modelIdentity } from './routes.ts';
 
-type Critique = Awaited<ReturnType<typeof runClaimedCritique>>;
-type Reply = Awaited<ReturnType<CritiqueDispatch['run']>>;
+// The worker's reply for one critic slot: status only. `observed`: the supervisor committed the sealed envelope with the
+// session's receipt and the settlement is the pinned critic's; the verdict is the attester's (ClaimedCritic).
+export type ClaimedCriticReply = { kind: 'observed' } | { kind: 'unavailable'; reason: 'provider_unavailable' }
+  | { kind: 'invalid_input'; code: string } | { kind: 'unconfirmed' };
+export type ClaimedCriticDispatch = Readonly<{
+  run(context: TenantContext, request: CritiqueRequest, signal: AbortSignal): Promise<ClaimedCriticReply>;
+}>;
 
-// TGP-P1b I3b (#574, tgp1b-i3a-decisions.md ruling 5): one critic slot of the claimed attempt as PlanCritic's dispatch.
-// Only a request whose canonical digest the sealed handoff carries runs, as the canonical critic turn of that digest on
-// the pinned Claude CLI route, over the claimed reader's challenger export of exactly that turn's evidence. The
-// readback is the trusted, durable one: the settlement the supervisor's receipt fixed (served model, bound session in
-// `raw[0].eventId`) and the worker's sealed observation that agrees with it. A restart settles the started turn again
-// and returns the same six fields; it never starts a second session. A start that is in progress or parked for the
+// TGP-P1b I3b (#574, tgp1b-i3a-decisions.md ruling 5), I6c-2 (0133, tgp1b-obskey-decision.md option 3): one critic slot of
+// the claimed attempt on the worker. Only a request whose canonical digest the sealed handoff carries runs, as the
+// canonical critic turn of that digest on the pinned Claude CLI route, over the claimed reader's challenger export of
+// exactly that turn's evidence. The worker reads status, IDs and digests only: the review is sealed to the attester. A
+// restart settles the started turn again; it never starts a second session. A start that is in progress or parked for the
 // reconciler waits (`unconfirmed`): it is never deferred as unavailable, and later slots do not start.
 export type ClaimedCriticPorts = Readonly<{
   worker: TenantContext;
@@ -33,14 +40,12 @@ export type ClaimedCriticPorts = Readonly<{
   // The canonical critic turn of a sealed request digest (buildClaimedTurn over the worker's facts).
   turn(requestDigest: string): ClaimedTurn;
   prepare(turn: ClaimedTurn, signal: AbortSignal): Promise<ClaimedPrepareOutcome>;
-  // runClaimedCritique on this turn's start and store, with the supervisor's dispatch port.
-  critique(turn: ClaimedTurn, prompt: string, signal: AbortSignal): Promise<Critique>;
-  queueAndNotify: CritiqueDispatch['queueAndNotify'];
+  // runClaimedCritic on this turn's start and store, with the supervisor's dispatch port.
+  critique(turn: ClaimedTurn, prompt: string, signal: AbortSignal): Promise<ClaimedCriticOutcome>;
 }>;
 
-export function claimedCritiqueDispatch(ports: ClaimedCriticPorts): CritiqueDispatch {
+export function claimedCritiqueDispatch(ports: ClaimedCriticPorts): ClaimedCriticDispatch {
   return {
-    queueAndNotify: ports.queueAndNotify,
     async run(context, request, signal) {
       if (context !== ports.worker) return deny('claimed_critique_binding');
       const requestDigest = canonicalDigest(request);
@@ -61,7 +66,7 @@ export function claimedCritiqueDispatch(ports: ClaimedCriticPorts): CritiqueDisp
       const collected = await ports.reader.use(context, request.plan.path, ordered, 'export', signal,
         (items: readonly Collected[]) => items);
       const prompt = claimedCritiquePrompt(request, turn, collected);
-      let critique: Critique;
+      let critique: ClaimedCriticOutcome;
       try {
         critique = await ports.critique(turn, prompt, signal);
       } catch (error) {
@@ -70,7 +75,7 @@ export function claimedCritiqueDispatch(ports: ClaimedCriticPorts): CritiqueDisp
         throw error;
       }
       signal.throwIfAborted();
-      return claimedCritiqueReadback(turn, requestDigest, critique);
+      return claimedCriticStatus(turn, critique);
     },
   };
 }
@@ -84,26 +89,56 @@ export function claimedCritiquePrompt(request: CritiqueRequest, turn: ClaimedTur
   return prompt;
 }
 
-// The six DispatchReceipt fields from the trusted, durable readback of one critic turn.
-export function claimedCritiqueReadback(turn: ClaimedTurn, requestDigest: string, critique: Critique): Reply {
+// The worker's status of one settled critic turn (no review, no receipt body).
+export function claimedCriticStatus(turn: ClaimedTurn, critique: ClaimedCriticOutcome): ClaimedCriticReply {
+  const { usage } = critique;
+  if (usage.kind !== 'settlement' || usage.invocation.invocationId !== turn.invocation.invocationId) return deny('critique_readback_mismatch');
   if (critique.kind === 'failed') {
-    const raw = critique.usage.kind === 'settlement' ? critique.usage.raw[0] : undefined;
-    // A run that reported nothing (the CLI was unavailable, or its response was lost and reconciled) defers; any other
-    // failure is the reply's own fault.
-    return critique.usage.outcome === 'lost_response' || raw?.source === 'unavailable'
+    const raw = usage.raw[0];
+    // A run that reported nothing (the CLI was unavailable, or its response was lost and reconciled) is unavailable; any
+    // other failure is the reply's own fault.
+    return usage.outcome === 'lost_response' || raw?.source === 'unavailable'
       ? { kind: 'unavailable', reason: 'provider_unavailable' } : { kind: 'invalid_input', code: 'malformed_plan_critique' };
   }
-  const { usage, receipt, review, reviewDigest, observationDigest } = critique;
-  const settled = usage.kind === 'settlement' ? usage.raw[0] : undefined;
-  // The settlement names the session the supervisor bound (0124 receipt writer); the sealed receipt names the same one.
-  if (usage.kind !== 'settlement' || usage.invocation.invocationId !== turn.invocation.invocationId || usage.raw.length !== 1
-      || settled?.source !== 'claude_result' || receipt.raw.source !== 'claude_result' || receipt.raw.eventId !== settled.eventId) {
-    return deny('critique_readback_mismatch');
+  if (usage.raw.length !== 1 || usage.raw[0]?.source !== 'claude_result') return deny('critique_readback_mismatch');
+  return { kind: 'observed' };
+}
+
+export type ClaimedCritiqueAttesterPort = Readonly<{
+  schedule(context: TenantContext, attemptId: string): Promise<ClaimedAttestation>;
+  verdict(context: TenantContext, attemptId: string, slot: CritiqueRequest['slot'], requestDigest: string): Promise<ClaimedAttestation>;
+}>;
+
+// TGP-P1b I6c-2 (tgp1b-obskey-decision.md option 3, tgp1b-i6c2-schedule.md): the claimed critique on the worker. The
+// attester writes the schedule before the first critic dispatch; per sealed request, in order, the worker runs the slot
+// to `observed`, then asks the attester for the verdict by lookup keys (attempt, slot, request digest) and gets back
+// `attested(entryId, entryDigest)` or `parked(code)`. A slot that already has an attested verdict is not run again. A lost
+// ACK (either side) re-runs the same keys: the slot settles from storage and the attester answers the committed verdict.
+// Unavailable parks with the slot and writes nothing (I6c-3: the durable Temporal park; the schedule stays, no deferral).
+export class ClaimedCritic {
+  constructor(private readonly ports: Readonly<{ attester: ClaimedCritiqueAttesterPort; ledger: Pick<CritiqueLedger, 'read'>;
+    dispatch: ClaimedCriticDispatch }>) {}
+
+  async review(context: TenantContext, attemptId: string, candidate: PlanCandidate, requests: readonly CritiqueRequest[], signal: AbortSignal) {
+    const { attester, ledger, dispatch } = this.ports;
+    const { plan } = candidate;
+    const scheduled = await attester.schedule(context, attemptId);
+    if (scheduled.kind === 'parked') return { kind: 'parked' as const, code: scheduled.code };
+    const done = new Set(critiqueState(plan, await ledger.read(context, plan)).verdicts.map(entry => entry.slot));
+    for (const request of requests) {
+      if (done.has(request.slot)) continue;
+      signal.throwIfAborted();
+      const result = await dispatch.run(context, request, signal);
+      signal.throwIfAborted();
+      if (result.kind === 'unavailable') return { kind: 'parked' as const, code: 'claimed_critic_unavailable', slot: request.slot };
+      if (result.kind === 'invalid_input') return result;
+      if (result.kind === 'unconfirmed') return { kind: 'waiting_readback' as const, slot: request.slot };
+      const verdict = await attester.verdict(context, attemptId, request.slot, canonicalDigest(request));
+      if (verdict.kind === 'parked') return { kind: 'parked' as const, code: verdict.code, slot: request.slot };
+      done.add(request.slot);
+    }
+    return { kind: 'reviewed' as const, ...critiqueState(plan, await ledger.read(context, plan)) };
   }
-  return { kind: 'confirmed', output: review, receipt: {
-    requestDigest, sessionId: settled.eventId, invocationId: turn.invocation.invocationId, outputDigest: reviewDigest,
-    receipt: observationBinding(turn, observationDigest).reference, usage: receipt,
-  } };
 }
 
 // The one publish envelope of a claimed candidate (tgp1b-i3a-decisions.md 3, 5): every identifier derives from the attempt

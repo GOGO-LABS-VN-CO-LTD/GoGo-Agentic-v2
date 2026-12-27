@@ -31,10 +31,14 @@ import type { CommandAuthority } from '../../../src/persistence/commands.ts';
 import { ClaimedCliDispatch } from '../../../src/persistence/telegram-planning-trusted.ts';
 import { buildClaimedTurn, criticSlot } from '../../../src/persistence/telegram-planning-turns.ts';
 import type { TelegramPlanningTurns } from '../../../src/persistence/telegram-planning-turns.ts';
-import { PlanCritic } from '../../../src/planning/critique.ts';
+import { deny } from '../../../src/contracts/scope.ts';
+import { ClaimedCritiqueAttester } from '../../../src/planning/claimed-attester.ts';
+import type { CritiqueAuthority } from '../../../src/planning/critique.ts';
+import type { PlanCandidate } from '../../../src/planning/candidates.ts';
 import { PostgresCritiqueLedger } from '../../../src/planning/critique-ledger.ts';
-import { claimedCritiqueDispatch } from '../../../src/reasoning/claimed-critique.ts';
-import { runClaimedCritique } from '../../../src/reasoning/claimed-planning.ts';
+import { ClaimedCritic, claimedCritiqueDispatch } from '../../../src/reasoning/claimed-critique.ts';
+import { runClaimedCritic } from '../../../src/reasoning/claimed-planning.ts';
+import { critiqueObservationTestRing, testCritiqueObservationOpener, testCritiqueObservationSealer } from '../../fixtures/critique-observation-double.ts';
 import { emptyGoalIntake } from '../../fixtures/goal-artifacts.ts';
 
 // TGP-P1b (#574): one claimed attempt driven down its positive path on real roles, reusable by the publish, I6 and
@@ -132,14 +136,17 @@ export async function assembleClaimedAttempt(attempt: ClaimedAttempt, store: Pic
 
 // The claimed critic of one attempt: the real launcher supervisor (exit records under `directory`) over a fake Claude CLI
 // that answers each request's own review disciplines with a clear verdict citing the first supplied evidence ref, on the
-// bound session and the pinned model. `compose` builds a fresh worker composition each call (a restart): the claimed
-// dispatch over the sealed request digests and PlanCritic attesting through PostgresCritiqueLedger with `attestor`.
-// Test qualification: `attestor` is a fixture writer; the production critique-writer login is an I6 composition item.
-export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, facts, directory, attestor, writer }: {
+// bound session and the pinned model. I6c-2 (0133): the supervisor seals each observation to the attester through the
+// seal/open port (TEST DOUBLE ONLY until the libsodium codec lands) and commits it with the session's receipt; the
+// worker's ClaimedCritic runs each slot to `observed` and the attester core (ClaimedCritiqueAttester on the `attestor`
+// broker, which must be the attester login: v2_app + v2_critique_writer) writes the schedule and every verdict. `compose`
+// builds a fresh worker composition each call (a restart); `critic.review` rebuilds the requests from the worker's
+// challenger export and refuses any that are not the sealed digests.
+export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, facts, directory, attestor, afterDerive }: {
   turns: TelegramPlanningTurns; facts: NonNullable<Awaited<ReturnType<TelegramPlanningTurns['facts']>>>; directory: string;
   attestor: ConstructorParameters<typeof PostgresCritiqueLedger>[1];
-  // The attested write's role (I6, 0131): the Telegram attester's narrow writer; default the pilot's v2_runtime_admin.
-  writer?: ConstructorParameters<typeof PostgresCritiqueLedger>[2] }) {
+  // The attester's test seam between its derivation and the recheck (claimed-attester.ts).
+  afterDerive?: () => Promise<void> }) {
   const { admin, workerBroker, worker, binding, claims, receipt } = attempt;
   const { planning, policy } = claimedAttemptPorts(attempt);
   const criticTurn = (requestDigest: string) => buildClaimedTurn({ receipt, claims, facts, slot: criticSlot(requestDigest), requestDigest,
@@ -148,29 +155,41 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
   const served = sample.invocation.requested;
   const sessions: string[] = [];
   const Prompt = z.object({ review: z.array(z.object({ discipline: z.string() })), evidence: z.array(z.object({ ref: z.unknown() })) });
+  const ring = critiqueObservationTestRing();
+  const sealer = testCritiqueObservationSealer(ring, 'critique-observation-test-v1', binding.environmentId, claims.scope);
+  const opener = testCritiqueObservationOpener(ring, binding.environmentId, claims.scope);
   const supervisor = new ClaimedCliDispatch(admin, binding.environmentId, sample.tool.manifestId, ({ sessionId, prompt }) => {
     sessions.push(sessionId);
     const asked = Prompt.parse(JSON.parse(prompt));
     return Promise.resolve({ receipt: { raw: { source: 'claude_result' as const, eventId: sessionId, usage: { input_tokens: 4, output_tokens: 2 } },
       served, servedSource: 'provider_reported' as const, providerRequestId: null, completedTurn: true as const },
     output: { reviews: asked.review.map(({ discipline }) => ({ discipline, verdict: 'clear', citations: [asked.evidence[0]!.ref], objections: [] })) } });
-  }, await fileCliJournal(join(directory, 'exits')));
+  }, await fileCliJournal(join(directory, 'exits')), [sealer]);
   const observationKey = randomBytes(32);
   const criticStore = (turn: ClaimedTurn) => new ClaimedPlanningStore(workerBroker.transactions, worker, turn,
     new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',
     new ClaimedReceiptVerifier(admin, binding.environmentId, () => Promise.resolve({ kind: 'missing' })));
-  const ledger = new PostgresCritiqueLedger(workerBroker.transactions, attestor, writer);
+  const ledger = new PostgresCritiqueLedger(workerBroker.transactions, attestor, 'v2_critique_writer');
+  const attester = new ClaimedCritiqueAttester(ledger, () => binding, opener, afterDerive);
   const compose = (sealed: readonly string[], challenger: Pick<ContextCollector, 'use'>,
     beforePrepare: (turn: ClaimedTurn) => Promise<void> = () => Promise.resolve()) => {
     const dispatch = claimedCritiqueDispatch({ worker, sealed, reader: challenger, turn: criticTurn,
       prepare: async (turn, stop) => { await beforePrepare(turn); return turns.prepare(turn, stop); },
-      critique: (turn, prompt, stop) => runClaimedCritique({ broker: workerBroker.transactions, policy, context: worker, planning, turn,
+      critique: (turn, prompt, stop) => runClaimedCritic({ broker: workerBroker.transactions, policy, context: worker, planning, turn,
         turnDigest: canonicalDigest(turn), route: productionCriticRoute, leaseMs: CLAIMED_SYNTHESIS_LEASE_MS, signal: stop },
-      { start: startClaimedPlanningTurn, store: criticStore(turn), dispatch: (bound, leaseId, text) => supervisor.dispatch(bound, leaseId, text) }, prompt),
-      queueAndNotify: () => assert.fail('a claimed critic slot is never queued here') });
-    return { dispatch, critic: new PlanCritic(ledger, challenger, dispatch, () => Promise.reject(new Error('finding_closure_unused'))) };
+      { start: startClaimedPlanningTurn, store: criticStore(turn), dispatch: (bound, leaseId, text) => supervisor.dispatch(bound, leaseId, text) }, prompt) });
+    const claimed = new ClaimedCritic({ attester, ledger, dispatch });
+    const critic = { async review(context: TenantContext, candidate: PlanCandidate, critique: CritiqueAuthority, stop: AbortSignal) {
+      const built = await claimedCritiqueRequests(context, attempt.goal, challenger, critique, claims, stop);
+      if (built.kind !== 'ready') return built;
+      if (built.requestDigests.length !== sealed.length || built.requestDigests.some((value, index) => value !== sealed[index])) {
+        return deny('claimed_critique_request');
+      }
+      return claimed.review(context, attempt.claimRef.attemptId, candidate, built.requests, stop);
+    } };
+    return { dispatch, critic };
   };
-  return { sessions, criticTurn, compose, ledger };
+  return { sessions, criticTurn, compose, ledger, attester, opener, ring };
 }
 
 // The worker's Commands as the reasoning worker composes it: the attempt's publish grant for `plan.publish` and the claimed

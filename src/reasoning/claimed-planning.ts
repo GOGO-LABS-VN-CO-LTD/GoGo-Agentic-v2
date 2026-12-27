@@ -32,36 +32,62 @@ export async function runClaimedSynthesis(input: ClaimedStart, ports: ClaimedSyn
   return runClaimedTurn(input, ports, prompt, seal);
 }
 
-// tgp1b-3c.md Q1: one critic slot as a claimed turn on the pinned Claude CLI route. `dispatch` is the launcher
-// supervisor's port (IPC): its CAS binds a session, spawns the CLI once and records the run's receipt bound to that
-// session before it answers. The worker seals the same observation (no billed amount: 0 OpenRouter micros reserved).
-// A critique completes on its own path (tgp1b-step3-review F-01): never the planner's candidate author, which needs a
-// provider bill and request ID. A replay of a completed critique returns the same review from storage.
-export async function runClaimedCritique(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string) {
+// tgp1b-3c.md Q1, I6c-2 (0133, tgp1b-obskey-decision.md option 3): one critic slot as a claimed turn on the pinned
+// Claude CLI route. `dispatch` is the launcher supervisor's port (IPC): its CAS binds a session, spawns the CLI once,
+// seals the run's observation to the attester and commits it with the session's receipt before it answers status and
+// IDs only (`observed`). An `answered` reply on a critic slot is refused: the worker never receives a review. The worker
+// settles from that receipt by the envelope's digest; the verdict is the attester's. A replay settles the started turn
+// again and never starts a second session.
+export type ClaimedCriticPorts = {
+  start: (input: ClaimedStart) => ReturnType<typeof startClaimedPlanningTurn>;
+  store: Pick<ClaimedPlanningStore, 'settleCritic'>;
+  dispatch: ClaimedDispatch;
+};
+type CriticSettled = NonNullable<Awaited<ReturnType<ClaimedPlanningStore['settleCritic']>>>;
+export type ClaimedCriticOutcome = { kind: 'failed'; usage: CriticSettled['usage'] }
+  | { kind: 'observed'; usage: CriticSettled['usage']; observationDigest: string };
+
+export async function runClaimedCritic(input: ClaimedStart, ports: ClaimedCriticPorts, prompt: string): Promise<ClaimedCriticOutcome> {
   if (input.turn.role !== 'challenger' || !input.turn.slot.startsWith('critique-') || input.turn.invocation.route !== 'claude_cli'
       || input.route.provider !== 'claude') {
     return deny('claimed_turn_binding');
   }
-  return runClaimedTurn(input, ports, prompt, completeCritique);
+  if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
+  const route: RouteSelection = input.route;
+  const settledBefore = await ports.store.settleCritic();
+  if (settledBefore) return completeCritic(settledBefore, route);
+  const lease = await ports.start(input);
+  const remaining = Math.floor(lease.deadline - performance.now());
+  if (remaining <= 0) return deny('claimed_planning_deadline');
+  const stopped = new AbortController();
+  const signal = AbortSignal.any([input.signal, stopped.signal, AbortSignal.timeout(remaining)]);
+  try {
+    const outcome = await ports.dispatch(input.turn, lease.leaseId, prompt, signal);
+    if (outcome.kind === 'refused') return deny('claimed_planning_dispatch_refused');
+    if (outcome.kind === 'parked') return deny('claimed_planning_reconciliation_required');
+    if (outcome.kind === 'answered') return deny('claimed_critic_answer_refused');
+    if (outcome.turnId !== input.turn.turnId) return deny('claimed_turn_binding');
+  } finally {
+    stopped.abort();
+  }
+  const settled = await ports.store.settleCritic() ?? deny('claimed_planning_reconciliation_required');
+  return completeCritic(settled, route);
+}
+
+// A succeeded settlement of this turn's invocation, served by the pinned critic model as the provider reported it
+// (Claude CLI: no provider request ID, no bill), with a committed envelope. Anything else failed.
+export function completeCritic(settled: CriticSettled, route: RouteSelection): ClaimedCriticOutcome {
+  const { usage, observationDigest } = settled;
+  const served = usage.kind === 'settlement' ? providerVerifiedModel(usage) : null;
+  if (usage.outcome !== 'succeeded' || observationDigest === null || !served
+      || canonicalDigest(modelIdentity(served)) !== canonicalDigest(modelIdentity(route)) || usage.providerRequestId !== null) {
+    return { kind: 'failed', usage };
+  }
+  return { kind: 'observed', usage, observationDigest };
 }
 
 type Settled = NonNullable<Awaited<ReturnType<ClaimedPlanningStore['settle']>>>;
 type Complete<T> = (ports: ClaimedSynthesisPorts, settled: Settled, route: RouteSelection) => Promise<T>;
-
-// The critique's completion: a succeeded settlement of this turn's invocation, served by the pinned critic model as the
-// provider reported it (Claude CLI: no provider request ID, no bill), with its sealed output. Anything else failed.
-type Critique = { kind: 'failed'; usage: Settled['usage'] }
-  | { kind: 'critiqued'; review: NonNullable<Settled['output']>; reviewDigest: string; observationDigest: string; usage: Settled['usage'];
-    receipt: NonNullable<Settled['receipt']> };
-export function completeCritique(_ports: ClaimedSynthesisPorts, settled: Settled, route: RouteSelection): Promise<Critique> {
-  const { usage, output, observationDigest, receipt } = settled;
-  const served = usage.kind === 'settlement' ? providerVerifiedModel(usage) : null;
-  if (usage.outcome !== 'succeeded' || output === null || observationDigest === null || !receipt || !served
-      || canonicalDigest(modelIdentity(served)) !== canonicalDigest(modelIdentity(route)) || usage.providerRequestId !== null) {
-    return Promise.resolve({ kind: 'failed', usage });
-  }
-  return Promise.resolve({ kind: 'critiqued', review: output, reviewDigest: canonicalDigest(output), observationDigest, usage, receipt });
-}
 
 async function runClaimedTurn<T>(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string, complete: Complete<T>) {
   const api = input.route.provider === 'openrouter';
@@ -82,6 +108,8 @@ async function runClaimedTurn<T>(input: ClaimedStart, ports: ClaimedSynthesisPor
     if (outcome.kind === 'refused') return deny('claimed_planning_dispatch_refused');
     // Dispatched with no provider request ID (tgp1b-3c.md Q2): held for the reconciler, nothing observed or retried.
     if (outcome.kind === 'parked') return deny('claimed_planning_reconciliation_required');
+    // Status and IDs only belong to a critic slot (0133); the synthesis turn observes its own reply.
+    if (outcome.kind === 'observed') return deny('claimed_planning_observed_refused');
     const { result } = outcome;
     await ports.store.observe({ output: result.ok ? claimedOutputJson(result.proposal) : null, receipt: result.receipt,
       ...(result.ok && api ? { billedUsd: result.billedMicros / 1_000_000 } : {}) });

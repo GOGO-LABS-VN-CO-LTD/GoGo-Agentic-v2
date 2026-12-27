@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { z } from 'zod';
-import { canonicalDigest } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { ArtifactDecryptor } from '../../src/persistence/brain.ts';
@@ -36,8 +35,8 @@ import { telegramSnapshotTestKey } from './telegram-planning-turns.ts';
 // durable zero-effect counts.
 // Test qualification: the attesting writer is the fixture `runtime_admin` login (fixtureBroker, assumeAppRole). It proves
 // the flow, not the production critique-writer login of the claimed worker (an I6 composition item).
-export async function telegramPublishCase(t: TestContext, { admin, app, runtimeAdmin, journal, owner, race }: {
-  admin: ConnectionPool; app: ConnectionPool; runtimeAdmin: ConnectionPool; journal: DenialAuthority; owner: TenantContext;
+export async function telegramPublishCase(t: TestContext, { admin, app, attester, journal, owner, race }: {
+  admin: ConnectionPool; app: ConnectionPool; attester: ConnectionPool; journal: DenialAuthority; owner: TenantContext;
   race: ConnectionPool }) {
   const began = performance.now();
   const signal = new AbortController().signal;
@@ -79,7 +78,7 @@ export async function telegramPublishCase(t: TestContext, { admin, app, runtimeA
   const directory = mkdtempSync(join(tmpdir(), 'tgp-publish-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const { sessions, criticTurn, compose } = await claimedCriticHarness(attempt, { turns, facts, directory,
-    attestor: fixtureBroker(runtimeAdmin, journal, true) });
+    attestor: fixtureBroker(attester, journal, true) });
   const criticInvocations = first.requestDigests.map(requestDigest => criticTurn(requestDigest).invocation.invocationId);
   const effects = async () => z.object({ starts: z.int(), sessions: z.int(), verdicts: z.int(), plans: z.int(), inbox: z.int(),
     handoffs: z.int(), bound: z.string().nullable() }).parse(await one(`SELECT
@@ -131,20 +130,22 @@ export async function telegramPublishCase(t: TestContext, { admin, app, runtimeA
   const reviewed = await resumed.critic.review(worker, again.candidate, again.critique, signal);
   assert.deepEqual([reviewed.kind, 'ready' in reviewed && reviewed.ready], ['reviewed', true], JSON.stringify(reviewed));
   assert.deepEqual(await effects(), { ...afterBlock, starts: 4, sessions: 4, verdicts: 4 });
-  // Each attested verdict carries the six readback fields of its own slot; the settled readback is reused after a restart
-  // (no new session) and equals what was attested.
+  // Each attested verdict carries the readback fields of its own slot, derived by the attester from durable rows (its
+  // request digest, the CLI session bound to that slot's start, the slot's invocation, the receipt binding of the
+  // committed envelope digest). A restart's dispatch settles from storage (no new session) and answers status only.
   const verdicts = (await withConnection(admin, sql => sql.query(`SELECT body FROM v2.plan_critique_entries
     WHERE scope_id = $1 AND goal_id = $2 AND attested AND body->>'kind' = 'verdict'`, [scope, goal.goalId]))).rows
-    .map(row => row.body as { slot: string; requestDigest: string; sessionId: string; invocationId: string; receipt: unknown; usage: unknown });
+    .map(row => row.body as { slot: string; requestDigest: string; sessionId: string; invocationId: string; receipt: { digest: string } });
   for (const [index, request] of again.requests.entries()) {
     const reply = await compose(again.requestDigests, again.challenger).dispatch.run(worker, request, signal);
-    assert.equal(reply.kind, 'confirmed');
-    if (reply.kind !== 'confirmed') throw new Error('unreachable');
-    const fields = reply.receipt as { requestDigest: string; sessionId: string; invocationId: string; receipt: unknown; usage: unknown };
+    assert.deepEqual(reply, { kind: 'observed' });
     const verdict = verdicts.find(item => item.slot === request.slot);
     assert.ok(verdict);
-    assert.deepEqual([verdict.requestDigest, verdict.sessionId, verdict.invocationId, canonicalDigest(verdict.receipt), canonicalDigest(verdict.usage)],
-      [again.requestDigests[index], fields.sessionId, criticInvocations[index], canonicalDigest(fields.receipt), canonicalDigest(fields.usage)]);
+    const durable = z.object({ session_id: z.string(), envelope_digest: z.string() }).parse(await one(`SELECT c.session_id::text AS session_id,
+      r.envelope_digest FROM v2.telegram_planning_cli_sessions c JOIN v2.telegram_planning_receipts r ON (r.scope_id, r.turn_id) = (c.scope_id, c.turn_id)
+      WHERE c.scope_id = $1 AND c.turn_id = $2 AND c.launched_at IS NOT NULL`, [scope, criticTurn(again.requestDigests[index]!).turnId]));
+    assert.deepEqual([verdict.requestDigest, verdict.sessionId, verdict.invocationId, verdict.receipt.digest],
+      [again.requestDigests[index], durable.session_id, criticInvocations[index], durable.envelope_digest]);
   }
   assert.equal(sessions.length, 4);
   assert.equal(new Set(verdicts.map(item => item.sessionId)).size, 4);

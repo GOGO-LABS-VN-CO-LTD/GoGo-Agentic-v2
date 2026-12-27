@@ -27,7 +27,7 @@ import { boundForPublish, published, twoGoalLane } from './telegram-claimed-race
 // references v2.brains(scope_id, brain_id, key_id) and v2.brains.key_id is one UNIQUE value per brain (0002_brain.sql:5,
 // 362-364), so an artifact sealed under any ID other than the brain row's key ID cannot be stored.
 export async function telegramSnapshotCustodyCase(t: TestContext, db: { admin: ConnectionPool; app: ConnectionPool;
-  runtimeAdmin: ConnectionPool; journal: DenialJournal; owner: TenantContext }) {
+  runtimeAdmin: ConnectionPool; attester: ConnectionPool; journal: DenialJournal; owner: TenantContext }) {
   const began = performance.now();
   const { admin } = db;
   const directory = mkdtempSync(join(tmpdir(), 'tgp-i6b-'));

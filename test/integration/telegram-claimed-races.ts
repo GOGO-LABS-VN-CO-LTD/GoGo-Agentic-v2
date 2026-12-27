@@ -21,6 +21,7 @@ import { buildClaimedTurn, criticSlot, TelegramPlanningTurns } from '../../src/p
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import { claimedPublishCommand } from '../../src/reasoning/claimed-critique.ts';
 import { fixtureBroker, provision } from './pg-fixture.ts';
+import { critiqueObservationTestRing, testCritiqueObservationSealer } from '../fixtures/critique-observation-double.ts';
 import { assembleClaimedAttempt, claimedAttemptPorts, claimedCriticHarness, claimedWorkerCommands, settleClaimedSynthesis }
   from './fixtures/claimed-attempt.ts';
 import type { ClaimedAttempt } from './fixtures/claimed-attempt.ts';
@@ -41,6 +42,8 @@ import { telegramSnapshotTestKey } from './telegram-planning-turns.ts';
 // one-connection admin observer: before a holder is released, the intended waiter is the one blocked on it
 // (pg_blocking_pids, by its login). Two Goals per database, at the commissioned two-planner-turn cap (851_968).
 export type RaceDatabase = { admin: ConnectionPool; app: ConnectionPool; runtimeAdmin: ConnectionPool; recovery: ConnectionPool;
+  // The critique attester's login (v2_app + v2_critique_writer, NOINHERIT): schedule and verdicts (0131, 0133).
+  attester: ConnectionPool;
   journal: DenialJournal; owner: TenantContext; race: ConnectionPool };
 
 const signal = new AbortController().signal;
@@ -122,13 +125,13 @@ export async function handedOff(attempt: ClaimedAttempt) {
 }
 
 // All four critic slots attested and the publish bound: what remains is the publish itself.
-export async function boundForPublish(t: TestContext, db: Pick<RaceDatabase, 'admin' | 'runtimeAdmin' | 'journal'>,
+export async function boundForPublish(t: TestContext, db: Pick<RaceDatabase, 'admin' | 'attester' | 'journal'>,
   attempt: ClaimedAttempt) {
   const ready = await handedOff(attempt);
   const directory = mkdtempSync(join(tmpdir(), 'tgp-i5-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const { compose } = await claimedCriticHarness(attempt, { turns: ready.turns, facts: ready.facts, directory,
-    attestor: fixtureBroker(db.runtimeAdmin, db.journal, true) });
+    attestor: fixtureBroker(db.attester, db.journal, true) });
   const reviewed = await compose(ready.requestDigests, ready.challenger).critic.review(attempt.worker, ready.candidate, ready.critique, signal);
   assert.deepEqual([reviewed.kind, 'ready' in reviewed && reviewed.ready], ['reviewed', true], JSON.stringify(reviewed));
   const { command, requestHash } = claimedPublishCommand(attempt.claimRef, ready.candidate);
@@ -172,6 +175,9 @@ async function pendingCritics(db: RaceDatabase, attempt: ClaimedAttempt, ready: 
   }
   const sessions: string[] = [];
   const journal = await fileCliJournal(join(directory, 'exits'));
+  // TEST DOUBLE ONLY: the seal/open port's test box (the libsodium codec lands with its dependency).
+  const sealers = [testCritiqueObservationSealer(critiqueObservationTestRing(), 'critique-observation-test-v1', attempt.binding.environmentId,
+    attempt.claims.scope)];
   const served = critics[0]!.turn.invocation.requested;
   const spawn = ({ sessionId }: { sessionId: string }) => {
     sessions.push(sessionId);
@@ -179,7 +185,7 @@ async function pendingCritics(db: RaceDatabase, attempt: ClaimedAttempt, ready: 
       served, servedSource: 'provider_reported' as const, providerRequestId: null, completedTurn: true as const }, output: { findings: [] } });
   };
   const supervisor = (afterCas?: (sql: Sql) => Promise<void>) => new ClaimedCliDispatch(db.race, attempt.binding.environmentId,
-    critics[0]!.turn.tool.manifestId, spawn, journal, undefined, undefined, afterCas ? { afterCas } : {});
+    critics[0]!.turn.tool.manifestId, spawn, journal, sealers, undefined, undefined, afterCas ? { afterCas } : {});
   const slot = async ({ turn }: { turn: ClaimedTurn }) => z.object({ state: z.string(), sessions: z.int(), launched: z.int() }).parse(await one(db.admin,
     `SELECT s.dispatch_state AS state,
       (SELECT count(*)::int FROM v2.telegram_planning_cli_sessions c WHERE (c.scope_id, c.turn_id) = (s.scope_id, s.turn_id)) AS sessions,

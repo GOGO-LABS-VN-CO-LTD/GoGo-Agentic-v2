@@ -29,10 +29,11 @@ import { listenCritiqueAttester } from '../../deploy/g5/host/g5-critique-atteste
 import { createCritiqueAttesterClient } from '../../src/reasoning/critique-attester-client.ts';
 import { frame, frameBody, readFrame, socketCall, statusCodes } from '../../src/brain/broker-ipc-wire.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
-import { claimedCriticHarness } from './fixtures/claimed-attempt.ts';
+import { claimedCriticHarness, claimedStepFixture } from './fixtures/claimed-attempt.ts';
 import { critiqueObservationTestRing, testCritiqueObservationOpener, testCritiqueObservationSealer } from '../fixtures/critique-observation-double.ts';
 import { fixtureBroker } from './pg-fixture.ts';
 import { handedOff, twoGoalLane } from './telegram-claimed-races.ts';
+import { claimedCritiqueStep } from '../../src/reasoning/claimed-step.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
 const state = (code: string) => (error: unknown) => sqlState(error) === code;
@@ -84,8 +85,8 @@ export async function telegramCritiqueAttesterCase(t: TestContext, db: CaseDb) {
   const directory = mkdtempSync(join(tmpdir(), 'tgp-i6c-attester-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const attestor = fixtureBroker(db.attester, db.journal, true);
-  const { compose, ledger, attester, criticTurn, ring, spawn, sealer: harnessSealer, manifestId } = await claimedCriticHarness(claimed, { turns: ready.turns, facts: ready.facts,
-    directory, attestor });
+  const harness = await claimedCriticHarness(claimed, { turns: ready.turns, facts: ready.facts, directory, attestor });
+  const { compose, ledger, attester, criticTurn, ring, spawn, sealer: harnessSealer, manifestId } = harness;
   const scope = scopeKey(claimed.goal.scope);
   const verdicts = async () => z.array(z.object({ body: z.unknown() })).parse((await withConnection(db.admin, sql => sql.query(
     `SELECT body FROM v2.plan_critique_entries WHERE scope_id = $1 AND goal_id = $2 AND attested AND body->>'kind' = 'verdict'
@@ -272,16 +273,24 @@ export async function telegramCritiqueAttesterCase(t: TestContext, db: CaseDb) {
       [scope, exportGrant, storedExpiry.get(table)]), 1, table);
   }
   assert.equal(await entries(), entriesBefore);
-  // The worker's ClaimedCritic over the socket: the fourth verdict commits and its ACK is lost (the review errors); the
-  // retry finds it committed; the same keys answer the same entry. One new row.
+  // I6c-3 step 2: the production module's critique step over the socket (a fresh worker): the fourth verdict commits and
+  // its ACK is lost; the module replays the identical call once (a transport failure) and the attester answers the
+  // committed entry. One new row, the same entry digest as the attester core's own replay; reviewed, status only.
   const review = () => compose(ready.requestDigests, ready.challenger, undefined, undefined, socketAttester).critic.review(claimed.worker,
     ready.candidate, ready.critique, signal);
   loseAck = fourthRequest.slot;
-  await assert.rejects(review(), /claimed_attester_unavailable/u);
+  const stepped = await claimedCritiqueStep(claimedStepFixture(claimed, ready.observationKey, { ...harness, attester: socketAttester }),
+    claimed.create, ready.sealed);
+  assert.deepEqual(stepped, { kind: 'reviewed' });
+  assert.equal(loseAck, undefined, 'the ACK was lost once');
   assert.equal(await entries(), entriesBefore + 1);
   const fourth = await socketAttester.verdict(claimed.worker, attemptId, fourthRequest.slot, fourthDigest);
   assert.equal(fourth.kind, 'attested', JSON.stringify(fourth));
   assert.deepEqual(await attester.verdict(claimed.worker, attemptId, fourthRequest.slot, fourthDigest), fourth);
+  assert.equal(await entries(), entriesBefore + 1);
+  // The raw ClaimedCritic (no replay) on a lost ACK errors: the module's replay is what recovers it.
+  loseAck = fourthRequest.slot;
+  await assert.rejects(review(), /claimed_attester_unavailable/u);
   assert.equal(await entries(), entriesBefore + 1);
   const reviewed = await review();
   assert.deepEqual([reviewed.kind, 'ready' in reviewed && reviewed.ready], ['reviewed', true], JSON.stringify(reviewed));

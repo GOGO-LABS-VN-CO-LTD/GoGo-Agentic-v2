@@ -5,6 +5,7 @@ import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { ClaimedPlanPorts } from '../persistence/telegram-planning-authority.ts';
 import type { CredentialVerifier } from '../persistence/policy.ts';
 import type { DenialAuthority, DeploymentPolicy } from '../persistence/postgres.ts';
+import type { ClaimedStepDeployment } from '../reasoning/claimed-step.ts';
 import type { createProductionReasoning } from '../reasoning/root.ts';
 import type { ReasoningWorkerBrain } from './reasoning-worker-brain.ts';
 
@@ -25,6 +26,9 @@ export type ReasoningWorkerDeployment = {
   commands?: CommandAuthority;
   // TGP-P1b slice B §2: the claimed planning ports; present, the worker's Commands resolve claimed plan bindings live.
   claimedPlanning?: ClaimedPlanPorts;
+  // I6c-3 step 2 (tgp1b-step2-decision.md): the claimed step bundle. Absent, the claimed path is off; present, it needs
+  // `claimedPlanning` and every member, or the worker refuses at startup (checkClaimedStepDeployment). Values are I6d.
+  claimedSteps?: ClaimedStepDeployment;
   reasoning: Omit<ReasoningConfig, 'broker' | 'context' | 'commands' | 'brainPorts' | 'artifactAccess' | 'effectPolicy'> & {
     artifactAccess: Omit<ReasoningConfig['artifactAccess'], 'policy'>;
     effectGrant: IngressPolicy['grant'];

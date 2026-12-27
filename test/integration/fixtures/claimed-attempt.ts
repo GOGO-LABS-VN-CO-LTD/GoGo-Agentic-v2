@@ -13,7 +13,7 @@ import type { ConnectionPool, Sql } from '../../../src/persistence/postgres.ts';
 import { readClaimedAssemblyFacts } from '../../../src/persistence/telegram-claimed-assembly.ts';
 import { resolveClaimedPlanBindings } from '../../../src/persistence/telegram-planning-authority.ts';
 import { TelegramPlanningAttempts } from '../../../src/persistence/telegram-planning-claim.ts';
-import type { PlanningClaimReceipt, PlanningClaimRef } from '../../../src/persistence/telegram-planning-claim.ts';
+import type { PlanningClaimInput, PlanningClaimReceipt, PlanningClaimRef } from '../../../src/persistence/telegram-planning-claim.ts';
 import { ClaimedPlanningStore, CLAIMED_SYNTHESIS_LEASE_MS, startClaimedPlanningTurn } from '../../../src/persistence/telegram-planning-start.ts';
 import { ClaimedPlannerDispatch, ClaimedProviderRequests, ClaimedReceiptVerifier } from '../../../src/persistence/telegram-planning-trusted.ts';
 import type { ProviderRequestReadback } from '../../../src/persistence/telegram-planning-trusted.ts';
@@ -31,13 +31,14 @@ import type { CommandAuthority } from '../../../src/persistence/commands.ts';
 import { ClaimedCliDispatch } from '../../../src/persistence/telegram-planning-trusted.ts';
 import type { ClaimedDispatchOutcome, CliSpawn } from '../../../src/persistence/telegram-planning-trusted.ts';
 import { buildClaimedTurn, criticSlot } from '../../../src/persistence/telegram-planning-turns.ts';
-import type { TelegramPlanningTurns } from '../../../src/persistence/telegram-planning-turns.ts';
+import { TelegramPlanningTurns } from '../../../src/persistence/telegram-planning-turns.ts';
 import { deny } from '../../../src/contracts/scope.ts';
 import { ClaimedCritiqueAttester } from '../../../src/planning/claimed-attester.ts';
 import type { CritiqueAuthority } from '../../../src/planning/critique.ts';
 import type { PlanCandidate } from '../../../src/planning/candidates.ts';
 import { PostgresCritiqueLedger } from '../../../src/planning/critique-ledger.ts';
 import { ClaimedCritic, claimedCritiqueDispatch } from '../../../src/reasoning/claimed-critique.ts';
+import type { ClaimedStepPorts } from '../../../src/reasoning/claimed-step.ts';
 import type { ClaimedCritiqueAttesterPort } from '../../../src/reasoning/claimed-critique.ts';
 import { completeCritic, runClaimedCritic } from '../../../src/reasoning/claimed-planning.ts';
 import { critiqueObservationTestRing, testCritiqueObservationOpener, testCritiqueObservationSealer } from '../../fixtures/critique-observation-double.ts';
@@ -50,6 +51,8 @@ export type ClaimedAttempt = Readonly<{
   admin: ConnectionPool; workerBroker: PrincipalBroker<unknown>; worker: TenantContext; binding: PlanningClaimsBinding;
   claims: TelegramPlanningClaims; goal: GoalPath; receipt: PlanningClaimReceipt; claimRef: PlanningClaimRef;
   turn: ClaimedTurn; turnDigest: string; decrypt: ArtifactDecryptor;
+  // The projected create (claimTelegramPlanning's input): the claimed step module's input, a replay returns the same receipt.
+  create: PlanningClaimInput;
 }>;
 
 // Only the snapshot key (the fixture key, or a versioned snapshot keyring ID, I6) opens for the claimed readers (the direct input is rebuilt by the 0128 definer).
@@ -209,7 +212,9 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
     } };
     return { dispatch, critic, claimed };
   };
-  return { sessions, criticTurn, compose, ledger, attester, opener, ring, spawn, sealer, manifestId: sample.tool.manifestId };
+  const transport = (bound: ClaimedTurn, leaseId: string, text: string) => supervisor.dispatch(bound, leaseId, text);
+  return { sessions, criticTurn, compose, ledger, attester, opener, ring, spawn, sealer, manifestId: sample.tool.manifestId, criticStore,
+    transport };
 }
 
 // The worker's Commands as the reasoning worker composes it: the attempt's publish grant for `plan.publish` and the claimed
@@ -230,4 +235,24 @@ export function claimedWorkerComposition(attempt: ClaimedAttempt, afterFence?: (
     authority, ports: { binding: () => binding, open: snapshotOnly(decrypt), ...(afterFence && { afterFence }) } });
   assert.ok(evidence);
   return { commands, evidence };
+}
+
+// I6c-3 step 2 (tgp1b-step2-decision.md): the claimed step module's ports for one attempt, as the reasoning runtime composes
+// them (claimedStepPorts) except that the stores reuse the synthesis fixture's observation key and the critic side is a
+// harness's in-process supervisor and attester core (or a case's socket client). Each call is a fresh worker (a restart).
+// Without a harness, a critic or attester call fails the test.
+export function claimedStepFixture(attempt: ClaimedAttempt, observationKey: Buffer, harness?: Pick<Awaited<ReturnType<typeof claimedCriticHarness>>,
+  'criticStore' | 'transport' | 'ledger'> & { attester: ClaimedCritiqueAttesterPort }, change: Partial<ClaimedStepPorts> = {}): ClaimedStepPorts {
+  const { workerBroker, worker, binding, admin } = attempt;
+  const { evidence, commands } = claimedWorkerComposition(attempt);
+  const store = (turn: ClaimedTurn) => new ClaimedPlanningStore(workerBroker.transactions, worker, turn,
+    new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',
+    new ClaimedReceiptVerifier(admin, binding.environmentId, () => Promise.resolve({ kind: 'missing' })));
+  const unused = () => assert.fail('claimed step port unused here');
+  return { worker, broker: workerBroker, binding: () => binding, evidence, commands,
+    turns: new TelegramPlanningTurns(workerBroker.transactions, worker, () => binding),
+    planning: new TelegramPlanningAttempts(workerBroker.transactions, worker, () => binding),
+    synthesis: { store, dispatch: () => assert.fail('the rebuild never dispatches synthesis') },
+    critic: { store: harness?.criticStore ?? unused, dispatch: harness?.transport ?? unused },
+    attester: harness?.attester ?? { schedule: unused, verdict: unused }, ledger: harness?.ledger ?? { read: unused }, ...change };
 }

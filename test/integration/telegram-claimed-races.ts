@@ -20,9 +20,10 @@ import { ClaimedCliDispatch } from '../../src/persistence/telegram-planning-trus
 import { buildClaimedTurn, criticSlot, TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import { claimedPublishCommand } from '../../src/reasoning/claimed-critique.ts';
+import { claimedSeal, rebuildClaimedAttempt } from '../../src/reasoning/claimed-step.ts';
 import { fixtureBroker, provision } from './pg-fixture.ts';
 import { critiqueObservationTestRing, testCritiqueObservationSealer } from '../fixtures/critique-observation-double.ts';
-import { assembleClaimedAttempt, claimedAttemptPorts, claimedCriticHarness, claimedWorkerCommands, settleClaimedSynthesis }
+import { claimedAttemptPorts, claimedCriticHarness, claimedStepFixture, claimedWorkerCommands, settleClaimedSynthesis }
   from './fixtures/claimed-attempt.ts';
 import type { ClaimedAttempt } from './fixtures/claimed-attempt.ts';
 import { blockedBy, holderPid, holdInTransaction, pending } from './fixtures/lock-barrier.ts';
@@ -91,6 +92,7 @@ export async function twoGoalLane(db: Pick<RaceDatabase, 'admin' | 'app' | 'jour
   const decrypt: ArtifactDecryptor = (keyId, ciphertext, sealed) => keyId === intake.keyId
     ? intake.encryption.open(keyId, ciphertext, sealed) : snapshots.open(keyId, ciphertext, sealed);
   const claimedTopics = new Map<number, Awaited<ReturnType<typeof claimTelegramPlanning>>>();
+  const creates = new Map<number, Awaited<ReturnType<typeof projectGoalCreate>>>();
   // `custody` (I6b): the snapshot reader's keyring over IPC in place of the in-process test key, with the worker's decryptor.
   // `beforePrepare`: after the snapshot is written, before the synthesis turn pins its lineage.
   const attempt = async (topic: number, custody?: { custody: SnapshotCustody; decrypt: ArtifactDecryptor },
@@ -98,8 +100,9 @@ export async function twoGoalLane(db: Pick<RaceDatabase, 'admin' | 'app' | 'jour
     const goal = lane.goal(topic);
     const { binding, workerBroker, worker } = commission;
     // A repeated attempt of a topic (I6 whole-attempt retry, restart) keeps its claim: the create is projected once.
-    const claimed = claimedTopics.get(topic)
-      ?? await claimTelegramPlanning(workerBroker.transactions, worker, await projectGoalCreate(admin, goal), binding);
+    const create = creates.get(topic) ?? await projectGoalCreate(admin, goal);
+    creates.set(topic, create);
+    const claimed = claimedTopics.get(topic) ?? await claimTelegramPlanning(workerBroker.transactions, worker, create, binding);
     assert.equal(claimed.kind, 'claimed');
     if (claimed.kind !== 'claimed') throw new Error('unreachable');
     claimedTopics.set(topic, claimed);
@@ -108,20 +111,26 @@ export async function twoGoalLane(db: Pick<RaceDatabase, 'admin' | 'app' | 'jour
     const claimRef = { attemptId: receipt.attemptId, planId: receipt.planId, grantId: receipt.grant.grantId, grantSetDigest: receipt.grantSetDigest };
     const prepared = await prepareClaimedSynthesis({ admin, claims, worker, workerBroker, binding, decrypt }, { goal, receipt, claimRef },
       custody?.custody, beforePrepare);
-    return { admin, workerBroker, worker, binding, claims, goal, receipt, claimRef, decrypt: custody?.decrypt ?? decrypt, ...prepared };
+    return { admin, workerBroker, worker, binding, claims, goal, receipt, claimRef, create, decrypt: custody?.decrypt ?? decrypt, ...prepared };
   };
   return { lane, commission, attempt };
 }
 
 // Synthesis settled, candidate and critique requests assembled, the handoff sealed.
+// I6c-3 step 2: the seal and the rebuild through the production module (claimed-step.ts) on a fresh worker each.
 export async function handedOff(attempt: ClaimedAttempt) {
-  const { store } = await settleClaimedSynthesis(attempt);
-  const assembled = await assembleClaimedAttempt(attempt, store);
+  const { observationKey } = await settleClaimedSynthesis(attempt);
+  const sealing = await claimedSeal(claimedStepFixture(attempt, observationKey), attempt.create);
+  assert.equal(sealing.kind, 'sealed', JSON.stringify(sealing));
+  if (sealing.kind !== 'sealed') throw new Error('unreachable');
+  const assembled = await rebuildClaimedAttempt(claimedStepFixture(attempt, observationKey), attempt.create);
+  assert.equal(assembled.kind, 'rebuilt', JSON.stringify(assembled));
+  if (assembled.kind !== 'rebuilt') throw new Error('unreachable');
   const turns = new TelegramPlanningTurns(attempt.workerBroker.transactions, attempt.worker, () => attempt.binding);
-  assert.equal((await turns.handoff(attempt.claimRef, assembled.candidate.plan, assembled.requestDigests)).kind, 'recorded');
   const facts = await turns.facts(attempt.claimRef);
   assert.ok(facts);
-  return { ...assembled, turns, facts };
+  const { candidate, critique, requests, requestDigests, challenger } = assembled;
+  return { candidate, critique, requests, requestDigests, challenger, turns, facts, sealed: sealing.sealed, observationKey };
 }
 
 // All four critic slots attested and the publish bound: what remains is the publish itself.

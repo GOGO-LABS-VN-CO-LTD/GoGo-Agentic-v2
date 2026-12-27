@@ -5,6 +5,7 @@ import { id, ProductSchema, sameScope } from '../contracts/scope.ts';
 import { PostgresBrainSnapshots } from '../persistence/brain-snapshots.ts';
 import { PolicyGate, PrincipalBroker } from '../persistence/policy.ts';
 import { claimedPlanningComposition } from '../reasoning/claimed-evidence.ts';
+import { checkClaimedStepDeployment, claimedStepPorts } from '../reasoning/claimed-step.ts';
 import type { ConnectionPool } from '../persistence/postgres.ts';
 import { createProductionReasoning } from '../reasoning/root.ts';
 import { GoalOrder } from '../temporal/store.ts';
@@ -49,6 +50,7 @@ export function reasoningWorkerPorts<B extends ReasoningBrainPorts | undefined>(
   // The standalone entry binds its real Brain ports after these checks (realBrainPorts); a host passes its own.
   if (brain && typeof brain.routes !== 'function') throw new Error('brain_port_required:routes');
   if (brain && typeof brain.credentials !== 'function') throw new Error('brain_port_required:credentials');
+  checkClaimedStepDeployment(deployment.claimedSteps, deployment.claimedPlanning);
   return { brain, effectGrant, artifactAccess, reasoning, assignments, grant, verifyWorker, intake,
     scope: ProductSchema.parse(deployment.scope) };
 }
@@ -67,6 +69,10 @@ export async function reasoningRuntime(deployment: ReasoningWorkerDeployment, po
   // TGP-P1b I6c (tgp1b-i6c-design.md §2): the claimed evidence factory and the worker Commands share one composition.
   const { commands, evidence: claimedEvidence } = claimedPlanningComposition({ broker: service, worker: context, policy, intake,
     authority: deployment.commands, ports: deployment.claimedPlanning });
+  // I6c-3 step 2: the claimed step ports over the same composition (absent bundle: no claimed path).
+  const claimedSteps = deployment.claimedSteps && claimedEvidence && deployment.claimedPlanning
+    ? claimedStepPorts({ broker: service as unknown as PrincipalBroker<unknown>, worker: context, binding: deployment.claimedPlanning.binding, evidence: claimedEvidence,
+      commands, steps: deployment.claimedSteps }) : undefined;
   const order = new GoalOrder(broker, context, scope, commands);
   const runtime = await createProductionReasoning({ ...reasoning, broker, context, commands,
     artifactAccess: { ...artifactAccess, policy }, effectPolicy: { gate, grant: effectGrant },
@@ -80,7 +86,7 @@ export async function reasoningRuntime(deployment: ReasoningWorkerDeployment, po
       routes: brain.routes, credentials: brain.credentials,
     },
   });
-  return { scope, order, runtime, environmentId: service.environmentId, claimedEvidence };
+  return { scope, order, runtime, environmentId: service.environmentId, claimedEvidence, claimedSteps };
 }
 
 // TGP-P1 (#574): the production Telegram entry composes this same long-lived reasoning worker in-process, with

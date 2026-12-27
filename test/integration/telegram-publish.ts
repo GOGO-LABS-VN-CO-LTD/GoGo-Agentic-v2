@@ -14,8 +14,12 @@ import { claimTelegramPlanning } from '../../src/persistence/telegram-planning-c
 import { TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import { claimedPublishCommand, publishClaimedCandidate } from '../../src/reasoning/claimed-critique.ts';
+import { claimedCritiqueStep, claimedPublishStep, claimedSeal, rebuildClaimedAttempt, verifySealed } from '../../src/reasoning/claimed-step.ts';
+import { claimedSealedSchema } from '../../src/temporal/workflows/schema.ts';
+import type { ClaimedStepPorts } from '../../src/reasoning/claimed-step.ts';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { fixtureBroker } from './pg-fixture.ts';
-import { assembleClaimedAttempt, claimedAttemptPorts, claimedCriticHarness, claimedWorkerCommands, settleClaimedSynthesis }
+import { claimedAttemptPorts, claimedCriticHarness, claimedStepFixture, claimedWorkerCommands, settleClaimedSynthesis }
   from './fixtures/claimed-attempt.ts';
 import type { ClaimedAttempt } from './fixtures/claimed-attempt.ts';
 import { telegramProductionLaneFixture, telegramText } from './fixtures/telegram-lane.ts';
@@ -46,7 +50,8 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
   const goal = lane.goal(601);
   const commission = await commissionTelegramPlanning(admin, app, journal, owner, lane.route);
   const { binding, workerBroker, worker } = commission;
-  const claimed = await claimTelegramPlanning(workerBroker.transactions, worker, await projectGoalCreate(admin, goal), binding);
+  const create = await projectGoalCreate(admin, goal);
+  const claimed = await claimTelegramPlanning(workerBroker.transactions, worker, create, binding);
   assert.equal(claimed.kind, 'claimed');
   if (claimed.kind !== 'claimed') throw new Error('unreachable');
   const { receipt } = claimed;
@@ -57,28 +62,53 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
   const decrypt: ArtifactDecryptor = (keyId, ciphertext, sealed) => keyId === intake.keyId
     ? intake.encryption.open(keyId, ciphertext, sealed) : snapshots.open(keyId, ciphertext, sealed);
   const prepared = await prepareClaimedSynthesis({ admin, claims, worker, workerBroker, binding, decrypt }, { goal, receipt, claimRef });
-  const attempt: ClaimedAttempt = { admin, workerBroker, worker, binding, claims, goal, receipt, claimRef, decrypt, ...prepared };
+  const attempt: ClaimedAttempt = { admin, workerBroker, worker, binding, claims, goal, receipt, claimRef, decrypt, create, ...prepared };
   const { planning } = claimedAttemptPorts(attempt);
   const scope = scopeKey(goal.scope);
   const environmentId = binding.environmentId;
   const one = async (statement: string, values: unknown[] = []) => withConnection(admin, async sql => (await sql.query(statement, values)).rows[0]);
 
-  // Synthesis, then the candidate and its four requests; the handoff seals them.
-  const { store: synthesis } = await settleClaimedSynthesis(attempt);
-  const first = await assembleClaimedAttempt(attempt, synthesis);
+  // Synthesis, then (I6c-3 step 2, the production module claimed-step.ts) the seal: the candidate and its four requests
+  // rebuilt from durable facts and the handoff recorded; a fresh worker rebuilds the same values.
+  const { observationKey } = await settleClaimedSynthesis(attempt);
+  const sealing = await claimedSeal(claimedStepFixture(attempt, observationKey), attempt.create);
+  assert.equal(sealing.kind, 'sealed', JSON.stringify(sealing));
+  if (sealing.kind !== 'sealed') throw new Error('unreachable');
+  const { sealed } = sealing;
+  const rebuild = async (ports = claimedStepFixture(attempt, observationKey)) => {
+    const value = await rebuildClaimedAttempt(ports, attempt.create);
+    assert.equal(value.kind, 'rebuilt', JSON.stringify(value));
+    if (value.kind !== 'rebuilt') throw new Error('unreachable');
+    return value;
+  };
+  const first = await rebuild();
   assert.deepEqual(first.requests.map(request => [request.profile, request.slot]),
     ['ba', 'architecture', 'qa', 'security'].map(slot => ['dependencies', slot]));
+  assert.deepEqual([sealed.candidateDigest, sealed.candidateRevision, sealed.requestDigests, sealed.claim],
+    [first.candidate.digest, first.candidate.plan.revision, first.requestDigests, claimRef]);
+  assert.deepEqual(claimedSealedSchema.parse(sealed), sealed);
   const turns = new TelegramPlanningTurns(workerBroker.transactions, worker, () => binding);
-  const handoff = await turns.handoff(claimRef, first.candidate.plan, first.requestDigests);
-  assert.deepEqual(handoff, { kind: 'recorded', candidateRevision: first.candidate.plan.revision, candidateDigest: first.candidate.digest });
+  const handoff = { kind: 'recorded', candidateRevision: first.candidate.plan.revision, candidateDigest: first.candidate.digest };
   const facts = await turns.facts(claimRef);
   assert.ok(facts);
+  const synthesisStarts = async () => z.int().parse((await one(`SELECT count(*)::int AS n FROM v2.telegram_planning_starts
+    WHERE scope_id = $1 AND turn_id = $2`, [scope, attempt.turn.turnId]))?.n);
+  const handoffRows = async () => z.object({ n: z.int(), candidate_digest: z.string(), critique_requests: z.unknown() }).parse(await one(`SELECT
+    count(*) OVER ()::int AS n, candidate_digest, critique_requests FROM v2.telegram_planning_handoffs WHERE scope_id = $1 AND attempt_id = $2`,
+  [scope, claimRef.attemptId]));
+  const sealedRow = await handoffRows();
+  assert.equal(sealedRow.n, 1);
+  assert.equal(await synthesisStarts(), 1);
+  // A duplicate wake of the seal (a fresh worker): the same record, one handoff row, no further synthesis start.
+  assert.deepEqual(await claimedSeal(claimedStepFixture(attempt, observationKey), attempt.create), sealing);
+  assert.deepEqual([await handoffRows(), await synthesisStarts()], [sealedRow, 1]);
 
   // The launcher supervisor and a fresh worker composition per call (a restart), from the reusable fixture.
   const directory = mkdtempSync(join(tmpdir(), 'tgp-publish-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const { sessions, criticTurn, compose } = await claimedCriticHarness(attempt, { turns, facts, directory,
-    attestor: fixtureBroker(attester, journal, true) });
+  const harness = await claimedCriticHarness(attempt, { turns, facts, directory, attestor: fixtureBroker(attester, journal, true) });
+  const { sessions, criticTurn, compose } = harness;
+  const step = (change: Partial<ClaimedStepPorts> = {}) => claimedStepFixture(attempt, observationKey, harness, change);
   const criticInvocations = first.requestDigests.map(requestDigest => criticTurn(requestDigest).invocation.invocationId);
   const effects = async () => z.object({ starts: z.int(), sessions: z.int(), verdicts: z.int(), plans: z.int(), inbox: z.int(),
     handoffs: z.int(), bound: z.string().nullable() }).parse(await one(`SELECT
@@ -90,6 +120,48 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
       (SELECT count(*)::int FROM v2.telegram_planning_handoffs WHERE scope_id = $1 AND attempt_id = $5) AS handoffs,
       (SELECT command_id FROM v2.telegram_planning_handoffs WHERE scope_id = $1 AND attempt_id = $5) AS bound`,
   [scope, criticInvocations, goal.goalId, claimedPublishCommand(claimRef, first.candidate).command.commandId, claimRef.attemptId]));
+
+  // I6c-3 step 2 (tgp1b-step2-decision.md), before any critic work. Without the seal's record a downstream step parks and
+  // writes nothing.
+  const fresh = { starts: 0, sessions: 0, verdicts: 0, plans: 0, inbox: 0, handoffs: 1, bound: null };
+  assert.deepEqual(await effects(), fresh);
+  const unsealed = { kind: 'parked', stage: 'handoff', code: 'claimed_handoff_unsealed' };
+  assert.deepEqual(await claimedCritiqueStep(step(), attempt.create, undefined), unsealed);
+  assert.deepEqual(await claimedPublishStep(step(), attempt.create, undefined), unsealed);
+  // A rebuild that differs from the seal's record parks before any write. Equal records replay the stored row (0125): one
+  // candidate field changed (its digest recomputed by the definer's wrapper), the requests reordered or one omitted: the
+  // named conflict, a durable `handoff` park; the original row stays.
+  const reordered = [...first.requestDigests].reverse();
+  assert.deepEqual(await verifySealed(step(), first, { ...sealed, requestDigests: reordered }),
+    { kind: 'parked', code: 'claimed_handoff_drift' });
+  const plan = first.candidate.plan;
+  const mutations = [{ ...first, candidate: { ...first.candidate, plan: { ...plan, approvalCapabilityId: `${plan.approvalCapabilityId}-x` } } },
+    { ...first, requestDigests: reordered }, { ...first, requestDigests: first.requestDigests.slice(1) }];
+  for (const mutated of mutations) {
+    assert.deepEqual(await verifySealed(step(), mutated, sealed, undefined, sealed), { kind: 'parked', code: 'claimed_handoff_conflict' });
+  }
+  assert.deepEqual(await handoffRows(), sealedRow);
+  // Pin drift with an equal payload. The live critic model differs from the signed one: the claim replay refuses before
+  // any rebuild. The stored synthesis prompt pin differs from the prompt rendered now (a changed renderer): the re-prepared
+  // turn conflicts, `turn_context_changed`, before any critic work.
+  const changedModel = step({ binding: () => ({ ...binding, critic: { ...binding.critic, model: `${binding.critic.model}-next` } }) });
+  assert.deepEqual(await claimedCritiqueStep(changedModel, attempt.create, sealed),
+    { kind: 'parked', stage: 'handoff', code: 'planning_manifest_models' });
+  const storedTurn = z.object({ body: z.record(z.string(), z.unknown()), turn_digest: z.string() }).parse(await one(
+    'SELECT body, turn_digest FROM v2.telegram_planning_turns WHERE scope_id = $1 AND turn_id = $2', [scope, attempt.turn.turnId]));
+  const setTurn = (body: unknown, turnDigest: string) => withConnection(admin, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL session_replication_role = replica');
+    return (await sql.query('UPDATE v2.telegram_planning_turns SET body = $3::jsonb, turn_digest = $4 WHERE scope_id = $1 AND turn_id = $2',
+      [scope, attempt.turn.turnId, JSON.stringify(body), turnDigest])).rowCount;
+  }));
+  const otherPrompt = { ...storedTurn.body, context: { ...(storedTurn.body.context as object), promptDigest: 'f'.repeat(64) } };
+  assert.equal(await setTurn(otherPrompt, canonicalDigest(otherPrompt)), 1);
+  try {
+    assert.deepEqual(await claimedCritiqueStep(step(), attempt.create, sealed), { kind: 'parked', stage: 'handoff', code: 'turn_context_changed' });
+  } finally {
+    assert.equal(await setTurn(storedTurn.body, storedTurn.turn_digest), 1);
+  }
+  assert.deepEqual([await effects(), await handoffRows(), await synthesisStarts(), sessions.length], [fresh, sealedRow, 1, 0]);
 
   // Row 5, slot after blocked: the first slot runs and is attested; the attempt's export grant then expires before the
   // second slot's prepare, which parks. Nothing further starts, no CLI session, no publish.
@@ -119,16 +191,21 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
   await setExportExpiry(`'${exportGrant.expiresAt}'::timestamptz`);
   assert.deepEqual(await publishClaimedCandidate(publishPorts(noSubmit), claimRef, first.candidate), { kind: 'parked', code: 'critique_unattested' });
   assert.deepEqual(await effects(), afterBlock);
+  // Through the production module (three verdicts missing): the publish parks at stage `publish`, nothing bound or written.
+  assert.deepEqual(await claimedPublishStep(step({ commands: noSubmit }), attempt.create, sealed),
+    { kind: 'parked', stage: 'publish', code: 'critique_unattested' });
+  assert.deepEqual(await effects(), afterBlock);
 
   // Restart on the same attempt: rebuilt from stored inputs, the same candidate bytes, the same ordered request digests and
   // the one persisted handoff (a replay).
-  const again = await assembleClaimedAttempt(attempt, synthesis);
+  const again = await rebuild();
   assert.equal(again.candidate.canonicalBytes, first.candidate.canonicalBytes);
   assert.deepEqual(again.requestDigests, first.requestDigests);
   assert.deepEqual(await turns.handoff(claimRef, again.candidate.plan, again.requestDigests), handoff);
-  const resumed = compose(again.requestDigests, again.challenger);
-  const reviewed = await resumed.critic.review(worker, again.candidate, again.critique, signal);
-  assert.deepEqual([reviewed.kind, 'ready' in reviewed && reviewed.ready], ['reviewed', true], JSON.stringify(reviewed));
+  // The production module's critique step (a fresh worker) runs the remaining slots: reviewed, status only.
+  assert.deepEqual(await claimedCritiqueStep(step(), attempt.create, sealed), { kind: 'reviewed' });
+  assert.deepEqual(await effects(), { ...afterBlock, starts: 4, sessions: 4, verdicts: 4 });
+  assert.deepEqual(await claimedCritiqueStep(step(), attempt.create, sealed), { kind: 'reviewed' });
   assert.deepEqual(await effects(), { ...afterBlock, starts: 4, sessions: 4, verdicts: 4 });
   // Each attested verdict carries the readback fields of its own slot, derived by the attester from durable rows (its
   // request digest, the CLI session bound to that slot's start, the slot's invocation, the receipt binding of the
@@ -201,6 +278,15 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
   const replayed = await publishClaimedCandidate(publishPorts(commands), claimRef, again.candidate);
   assert.deepEqual(replayed, published);
   assert.deepEqual(await head(), after);
+  assert.deepEqual(await effects(), publishedEffects);
+  // I6c-3 step 2: the production module's publish step after the commit (the ACK lost): the exact bound command replays
+  // before the fence (0126) and the inbox receipt answers, before any reconstruction (the head has moved, so a rebuild
+  // would be refused). The same receipt, one plan, admission closed; a second replay the same.
+  const expected = { kind: 'published', commandId: command.commandId, eventId: event.eventId, receiptDigest: canonicalDigest(event) };
+  assert.deepEqual(await claimedPublishStep(step({ commands: noSubmit }), attempt.create, sealed), expected);
+  assert.deepEqual(await claimedPublishStep(step({ commands: noSubmit }), attempt.create, sealed), expected);
+  assert.deepEqual(await head(), after);
+  assert.equal(after.admission_open, false);
   assert.deepEqual(await effects(), publishedEffects);
   assert.equal(sessions.length, 4);
   t.diagnostic(JSON.stringify({ case: 'tgp-publish', durationMs: Math.round(performance.now() - began) }));

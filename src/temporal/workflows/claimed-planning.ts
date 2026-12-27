@@ -10,11 +10,12 @@
 export const claimedCriticParkCodes = ['claimed_critic_unavailable', 'claimed_planning_reconciliation_required'] as const;
 
 // Validated by the strict wire schemas in schema.ts (claimedPlanningSchema, claimedCritiqueReplySchema). The stage says
-// where the attempt stopped (tgp1b-park-clear-decision.md): `schedule` (the attester denied the schedule, before any
+// where the attempt stopped (tgp1b-park-clear-decision.md): `handoff` (the rebuilt candidate or requests disagree with
+// the sealed handoff, tgp1b-step2-decision.md: before any critic work), `schedule` (the attester denied the schedule, before any
 // critic dispatch) and `publish` (the publish binding refused, e.g. `critique_unattested`) have no critic slot, so they
 // carry none; `critic` (the slot's run) and `verdict` (the attester denied the slot's verdict after observation) name the
 // sealed slot and request digest. A slot or digest is never invented for a stage that has none.
-export type ClaimedPark = { stage: 'schedule' | 'publish'; code: string }
+export type ClaimedPark = { stage: 'handoff' | 'schedule' | 'publish'; code: string }
   | { stage: 'critic' | 'verdict'; code: string; slot: string; requestDigest: string };
 export type ClaimedPlanning = { attemptId: string; park: ClaimedPark | null };
 // The worker's claimed planning activity reply: status, IDs and digests only (no review, no receipt body).
@@ -68,3 +69,14 @@ export function readbackClaimedPark(state: ClaimedPlanning, asked: ClaimedReadba
   void kind;
   return { ...state, park };
 }
+
+// I6c-3 step 2 (tgp1b-step2-decision.md): the seal activity's durable record, the workflow's proof that the handoff row
+// exists. Only the seal activity creates the row; critique, readback and publish run only with this record (an ID alone is
+// not the predecessor). IDs and digests only: the claim reference, the sealed candidate's digest and revision, the ordered
+// request digests and the one publish command identity (tgp1b-i3a-decisions.md 3, 5), so a publish whose ACK was lost is
+// recovered from its bound command and inbox receipt before any reconstruction (the head has moved after commit).
+export type ClaimedSealed = {
+  claim: { attemptId: string; planId: string; grantId: string; grantSetDigest: string };
+  candidateDigest: string; candidateRevision: number; requestDigests: string[];
+  publish: { commandId: string; requestHash: string; expectedRevision: number };
+};

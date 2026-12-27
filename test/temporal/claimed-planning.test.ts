@@ -13,6 +13,7 @@ const base: Snapshot = { ...ref, cursor, phase: 'reasoning', reasoning: true, re
 const attemptId = `tgp-attempt-${'c'.repeat(64)}`;
 const slotted = { slot: 'correctness', requestDigest: 'd'.repeat(64) };
 const parks = {
+  handoff: { kind: 'parked', stage: 'handoff', code: 'claimed_handoff_conflict' },
   schedule: { kind: 'parked', stage: 'schedule', code: 'claimed_schedule_direct_input' },
   unavailable: { kind: 'parked', stage: 'critic', code: 'claimed_critic_unavailable', ...slotted },
   unknown: { kind: 'parked', stage: 'critic', code: 'claimed_planning_reconciliation_required', ...slotted },
@@ -46,6 +47,7 @@ void test('#574 the claimed planning state rides continue-as-new strictly; a slo
   }
   const wrongParks = [
     { stage: 'schedule', code: 'claimed_schedule_direct_input', ...slotted }, { stage: 'publish', code: 'critique_unattested', slot: 'correctness' },
+    { stage: 'handoff', code: 'claimed_handoff_conflict', ...slotted },
     { stage: 'critic', code: 'claimed_critic_unavailable' }, { stage: 'verdict', code: 'claimed_attester_requests', slot: 'correctness' },
     { code: 'claimed_critic_unavailable', ...slotted }, { stage: 'other', code: 'claimed_critic_unavailable' },
     { stage: 'critic', code: 'claimed_critic_unavailable', ...slotted, verdict: 'clear' },
@@ -79,7 +81,7 @@ void test('#574 the claimed readback transition is guarded: exact park, attempt,
   assert.deepEqual(claimedReadbackAskSchema.parse(ask), ask);
   // No other park, and no unparked attempt, asks for a readback: the critic's unavailable, the attester's verdict and
   // schedule denials and the publish refusal stay where they are.
-  for (const other of [parks.schedule, parks.unavailable, parks.verdict, parks.publish]) {
+  for (const other of [parks.handoff, parks.schedule, parks.unavailable, parks.verdict, parks.publish]) {
     assert.equal(claimedReadbackAsk({ attemptId, park: strip(other) }), null);
   }
   assert.equal(claimedReadbackAsk({ attemptId, park: null }), null);

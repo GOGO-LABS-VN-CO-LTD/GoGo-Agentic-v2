@@ -57,7 +57,7 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
     { github: { event_name }, inputs: { postgres_split_timing }, fromJSON: JSON.parse }, { timeout: 100 },
   ) as unknown;
   const standard = ['containers', ...timedGroups, 'integration-postgres-b-recovery', 'integration-postgres-b-recovery-resume',
-    'integration-postgres-c',
+    'integration-postgres-c', 'integration-cognee',
     'integration-launcher', 'integration-g5-stop', 'integration-temporal-pilot-dispatch-planner', transitionCloseSlot,
     'integration-temporal-pilot-critique-a', 'integration-temporal-pilot-critique-b'];
   assert.deepEqual(groups('workflow_dispatch', true), timedGroups);
@@ -156,6 +156,11 @@ void test('F-01 candidate changes cannot select the executed harness or TAP pars
   for (const slot of newSlots) assert.equal(execute(slot, 'true'), `${expected} ${slot}`);
   writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-b-publication' }, { slot: transitionCloseSlot }] }));
   assert.equal(execute(transitionCloseSlot, 'false'), expected + ' ' + transitionCloseSlot);
+  // #576: an older protected roster skips only the integration-cognee leg; once admitted it is a KVM VM leg.
+  assert.equal(execute('integration-cognee'), '');
+  assert.equal(execute('integration-launcher', 'true'), expected + ' integration-launcher');
+  writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-b-publication' }, { slot: 'integration-cognee' }] }));
+  assert.equal(execute('integration-cognee', 'true'), expected + ' integration-cognee');
   assert.ok(job.steps.some(step => step.run?.includes('npm --prefix protected ci --ignore-scripts')));
 });
 

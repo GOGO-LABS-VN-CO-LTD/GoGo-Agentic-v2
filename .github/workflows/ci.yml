@@ -376,6 +376,16 @@ jobs:
           npm install --global npm@10.9.7 >/dev/null
           test "$(npm -v)" = 10.9.7
           npm ci --no-audit --no-fund
+      # #576/#580: the connected preparation of integration-cognee (kind temporal). The oracle itself never pulls or
+      # fetches; tools/run-cognee-it.ts reads the model cache from F05_HOSTED_MODELS_DIR. A failure stops the job
+      # before TAP. A reused protected receipt runs nothing, so it prepares nothing.
+      - name: Prepare F-05 images and model cache
+        if: matrix.name == 'integration-cognee' && steps.receipt.outputs.reused != 'true'
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/f05.XXXXXXXX")
+          bash deploy/cognee/f05/run-oracle.sh pull
+          bash deploy/cognee/f05/run-oracle.sh fetch-models "$scratch/models"
+          printf 'F05_HOSTED_MODELS_DIR=%s\n' "$scratch/models" >> "$GITHUB_ENV"
       - name: PostgreSQL integration (${{ env.CANDIDATE_SHA }})
         if: matrix.kind == 'postgres' && steps.receipt.outputs.reused != 'true'
         env:

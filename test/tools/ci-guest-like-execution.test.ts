@@ -17,9 +17,9 @@ const repository = fileURLToPath(new URL('../../', import.meta.url));
 const tunnels = ['erspan0', 'gre0', 'gretap0', 'ip6gre0', 'ip6tnl0', 'sit0', 'tunl0'];
 const guestSlots = ['integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
   'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-b-recovery-resume',
-  'integration-postgres-c', 'integration-launcher', 'integration-g5-stop'];
+  'integration-postgres-c', 'integration-cognee', 'integration-launcher', 'integration-g5-stop'];
 const daemonSlots = ['integration-temporal-lifecycle', ...pilotSlots, 'integration-temporal-workflow',
-  'integration-temporal-brain', 'integration-temporal-br20', 'integration-cognee', 'integration-g5-workspace'];
+  'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
 function guestLikeFixture(t: TestContext, beforePlannerCutover = false, splitV2 = false) {
   const bin = mkdtempSync(join(tmpdir(), 'guest-like-test-'));
@@ -286,7 +286,8 @@ if (gate.slot === 'integration-postgres-a-entry' && scenario === 'disk-changed')
   writeFileSync('guest.qcow2', 'changed between boots');
   chmodSync('guest.qcow2', 0o400);
 }
-const receiptHead = postgresA && scenario === 'wrong-head' ? '0'.repeat(40) : head;
+const receiptHead = (postgresA && scenario === 'wrong-head') ||
+  (gate.slot === 'integration-cognee' && scenario === 'wrong-head-cognee') ? '0'.repeat(40) : head;
 const exit = postgresA && scenario === 'nonzero-exit' ? 1 : 0;
 writeFileSync('status', 'admission-v1 ' + receiptHead + ' ' + exit + measurements + '\\n');
 const short = (g5 && scenario === 'g5-short') || (postgresA && scenario === 'short') ||
@@ -468,7 +469,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     assert.deepEqual([...full.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
     for (const slot of guestSlots) assert.ok(!full.stdout.includes(`[${slot}] run argv`), slot);
   });
-  await t.test('guest-like runs the full twenty-slot TA roster with eight pinned offline VM callers', () => {
+  await t.test('guest-like runs the full twenty-slot TA roster with ten pinned offline VM callers', () => {
     const result = run('full-roster', '', 'true');
     assert.equal(result.status, 0, result.stderr);
     const { roster } = policySchema.parse(JSON.parse(readFileSync(
@@ -487,6 +488,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
       ['integration-postgres-b-recovery', 'test:it:b:recovery'],
       ['integration-postgres-b-recovery-resume', 'test:it:b:recovery:resume'],
       ['integration-postgres-c', 'test:it:c'],
+      ['integration-cognee', 'test:cognee:it'],
       ['integration-launcher', 'test:launcher:it'],
       ['integration-g5-stop', 'test:g5-stop:it'],
     ]);
@@ -541,6 +543,12 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     const failure = run('short-b', '', 'true', 'integration-postgres-b-publication');
     assert.equal(failure.status, 1);
     assert.match(failure.stderr, /integration-postgres-b-publication FAIL: Suite observation did not satisfy the policy/);
+    // #576: the integration-cognee leg boots its one VM and refuses a receipt for another HEAD.
+    const cognee = run('wrong-head-cognee', '', 'true', 'integration-cognee');
+    assert.equal(cognee.status, 1);
+    assert.deepEqual(guestEvents(), ['download', 'sha256', 'boot integration-cognee']);
+    assert.match(cognee.stderr, /^integration-cognee FAIL: Guest supervisor did not confirm successful execution at the requested SHA$/m);
+    assert.doesNotMatch(cognee.stdout, /^integration-cognee PASS$/m);
   });
   for (const [scenario, diagnostic] of [
     ['download-error', 'Admission guest host command failed'],
@@ -589,6 +597,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
   });
   for (const [scenario, slot, diagnostic] of [
     ['wrong-head', 'integration-postgres-a', 'Guest supervisor did not confirm successful execution'],
+    ['wrong-head-cognee', 'integration-cognee', 'Guest supervisor did not confirm successful execution'],
     ['nonzero-exit', 'integration-postgres-a', 'Guest supervisor did not confirm successful execution'],
     ['short', 'integration-postgres-a', 'Suite observation did not satisfy the policy'],
     ['short-b', 'integration-postgres-b-publication', 'Suite observation did not satisfy the policy'],

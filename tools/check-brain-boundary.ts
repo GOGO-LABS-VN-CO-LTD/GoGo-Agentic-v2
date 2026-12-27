@@ -42,6 +42,9 @@ const brokerModules = new Map<string, ReadonlySet<string>>([
   [brokerNativeAuth, new Set(['node:https', 'node:net'])],
   ['src/brain/ingress-ipc-client.ts', new Set(['node:tls'])],
   ['src/brain/ingress-ipc-server.ts', new Set(['node:tls', 'node:net', 'node:https'])],
+  // #576 B1 (ADR 0006 option a): the ingress -> receiver sender and the receiver, both dormant behind refuse-to-arm.
+  ['src/brain/prepared-brain-forward.ts', new Set(['node:tls'])],
+  ['src/brain/receiver.ts', new Set(['node:tls', 'node:net', 'node:https'])],
 ]);
 const openRouterTransport = new Set(['src/reasoning/api-turn.ts']);
 const ambientObject = /^(?:globalThis|global|window|self|navigator)$/;

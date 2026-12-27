@@ -158,6 +158,8 @@ export async function bootstrap(admin: ConnectionPool) {
     CREATE ROLE v2_brain_inventory_verifier NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_brain_broker NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_brain_ingress NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_brain_receiver NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_brain_gate NOLOGIN NOSUPERUSER NOBYPASSRLS;
     GRANT v2_brain_receipt_definer,v2_brain_issuance_definer,v2_brain_inventory_definer TO v2_owner;
     GRANT v2_policy,v2_recovery,v2_registry_controller,v2_credential_provisioner,v2_registry_audit TO v2_owner;
     CREATE ROLE g5_check_ingest LOGIN NOSUPERUSER NOBYPASSRLS;
@@ -176,6 +178,10 @@ export async function bootstrap(admin: ConnectionPool) {
       IN ROLE v2_brain_broker PASSWORD 'v2-brain_broker-fixture';
     CREATE ROLE v2_brain_ingress_fixture LOGIN NOSUPERUSER NOBYPASSRLS
       IN ROLE v2_brain_ingress PASSWORD 'v2-brain_ingress-fixture';
+    CREATE ROLE v2_brain_receiver_fixture LOGIN NOSUPERUSER NOBYPASSRLS
+      IN ROLE v2_brain_receiver PASSWORD 'v2-brain_receiver-fixture';
+    CREATE ROLE v2_brain_gate_fixture LOGIN NOSUPERUSER NOBYPASSRLS
+      IN ROLE v2_brain_gate PASSWORD 'v2-brain_gate-fixture';
     GRANT CREATE ON DATABASE test TO v2_owner;
     GRANT CREATE ON SCHEMA public TO v2_owner;
     CREATE EXTENSION vector WITH SCHEMA public;

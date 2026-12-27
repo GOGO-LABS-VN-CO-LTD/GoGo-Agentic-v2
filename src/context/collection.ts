@@ -127,7 +127,8 @@ export class ContextCollector {
     const requestDigest = canonicalDigest({ path, refs, subject: context.principal.subject });
     const action = stage === 'export' ? 'export' : 'read';
     caller.throwIfAborted();
-    if (!refs.length) {
+    // A checkpoint read still needs the scoped transaction to open its encrypted control state.
+    if (!refs.length && !(checkpoint && action === 'read')) {
       if (action === 'read') return consume([], caller);
       this.receipt({ stage, code: 'evidence_denied', requestDigest, attempts: 1, disposition: 'abstain' });
       throw new EvidenceFailure('evidence_denied');

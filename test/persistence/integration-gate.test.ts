@@ -101,7 +101,7 @@ void test('#132 every expected integration shard is registered', () => {
     'integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
     'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-b-recovery-resume',
     'integration-postgres-c', 'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueASlot, critiqueBSlot, 'integration-temporal-workflow',
-    'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher',
+    'integration-temporal-brain', 'integration-temporal-br20', 'integration-cognee', 'integration-launcher',
     'integration-g5-stop', 'integration-g5-workspace',
   ]);
 });
@@ -209,7 +209,7 @@ void test('CI requires direct Temporal cases in each slot', async t => {
 
   const temporalShards = integrationShards.filter(shard => shard.kind === 'temporal');
   assert.deepEqual(temporalShards.map(shard => shard.name).sort(),
-    ['integration-temporal-br20', 'integration-temporal-brain', 'integration-temporal-lifecycle', critiqueASlot, critiqueBSlot, dispatchPlannerSlot, transitionCloseSlot, 'integration-temporal-workflow']);
+    ['integration-cognee', 'integration-temporal-br20', 'integration-temporal-brain', 'integration-temporal-lifecycle', critiqueASlot, critiqueBSlot, dispatchPlannerSlot, transitionCloseSlot, 'integration-temporal-workflow']);
   // BR-20: one direct probe subtest per design §2 full method; the suite asserts that coverage itself,
   // so the shard minimum is exactly that count and only the BR-20 file runs in that shard.
   const br20 = temporalShards.find(shard => shard.name === 'integration-temporal-br20');

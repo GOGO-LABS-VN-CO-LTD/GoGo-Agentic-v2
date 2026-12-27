@@ -6,6 +6,14 @@ import type { BrainRegistrations } from './authority.ts';
 import { RegistryRegistrationSchema } from './call.ts';
 import { CapabilityManifestSchema } from './port.ts';
 
+// No active route + credential projection for the caller. Runtime RLS hides inactive credentials, so the empty result
+// alone never says why; the authority may look for a positive revoke proof (#576 B1), otherwise it is an outage.
+export class BrainRegistrationMissing extends Error {
+  constructor() {
+    super('brain_registration_route_unavailable');
+  }
+}
+
 const safeInt = z.union([z.int(), z.string().regex(/^[0-9]+$/).transform(Number)]).pipe(revision);
 const Row = z.object({
   registry_incarnation: safeInt.pipe(z.int().positive()), generation: safeInt, credential_epoch: safeInt, grant_id: id, grant_revision: safeInt, grant_epoch: safeInt,
@@ -52,6 +60,7 @@ export const readBrainRegistrations: BrainRegistrations = async (sql, context, b
     LIMIT 2`, [bound.deployment.environmentId, scopeKey(context.principal.scope), scopeKey(brainScope), brain,
     context.principal.subject.principalId, context.principal.subject.actorId]);
   signal.throwIfAborted();
+  if (rows.length === 0) throw new BrainRegistrationMissing();
   if (rows.length !== 1) throw new Error('brain_registration_route_unavailable');
   const row = Row.parse(rows[0]);
   if (row.registrations.length !== row.expected_source_count || row.manifest.generation !== row.generation

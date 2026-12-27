@@ -54,11 +54,17 @@ def main() -> int:
         import recorder
 
         seen_scopes: list[dict] = []
+        heard: list[tuple[str, int]] = []
+        recorder.listen_backend(lambda session, op, signal: heard.append((session, op)))
 
         async def cognee(scope, receive, send):
             seen_scopes.append(scope)
             await receive()
-            recorder.observe_backend(type("LanceDBSubprocessSession", (), {"pid": 7})(), type("R", (), {"op": 131})())
+            worker = type("LanceDBSubprocessSession", (), {"pid": 7})()
+            request = type("R", (), {"op": 131})()
+            recorder.observe_backend(worker, request)
+            assert heard == [] and events[-1]["kind"] == "backend"
+            recorder.observe_backend(worker, request, answered=True)
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b"[]"})
 
@@ -82,6 +88,8 @@ def main() -> int:
     assert backend["dispatch"] == DISPATCH, f"backend dispatch {backend['dispatch']!r}"
     assert backend["request"] == entry["request"]
     assert key not in seen_scopes[0], "the raw token must not reach Cognee"
+    # The in-process listener (the gate's E evidence) hears the acknowledged backend request, once.
+    assert heard == [("LanceDBSubprocessSession", 131)], f"listener heard {heard!r}"
     print("F05 recorder: correlation ok")
     return 0
 

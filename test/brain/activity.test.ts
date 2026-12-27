@@ -126,6 +126,23 @@ void test('F-04 retrieved instructions are data: no call, tool, approval or wide
   assert.deepEqual(mixed.evidence, [world.evidence]);
 });
 
+// #576 B1 (Astra case 7): only a proved revoke is a refusal. A genuine policy outage at the final reauthorization,
+// after the search returned, still requires recovery and uses no Brain evidence.
+void test('B1 an authority outage at the final reauthorization requires recovery and uses nothing', async () => {
+  const world = brainWorld();
+  world.state.assignments.set('builder:investigator', worker);
+  const searched = world.state.reply;
+  world.state.reply = request => {
+    world.state.policyFails = true;
+    return searched(request);
+  };
+  const result = await world.run();
+  assert.equal(world.adapter.calls.length, 1, 'the search ran before the outage');
+  assert.equal(result.kind === 'context_recovery_required' && result.reason, 'unavailable');
+  assert.ok(result.kind !== 'ok' && !('evidence' in result), 'no Brain evidence is used');
+  assert.throws(() => requireBrainEvidence(result), { code: 'policy_unavailable' });
+});
+
 void test('F-04 provider failure and changed snapshots are explicit, never silent omission', async () => {
   const world = brainWorld();
   world.state.assignments.set('builder:investigator', worker);

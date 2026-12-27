@@ -18,9 +18,9 @@
     "cognee/modules/retrieval/lexical_retriever.py": { "pristine": "e4027b7b1b9684fbb97eed0773836f8b864f732c717d10bf641fc4b6c5591def" },
     "cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py": { "pristine": "03384c26e1f2eb440c22932f802b8bc09a4739604b23fb5751786037c9bdd1c2" },
     "cognee/infrastructure/databases/vector/lancedb/subprocess/proxy.py": { "pristine": "01d49bfdb7a1b505e4deb6ec79add4d56effb14d893350114ef92e062c8647c4" },
-    "cognee/infrastructure/databases/graph/ladybug/adapter.py": { "pristine": "4b927dcdd7dcc99a154eb5e7467a68002c460fc245e55d4ad85dd695a8c0975f" },
+    "cognee/infrastructure/databases/graph/ladybug/adapter.py": { "pristine": "4b927dcdd7dcc99a154eb5e7467a68002c460fc245e55d4ad85dd695a8c0975f", "patched": "229f9cb0ab950812286984ab8e6b0022fa406fd249001251a207615ed4380ff5" },
     "cognee/api/client.py": { "pristine": "420bc3ba9845ad0f90b909c8e0c751f2139aa3860f0c37571cf0295291671513" },
-    "cognee_db_workers/harness.py": { "pristine": "ea0c0e1fbbf1cecd41f398d38a91d9a81b084089bdb5e9055210b8010c296aa6", "patched": "28316c6560c6dd2a6a74a8ae6f6d1e7404726c54e1997a24329e969cb884db97" },
+    "cognee_db_workers/harness.py": { "pristine": "ea0c0e1fbbf1cecd41f398d38a91d9a81b084089bdb5e9055210b8010c296aa6", "patched": "2de58e6b5dbc768bf15f7ca5ff75b027ef44574150536456976b029de1fc6933" },
     "cognee_db_workers/kuzu_protocol.py": { "pristine": "3288946f59955f9242995c87a62cda453692d7f9646d2b84f0175d0292239c52" },
     "cognee_db_workers/lancedb_protocol.py": { "pristine": "292d4033a04d7fc87335ba8439ab6c9c6a2fc10e0245694a2d01c596d622ba66" }
   },
@@ -72,9 +72,13 @@
     { "file": "cognee/modules/search/methods/search.py", "patched_line": 469, "text": "await _f05_gate.check_execution(", "role": "C: last authority clock check, committed before the first protected read of the dataset (pristine search.py:468)" },
     { "file": "cognee/modules/search/methods/search.py", "patched_line": 634, "text": "_f05_gate.refuse_unscoped()", "role": "deny: access-control-off path (pristine search.py:619) never reaches a backend" },
     { "file": "cognee/modules/search/methods/get_retriever_output.py", "patched_line": 100, "text": "_f05_gate.require_checked(query_type, kwargs.get(\"dataset\"))", "role": "deny: any path into get_retriever_output without a committed C for this dataset and mode" },
-    { "file": "cognee_db_workers/harness.py", "patched_line": 1090, "text": "_f05_recorder.observe_backend(self, req_to_send)", "role": "recorder: sync worker request" },
-    { "file": "cognee_db_workers/harness.py", "patched_line": 1123, "text": "_f05_recorder.observe_backend(self, req_to_send)", "role": "recorder: async worker request" },
-    { "file": "cognee_db_workers/harness.py", "patched_line": 1439, "text": "_f05_recorder.observe_backend(self, req_to_send)", "role": "recorder: respawn replay" }
+    {"file": "cognee_db_workers/harness.py", "patched_line": 1090, "text": "_f05_recorder.observe_backend(self, req_to_send)", "role": "pre-handoff audit"},
+    {"file": "cognee_db_workers/harness.py", "patched_line": 1103, "text": "_f05_recorder.observe_backend(self, req_to_send, answered=True)", "role": "worker reply"},
+    {"file": "cognee_db_workers/harness.py", "patched_line": 1124, "text": "_f05_recorder.observe_backend(self, req_to_send)", "role": "pre-handoff audit"},
+    {"file": "cognee_db_workers/harness.py", "patched_line": 1143, "text": "_f05_recorder.observe_backend(self, req_to_send, answered=True)", "role": "worker reply"},
+    {"file": "cognee_db_workers/harness.py", "patched_line": 1441, "text": "_f05_recorder.observe_backend(self, req_to_send)", "role": "pre-handoff audit"},
+    {"file": "cognee_db_workers/harness.py", "patched_line": 1460, "text": "_f05_recorder.observe_backend(self, req_to_send, answered=True)", "role": "worker reply"},
+    { "file": "cognee/infrastructure/databases/graph/ladybug/adapter.py", "patched_line": 970, "text": "return self.executor.submit(_f05_contextvars.copy_context().run, fn, *args)", "role": "attribution: Ladybug queries run on executor threads (pristine adapter.py:967) and call KuzuSubprocessSession.call there; without the caller's context the recorder and the gate cannot tie a graph read to its admission" }
   ],
   "modes": {
     "CHUNKS": {
@@ -99,7 +103,8 @@
         { "at": "cognee/modules/retrieval/chunks_retriever.py:159", "path": "CollectionNotFoundError -> NoDataError -> DatasetNoDataError", "disposition": "after C and after open_table; E receipt still finished, body never released (non-2xx)" },
         { "at": "cognee/modules/search/methods/search.py:619", "path": "access control off: _search_without_context", "disposition": "closed: refuse_unscoped" }
       ],
-      "backend_operation": "ladybug.is_empty:lancedb.vector_search"
+      "backend_operation": "ladybug.is_empty:lancedb.vector_search",
+      "observed_reads": { "first": ["KuzuSubprocessSession", 12], "then": [["LanceDBSubprocessSession", 131]], "absent": [] }
     },
     "CHUNKS_LEXICAL": {
       "entry_chain": [
@@ -122,7 +127,8 @@
         { "at": "cognee/modules/retrieval/lexical_retriever.py:95", "path": "no chunks -> NoDataError", "disposition": "after C; E receipt finished, body never released (non-2xx)" },
         { "at": "cognee/modules/search/methods/search.py:619", "path": "access control off: _search_without_context", "disposition": "closed: refuse_unscoped" }
       ],
-      "backend_operation": "ladybug.is_empty:ladybug.get_filtered_graph_data"
+      "backend_operation": "ladybug.is_empty:ladybug.get_filtered_graph_data",
+      "observed_reads": { "first": ["KuzuSubprocessSession", 12], "then": [["KuzuSubprocessSession", 12, "document_chunk_nodes"]], "absent": [["LanceDBSubprocessSession", 131]] }
     }
   },
   "refused": {
@@ -134,7 +140,8 @@
   "for_review": [
     "The first protected read is the dataset graph is_empty() at search.py:469 for both modes, before any mode-specific retriever runs; C sits immediately before it, inside the dataset context. The mode-specific first reads (vector search, graph chunk load) come later.",
     "set_database_global_context_variables (search.py:461) may start the worker processes (open ops 1/2/10/100) before C; the recorder records them, and the collector does not count open ops as reads.",
-    "Authority clock continuity for PostgreSQL clock_timestamp() remains unproved (open for B3)."
+    "Authority clock continuity for PostgreSQL clock_timestamp() remains unproved (open for B3).",
+    "Worker replies confirm execution after C. The lexical signature requires the filtered DocumentChunk nodes query from adapter.py:3383-3392 with its exact type parameter. The two shared is_empty queries cannot satisfy that signature."
   ],
   "recorder": {
     "read_ops": { "KuzuSubprocessSession": [12], "LanceDBSubprocessSession": [110, 112, 120, 121, 126, 130, 131] },

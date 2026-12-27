@@ -15,7 +15,7 @@ export const v2UnitShards = [
     script: 'test:v2:a',
     title: 'V2 unit A',
     conditionalCases: [],
-    minimum: 1231,
+    minimum: 1262,
     skipped: 53,
     gate: 'Run V2 unit A',
   },
@@ -25,7 +25,7 @@ export const v2UnitShards = [
     script: 'test:v2:b',
     title: 'V2 unit B',
     conditionalCases: v2GuestCases,
-    minimum: 1674,
+    minimum: 1687,
     skipped: 67,
     gate: 'Run V2 unit B',
   },
@@ -207,6 +207,19 @@ export const integrationShards = [
     script: 'test:temporal-br20:it',
     title: 'BR-20 stock Temporal privilege oracle with PostgreSQL and native Worker',
     minimum: 9,
+  },
+  {
+    // #576 B1 F-05 Cognee oracle on the real stack (deploy/cognee/f05/run-oracle.sh: pinned gate image, PostgreSQL,
+    // mTLS front). Minimum = direct cases of the named oracle suite: 21 F-05 cases (probe 14, run 51860761118) + the
+    // 5 migration-0111 ledger cases folded into it (brain-receiver-ledger.ts registerLedgerCases) + the 8 real-Temporal
+    // cases of commit 4b (brain-f05-temporal-cases.ts, night/brainb1-4b-design-r2.md) + the F-04 pre-read cell (first
+    // protected read held past D, B1 fix round 1) = 35.
+    name: 'integration-cognee',
+    kind: 'temporal',
+    gate: temporalGate,
+    script: 'test:cognee:it',
+    title: 'B1 F-05 Cognee oracle: native auth, SNI and registration on the real stack',
+    minimum: 35,
   },
   {
     name: 'integration-launcher',

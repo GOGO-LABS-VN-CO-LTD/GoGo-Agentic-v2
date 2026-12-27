@@ -37,9 +37,15 @@ const HistoricalQuestion = z.strictObject({ kind: z.literal('question'), scratch
 export const StoredCheckpoint = Checkpoint.extend({ outcome: z.union([Outcome, HistoricalQuestion]) });
 
 export const ContentMetadata = z.strictObject({
-  invocation: id, keyId: id, digest, inputs: z.array(ScopedEvidence).min(1).max(64),
+  invocation: id, keyId: id, digest, inputs: z.array(ScopedEvidence).max(64),
   manifest: Manifest, decisionDigest: digest.optional(),
 });
+
+// Assembly always collects at least args.input. An earlier refusal contains only control state.
+export function isPreCollectionWait(record: Checkpoint) {
+  return record.outcome.kind === 'wait' && record.manifest?.length === 0 && record.receipt === null
+    && !record.clarification && !record.outcome.unknowns;
+}
 
 export function contentBinding(path: GoalPath, sequence: number, stage: ContentStage, invocation: string, digest: string, lineage: string) {
   return { scope: path.scope, brainId: 'reasoning-content', reference: {

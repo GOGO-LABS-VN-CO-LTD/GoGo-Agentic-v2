@@ -153,12 +153,12 @@ def summarize(log_path: str) -> dict:
                 elif etype == "exit" and event.get("request") in requests:
                     requests[event["request"]]["end"] = event["t_boot_ns"]
                     requests[event["request"]]["status"] = event.get("status")
-                elif etype == "backend":
+                elif etype in ("backend", "backend_reply"):
                     session, op = event.get("session"), event.get("op")
                     if op not in KNOWN_OPS.get(session, set()):
                         reasons.append(f"unknown backend op {session}:{op}")
                         continue
-                    if op not in READ_OPS[session]:
+                    if etype != "backend_reply" or op not in READ_OPS[session]:
                         continue
                     if event.get("dispatch"):
                         entry = dispatches.setdefault(event["dispatch"], {"reads": 0, "first_read_ns": None})

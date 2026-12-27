@@ -245,8 +245,9 @@ if [[ "$command" == run && -n "$out" && -n "${3:-}" ]]; then
   trap teardown EXIT
   "$0" up "$run" "$build/images.env" "$3" >&2
   cd "$repo"
-  V2_PG_IT=1 V2_COGNEE_IT=1 F05_RUN_DIR="$run" F05_BUILD_DIR="$build" node --import tsx --test --test-reporter=tap \
-    --test-concurrency=1 test/integration/brain-receiver-ledger.test.ts test/integration/brain-f05-cognee.test.ts
+  # One top-level suite: the 0111 ledger cases are direct cases of the F-05 suite (brain-receiver-ledger.ts).
+  V2_COGNEE_IT=1 F05_RUN_DIR="$run" F05_BUILD_DIR="$build" node --import tsx --test --test-reporter=tap \
+    --test-concurrency=1 test/integration/brain-f05-cognee.test.ts
   exit 0
 fi
 [[ "$command" == build && -n "$out" ]] || { echo "$usage" >&2; exit 2; }
@@ -281,6 +282,7 @@ grep -Fq 'F05 entrypoints: patched ok' "$log"
 grep -Fq 'F05 entrypoints: imports ok' "$log"
 grep -Fq 'F05 routes: ok' "$log"
 grep -Fq 'F05 recorder: correlation ok' "$log"
+grep -Fq 'F05 gate: E evidence and bearer binding ok' "$log"
 
 {
   printf 'run_id=%s\n' "$run_id"

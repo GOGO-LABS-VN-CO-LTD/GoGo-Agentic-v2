@@ -16,7 +16,7 @@ import { EMPTY_SCRATCH, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
 import { migrateReasoningContent } from '../../src/reasoning/migrate.ts';
 import { epoch, grant, organization, session, worker } from '../contracts/fixtures.ts';
 import { ReasoningStore } from '../../src/reasoning/store.ts';
-import { fixtureBroker, fixtureDeployment, provision, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
+import { fixtureBroker, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 
 const future = '2999-01-01T00:00:00Z';
@@ -371,4 +371,64 @@ export async function goalEvidenceProofCases(t: TestContext, db: ConnectionPool,
       assert.equal(await f.count(item), backfilled ? 1 : 0);
     });
   }
+
+  // #576 B1: the Brain reader assigned to a Goal collects that Goal's company evidence through the production collector
+  // as itself. Migration 0038 shows the Goal binding only to a member owning goal_read (or command/dispatch) on the Goal's
+  // scope, and can_artifact still decides the artifact. Same subject, same frozen binding across every condition.
+  await t.test('F-02 assigned reader collects company evidence only with Goal-scope goal_read and artifact access', async it => {
+    const f = await fixture(it, 'assigned-reader');
+    const item = await f.extra('assigned', true);
+    const subject = { principalId: 'f02-assigned-reader', actorId: 'f02-assigned-actor' };
+    // The assigned reader as the deployment resolves it: a specialist on channel `worker`, through PrincipalBroker.
+    const assigned = createTrustedAdapter(() => ({ ...session(subject, f.scope, 'specialist'), channel: 'worker' as const }))(null);
+    const readerGrant = { ...grant(subject, { version: 1, capabilityId: item.brain + '-assigned', action: 'read', purpose: 'reason',
+      exportAllowed: false, resource: { scope: item.scope, kind: 'brain', resourceId: item.brain } }, item.brain + '-assigned', f.scope),
+    kind: 'direct' as const, grantor: companyOwner.principal.subject, expiresAt: future };
+    const membership = [scopeKey(f.scope), subject.principalId, subject.actorId];
+    const setPrivileges = (scopeId: string, privileges: string[]) => provision(db, async sql => {
+      assert.equal((await sql.query('UPDATE v2.memberships SET privileges=$4 WHERE (scope_id,principal_id,actor_id)=($1,$2,$3)',
+        [scopeId, subject.principalId, subject.actorId, privileges])).rowCount, 1);
+    });
+    await provision(db, async sql => {
+      await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+        VALUES ($1,$2,$3,'specialist',$4,ARRAY['reason'],ARRAY['read'])`, [...membership, epoch]);
+      await seedFixtureIdentity(sql, assigned);
+      const key = [scopeKey(item.scope), item.brain];
+      await sql.query('INSERT INTO v2.source_acl VALUES ($1,$2,$3,$4,$5,$6,1,true)', [...key, item.brain + '-source', ...membership]);
+      await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$4,$5,$6,1,true)', [...key, item.brain + '-document', ...membership]);
+      await storeGrant(sql, readerGrant, companyOwner);
+    });
+    const reader = await resolveFixtureIdentity(db, assigned, journal);
+    const refs = new Map([[subject.principalId, { grantId: readerGrant.grantId, revision: readerGrant.revision, revokeEpoch: readerGrant.revokeEpoch }]]);
+    const denials: string[] = [];
+    const collector = goalArtifactCollector(broker, f.decrypt, {
+      purposes: { read: 'reason', export: 'verify' }, receipt: receipt => { denials.push(receipt.code); },
+      policy: { gate, grant: (context, request) => Promise.resolve(request.resource.resourceId === item.brain
+        ? refs.get(context.principal.subject.principalId) : undefined) },
+      recovery: { pool: db, origin: () => Promise.resolve(undefined) },
+    });
+    const collect = () => collector.use(reader, f.path, [item], 'citation', it.signal, provenanceManifest);
+
+    // Brain `read` alone: the Goal's binding is invisible to the reader, so the collector has nothing to collect.
+    await assert.rejects(collect, /missing_evidence/);
+    // goal_read on another scope does not count: only the Goal's own scope decides.
+    await provision(db, async sql => {
+      await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+        VALUES ($1,$2,$3,'specialist',$4,ARRAY['reason'],ARRAY['read','goal_read'])`,
+      [scopeKey(organization), subject.principalId, subject.actorId, epoch]);
+    });
+    await assert.rejects(collect, /missing_evidence/);
+    // Goal-scope goal_read with live artifact access: the exact frozen binding is collected.
+    await setPrivileges(scopeKey(f.scope), ['read', 'goal_read']);
+    const [collected] = await collect();
+    assert.deepEqual(collected?.ref, item.ref);
+    assert.equal(await f.count(item), 1, 'the same binding, never re-registered');
+    // Artifact access withdrawn (document ACL revision without the reader): denied even with goal_read.
+    await provision(db, async sql => {
+      await sql.query('UPDATE v2.documents SET acl_revision=acl_revision+1 WHERE (scope_id,brain_id,document_id)=($1,$2,$3)',
+        [scopeKey(item.scope), item.brain, item.brain + '-document']);
+    });
+    await assert.rejects(collect, /(?:missing_evidence|evidence_denied)/);
+    assert.deepEqual(denials.length, 3, 'one denial receipt per refused collection');
+  });
 }

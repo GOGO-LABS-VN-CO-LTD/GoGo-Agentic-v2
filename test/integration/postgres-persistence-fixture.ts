@@ -16,7 +16,8 @@ export const persistenceGoal: Goal = {
   phase: 'intake', workflowSequence: 0, projectionLag: 0, objective: 'Copied Goal fixture', createdAt: '2020-01-01T00:00:00Z',
 };
 
-export async function startPersistenceFixture(t: TestContext) {
+/** `t` owns teardown: a test context, or any phase owner with the same `after` (brain-receiver-ledger.ts PhaseScope). */
+export async function startPersistenceFixture(t: { after(close: () => unknown): void }) {
   const container = await startPostgres(undefined, true);
   const active = new Map<ConnectionPool, { label: string; max: number }>();
   async function close(pool: ConnectionPool) {
@@ -43,7 +44,7 @@ export async function startPersistenceFixture(t: TestContext) {
   return { container, active, close, temporary, journal };
 }
 
-export async function persistencePools(t: TestContext, { container, active }: Awaited<ReturnType<typeof startPersistenceFixture>>) {
+export async function persistencePools(t: Pick<TestContext, 'diagnostic'>, { container, active }: Awaited<ReturnType<typeof startPersistenceFixture>>) {
   const containerUri = new URL(container.getConnectionUri());
   if (containerUri.hostname === 'localhost') containerUri.hostname = '127.0.0.1';
   const pg17Gate = postgresPool(containerUri.href, 1);
@@ -60,7 +61,7 @@ export async function persistencePools(t: TestContext, { container, active }: Aw
     await pg17Gate.end();
   }
 
-  function databaseUri(db: string, user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', applicationName?: string) {
+  function databaseUri(db: string, user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_receiver' | 'brain_gate' | 'brain_inventory_verifier', applicationName?: string) {
     const url = new URL(containerUri);
     url.pathname = '/' + db;
     if (user) {
@@ -70,7 +71,7 @@ export async function persistencePools(t: TestContext, { container, active }: Aw
     if (applicationName) url.searchParams.set('application_name', applicationName);
     return url.toString();
   }
-  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', max = 1, applicationName?: string,
+  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_receiver' | 'brain_gate' | 'brain_inventory_verifier', max = 1, applicationName?: string,
     options?: Parameters<typeof postgresPool>[2]) {
     const label = `${db}/${user ?? 'admin'}${applicationName ? `/${applicationName}` : ''}`;
     try {

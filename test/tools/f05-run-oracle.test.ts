@@ -38,7 +38,7 @@ case "$1 $2" in
   'buildx build')
     while (( $# )); do if [[ $1 == --iidfile ]]; then printf 'sha256:%064d\\n' 1 > "$2"; fi; shift; done
     printf '%s\\n' 'F05 entrypoints: pristine ok' 'F05 entrypoints: patched ok' 'F05 entrypoints: imports ok' \\
-      'F05 routes: ok' 'F05 recorder: correlation ok' ;;
+      'F05 routes: ok' 'F05 recorder: correlation ok' 'F05 gate: E evidence and bearer binding ok' ;;
   'compose '*)
     if [[ " $* " == *' down '* && \${F05_STUB_DOWN_FAIL:-} == 1 ]]; then echo 'Error: network in use' >&2; exit 1; fi ;;
   *)

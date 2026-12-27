@@ -420,15 +420,12 @@ export const claudeSessionId = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a
 const CliDispatched = Dispatched.extend({ sessionId: claudeSessionId });
 
 // The supervisor's durable exit record of one launched session (written before any database write of its facts).
-// Version 3 (0133, tgp1b-slice2-rulings.md point 1): the critic's reply never reaches the journal. The run is validated,
-// accepted, sealed to the attester and settled in memory first; the record keeps only the session binding, the exit
-// time, the sealed envelope with its normalized settlement (null: no accepted run, or the seal failed, so no receipt
-// and the turn parks) and the digest of the session-end evidence. A replay resends exactly these facts. Older versions
-// are not read: no supervisor ran before 0133 (I6d provisions it).
-const CliSettlement = UsageLedgerRecordSchema.refine(record => record.kind === 'settlement', 'settlement');
-export const CliExitRecord = z.strictObject({ version: z.literal(3), turn: ClaimedTurnSchema, leaseId: id, sessionId: claudeSessionId,
-  exitedAt: z.iso.datetime(), observed: z.strictObject({ envelope: CritiqueObservationEnvelope, settlement: CliSettlement }).nullable(),
-  endDigest: digest }).refine(record => !record.observed || record.observed.envelope.digest === record.endDigest, 'end_digest');
+// Version 2 (0133): the record also carries the accepted run's observation sealed to the attester, sealed once before
+// the record is written, so every replay commits exactly that ciphertext. A null envelope (no accepted run, or the seal
+// failed) records no receipt. Version 1 records are not read: no supervisor ran before 0133 (I6d provisions it).
+const CliRun = z.strictObject({ receipt: CliReceipt, output: z.json() }).nullable();
+export const CliExitRecord = z.strictObject({ version: z.literal(2), turn: ClaimedTurnSchema, leaseId: id, sessionId: claudeSessionId,
+  run: CliRun, exitedAt: z.iso.datetime(), envelope: CritiqueObservationEnvelope.nullable() });
 export type CliExitRecord = z.infer<typeof CliExitRecord>;
 // Supervisor-owned storage of exit records, keyed by session (deploy/g5/host/g5-cli-supervisor.ts keeps them on disk).
 export type CliJournal = Readonly<{
@@ -452,7 +449,7 @@ export function cliObservation(receipt: CliReceipt, output: unknown) {
 // F-02: what the supervisor accepts from one exited session. A Claude result naming another session is not this
 // session's fact (no receipt: the turn parks for the end proof). A result from this session on another model than the
 // pinned requested one is recorded as failed with no output.
-export function acceptCliRun(turn: ClaimedTurn, sessionId: string, run: Readonly<{ receipt: unknown; output: unknown }> | null) {
+export function acceptCliRun(turn: ClaimedTurn, sessionId: string, run: CliExitRecord['run']) {
   if (!run) return undefined;
   const parsed = CliReceipt.safeParse(run.receipt);
   if (!parsed.success) return undefined;
@@ -509,12 +506,19 @@ export class ClaimedCliDispatch {
     try {
       run = await this.spawn({ sessionId, prompt, signal: AbortSignal.timeout(Math.max(1, won.remainingMs)) });
     } catch { run = undefined; }
-    const record: CliExitRecord = { version: 3, turn, leaseId: lease, sessionId,
-      ...await this.#exited(turn, sessionId, run ?? null, new Date().toISOString()) };
+    const exitedAt = new Date().toISOString();
+    let exited: { run: CliExitRecord['run'] };
+    try {
+      exited = { run: CliRun.parse(run ? { receipt: run.receipt, output: claimedOutputJson(run.output) } : null) };
+    } catch {
+      exited = { run: null };
+    }
+    const record: CliExitRecord = { version: 2, turn, leaseId: lease, sessionId, ...exited, exitedAt,
+      envelope: await this.#seal(turn, sessionId, exited.run) };
     await this.journal.write(record);
-    const observed = await this.#finish(record);
+    const accepted = await this.#finish(record);
     await this.journal.remove(sessionId);
-    if (!observed) return { kind: 'parked' };
+    if (!accepted) return { kind: 'parked' };
     return { kind: 'observed', turnId: turn.turnId, sessionId };
   }
 
@@ -522,29 +526,21 @@ export class ClaimedCliDispatch {
     return this.sealers.find(item => item.environment === this.environmentId && sameScope(item.scope, turn.invocation.scope));
   }
 
-  // The facts of one exited session, computed in memory before anything is journaled. Never throws: the accepted run's
-  // observation sealed to the attester (bound to this session's durable facts) with its settlement, or, with no accepted
-  // run or a seal that failed, nothing but the end (no receipt: the turn parks). The reply itself is dropped here.
-  async #exited(turn: ClaimedTurn, sessionId: string, run: CliRun | null, exitedAt: string) {
-    const ended = canonicalDigest(['tgp-session-exited-v1', sessionId, exitedAt]);
-    let accepted: ReturnType<typeof acceptCliRun>;
+  // The accepted run's observation sealed to the attester, bound to this session's durable facts. Never throws: no
+  // accepted run, or a seal that failed, is a null envelope, and the session ends with no receipt (the turn parks).
+  async #seal(turn: ClaimedTurn, sessionId: string, run: CliExitRecord['run']) {
     try {
-      accepted = acceptCliRun(turn, sessionId, run && { receipt: run.receipt, output: run.output === null ? null : claimedOutputJson(run.output) });
-    } catch { accepted = undefined; }
-    if (!accepted) return { exitedAt, observed: null, endDigest: ended };
-    try {
+      const accepted = acceptCliRun(turn, sessionId, run);
       const sealer = this.#sealer(turn);
-      if (!turn.requestDigest || !sealer) throw new Error('claimed_cli_sealer_missing');
-      const { observation, envelope: observedDigest } = cliObservation(accepted.receipt, accepted.output);
+      if (!accepted || !turn.requestDigest || !sealer) return null;
+      const { observation, envelope: observed } = cliObservation(accepted.receipt, accepted.output);
       const envelope = CritiqueObservationEnvelope.parse(await sealer.seal({ environment: this.environmentId, scope: turn.invocation.scope,
         attemptId: turn.attemptId, turnId: turn.turnId, slot: turn.slot, requestDigest: turn.requestDigest,
         invocationId: turn.invocation.invocationId, sessionId }, observation));
-      if (envelope.digest !== observedDigest) throw new Error('claimed_cli_seal_digest');
-      const facts = CliSettlement.parse(settlement(turn.invocation, accepted.receipt, accepted.output !== null, undefined, exitedAt));
-      return { exitedAt, observed: { envelope, settlement: facts }, endDigest: observedDigest };
+      return envelope.digest === observed ? envelope : null;
     } catch {
       this.report({ code: 'claimed_cli_seal_failed', turnId: turn.turnId, sessionId });
-      return { exitedAt, observed: null, endDigest: ended };
+      return null;
     }
   }
 
@@ -592,20 +588,29 @@ export class ClaimedCliDispatch {
     });
   }
 
-  // The journaled facts of one exited session, idempotent and resent exactly as stored: the sealed envelope with its
-  // settlement (supervisor-only, 0133), then the end of exactly this session. Nothing is rebuilt or resealed here. A
-  // receipt the database no longer admits (the start was reconciled from this same end) does not block the end: the end
-  // is first-hand, deterministic from the record, and replays as the stored proof. True only if the receipt committed.
+  // The facts of one exited session, idempotent: its accepted receipt, then the end of exactly this session. A receipt
+  // the database no longer admits (the start was reconciled from this same end, or the worker sealed other bytes) does not
+  // block the end: the end is first-hand, deterministic from the record, and replays as the stored proof.
   async #finish(record: CliExitRecord) {
-    const { turn, leaseId: lease, sessionId, observed } = record;
-    return await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => {
-      const receipt = observed !== null && (await sql.query('SELECT v2.record_telegram_planning_cli_observation($1,$2,$3::jsonb,$4::jsonb) AS ok',
-        [turn.turnId, sessionId, JSON.stringify(observed.envelope), JSON.stringify(observed.settlement)])).rows[0]?.ok === true;
-      const evidence = { evidenceId: sessionId, revision: 1, digest: record.endDigest };
+    const { turn, leaseId: lease, sessionId } = record;
+    const accepted = acceptCliRun(turn, sessionId, record.run);
+    const sealed = accepted ? cliObservation(accepted.receipt, accepted.output) : undefined;
+    // Only this accepted run's envelope is committed: the canonical observation digest the receipt binds.
+    const envelope = sealed && record.envelope?.digest === sealed.envelope ? record.envelope : undefined;
+    const admitted = await provision(this.pool, 'v2_planner_supervisor', turn, this.environmentId, async sql => {
+      let receipt = false;
+      if (accepted && sealed && envelope) {
+        const facts = settlement(turn.invocation, accepted.receipt, accepted.output !== null, undefined, record.exitedAt);
+        receipt = (await sql.query('SELECT v2.record_telegram_planning_cli_observation($1,$2,$3::jsonb,$4::jsonb) AS ok',
+          [turn.turnId, sessionId, JSON.stringify(envelope), JSON.stringify(facts)])).rows[0]?.ok === true;
+      }
+      const evidence = { evidenceId: sessionId, revision: 1,
+        digest: sealed?.envelope ?? canonicalDigest(['tgp-session-exited-v1', sessionId, record.exitedAt]) };
       const ended: unknown = (await sql.query('SELECT v2.record_telegram_planning_session_end($1,$2,$3,$4::jsonb) AS ok',
         [turn.turnId, this.#proofId(turn, lease, sessionId), sessionId, JSON.stringify(evidence)])).rows[0]?.ok;
       if (ended !== true) return deny('claimed_planning_stop_unverified');
       return receipt;
     });
+    return admitted && accepted && sealed && envelope ? { ...accepted, envelope: sealed.envelope } : undefined;
   }
 }

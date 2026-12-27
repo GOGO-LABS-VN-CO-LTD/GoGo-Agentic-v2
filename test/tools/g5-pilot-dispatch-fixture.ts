@@ -212,6 +212,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const noGoal = setup === 'empty' || setup === 'missing-acceptance' || setup === 'prepare';
   let goals = noGoal ? 0 : 1;
   let saved: Record<string, unknown> | undefined;
+  // #587 F-05: real claims of other Goals in the same scope, keyed by request ID.
+  const foreignClaims = new Map<string, Record<string, unknown>>();
   const abandoned: Record<string, unknown>[] = [];
   const successions: Record<string, unknown>[] = [];
   const goalPath = { scope: path.scope, goalId: path.goalId };
@@ -405,7 +407,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return [{ reconciled: true }];
         }
         if (statement.includes('AS pre_lease')) {
-          const claim = [saved, ...abandoned].find(claim => claim?.request_id === parameters?.[1]);
+          const claim = (parameters?.[0] === scopeKey(gogo) ? foreignClaims.get(String(parameters[1])) : undefined)
+            ?? [saved, ...abandoned].find(claim => claim?.request_id === parameters?.[1]);
           return claim ? [{ ...claim, pre_lease: claim.disposition === 'active' && claim.unexpired === true && !lease,
             expired: claim.unexpired === false }] : [];
         }
@@ -791,6 +794,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         process.exitCode = exitCode;
         restore();
       }
+    },
+    // #587 F-05: a real claim of another Goal (same scope, plan digest and epoch) under its own request ID.
+    seedForeignClaim(requestId: string, goalId: string) {
+      assert.ok(saved, 'claim first');
+      foreignClaims.set(requestId, { ...saved, goal_id: goalId, request_id: requestId });
     },
     // #587: any dispatch verb through the CLI entry, the real brokers and the pg driver: stdout, stderr, exit code.
     async cliRun(args: string[]) {

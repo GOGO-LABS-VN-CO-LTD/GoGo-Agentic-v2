@@ -477,10 +477,12 @@ export const pilotAdmissionCases = ['ready', 'queued', 'revoked', 'fenced'] as c
 type AdmissionCase = (typeof pilotAdmissionCases)[number] | 'expired' | 'renewal-revoked' | 'renewal-admission'
   | 'claim-successor' | 'claim-successor-restart' | 'post-lease-successor' | 'post-push-successor' | 'terminal-abandon' | 'terminal-cancel'
   | 'transition' | 'close-unadmitted' | 'd1-missing-ledger' | 'd1-empty-ledger' | 'd1-revoked-root' | 'same-deployment-reissue'
-  | 'd1-legacy';
+  | 'd1-legacy' | 'd1-legacy-renewed';
+// #587: the #544 legacy-proof path, resumed on the CP2 tuple after all three tips expired and were renewed.
+const usesD1Legacy = (mode: AdmissionCase | undefined) => mode === 'd1-legacy' || mode === 'd1-legacy-renewed';
 const usesClaimSuccessor = (mode: AdmissionCase | undefined) => mode === 'claim-successor' || mode === 'claim-successor-restart';
 const usesD1Recovery = (mode: AdmissionCase) => mode === 'd1-missing-ledger' || mode === 'd1-empty-ledger' || mode === 'd1-revoked-root'
-  || mode === 'same-deployment-reissue' || mode === 'd1-legacy';
+  || mode === 'same-deployment-reissue' || usesD1Legacy(mode);
 type PilotQuery = (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
 
 async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan: ReturnType<typeof PlanVersionSchema.parse>,
@@ -916,7 +918,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       } });
       return;
     }
-    if (mode !== 'd1-missing-ledger' && mode !== 'd1-legacy') withPublishLedgerWrite(ledgerPath, () => seedEmptyPublishLedger(ledgerPath));
+    if (mode !== 'd1-missing-ledger' && !usesD1Legacy(mode)) withPublishLedgerWrite(ledgerPath, () => seedEmptyPublishLedger(ledgerPath));
     const count = async (relation: string) => (await query(
       `SELECT 1 FROM v2.${relation} WHERE (scope_id,goal_id)=($1,$2)`, keys)).rowCount;
     const modelCalls = await readFile(modelTrace, 'utf8');
@@ -941,7 +943,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
         WHERE (c.scope_id,c.goal_id,c.request_id)=($1,$2,$3)`, [...keys, requestId]);
       assert.partialDeepStrictEqual(stopped, { disposition: 'leased', state: 'released' });
       digest.parse(stopped?.verified_stop_digest);
-      if (mode !== 'd1-legacy') await prepareD1RecoveryLedger(ledgerPath, mode);
+      if (!usesD1Legacy(mode)) await prepareD1RecoveryLedger(ledgerPath, mode);
       const denies = async () => {
         assert.equal(await count('scheduler_claim_successions'), 0);
         assert.equal(await count('g5_publish_absences'), 0);
@@ -959,7 +961,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       const saved = await checkpoint();
       let proofArgs: string[] = [];
       const resume = (command: string, env: NodeJS.ProcessEnv = {}) => readback(env, 'resume-claim', ...args, ...saved, command, ...proofArgs);
-      if (mode === 'd1-legacy') {
+      if (usesD1Legacy(mode)) {
         temporalRunId = (await describeRun()).runId;
         assert.ok(baselineReadback, '13dc107 baseline is required');
         await assert.rejects(baselineReadback('reconcile', ...args), /BLOCKED publish_absence_unproven/u);
@@ -1056,6 +1058,31 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
           await query('UPDATE v2.grants SET expires_at=$3,body=$4 WHERE (scope_id,grant_id)=($1,$2)',
             [keys[0], root, grant.expires_at, grant.body]);
         }
+      }
+      if (mode === 'd1-legacy-renewed') {
+        // #587 RB9: CP2 was taken before the run authorization lapsed. All three tips expire, the Owner renews each
+        // through the CLI (projected by the Goal workflow), and the zero-absence legacy-proof resume below then uses
+        // the OLD tuple: the same checkpoint digest and generation, with no new checkpoint.
+        const roots = [committed.authorization, ...prepared.builderGrants];
+        assert.equal(roots.length, 3);
+        await expire(roots.map(root => root.grantId));
+        const probe = async () => z.object({ probe: z.literal('resume-classification'), status: z.string(), reasons: z.array(z.string()),
+          checkpoint: z.string().nullable(), renewalSteps: z.number() }).passthrough()
+          .parse(await cli('resume-probe', ...args, ...saved, 'd1-resume-a'));
+        const expired = await probe();
+        assert.deepEqual({ status: expired.status, checkpoint: expired.checkpoint, reasons: expired.reasons.toSorted() },
+          { status: 'needs_renew', checkpoint: 'exact', reasons: ['renewal_expired:agent', 'renewal_expired:approval', 'renewal_expired:repository'] });
+        await assert.rejects(resume('d1-resume-expired'), /BLOCKED (approve\/owner-review|dispatch\/repository|use\/agent)/u);
+        await denies();
+        for (const kind of ['approval', 'repository', 'agent'] as const) {
+          const { claims } = z.strictObject({ claims: RenewRunAuthorizationSchema, signingBytesBase64: z.base64() })
+            .parse(await cli('renew-export', path.goalId, kind, 'd1-successor-' + kind, 'd1-renew-' + kind, 'd1-nonce-' + kind, '1200'));
+          assert.partialDeepStrictEqual(claims, { planDigest: prepared.planDigest, approvalId, logicalRunId: identity.logicalRunId });
+          await submit(claims);
+        }
+        assert.equal((await query('SELECT 1 FROM v2.run_renewals WHERE scope_id=$1', [keys[0]])).rowCount, 3);
+        assert.partialDeepStrictEqual(await probe(), { status: 'ready', reasons: [], checkpoint: 'renewed', renewalSteps: 3 });
+        await denies();
       }
       if (mode === 'd1-empty-ledger') {
         const movedLedger = ledgerPath + '.offline';
@@ -1173,7 +1200,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
         claim: { path, approvalId, planDigest: prepared.planDigest, scopeEpoch: prepared.scopeEpoch } });
       assert.equal(await count('scheduler_claim_successions'), 1);
       assert.equal(await count('g5_publish_absences'), 1);
-      if (mode === 'd1-legacy') {
+      if (usesD1Legacy(mode)) {
         const { rows: [absence] } = await query(`SELECT observation_digest,request_digest,attempt_id,local_intent,logical_intent
           FROM v2.g5_publish_absences WHERE (scope_id,goal_id,request_id)=($1,$2,$3)`, [...keys, requestId]);
         const observation = digest.parse(absence?.observation_digest);
@@ -1801,8 +1828,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const hostRoot = await realpath(files.directory);
     const { stateRoot, tenantRoot, worktreeRoot, workspaceFile } = pilotDispatchWorkspacePaths(hostRoot, provisionLedger);
     const legacyExecutorState = join(hostRoot, 'legacy-executor-state');
-    if (admission === 'd1-legacy') provisionPublishState(legacyExecutorState);
-    if (provisionLedger && admission !== 'd1-legacy') provisionPublishState(stateRoot);
+    if (usesD1Legacy(admission)) provisionPublishState(legacyExecutorState);
+    if (provisionLedger && !usesD1Legacy(admission)) provisionPublishState(stateRoot);
     const repository = join(tenantRoot, 'repository');
     const handoff = join(tenantRoot, 'g5-attestation-handoff');
     for (const dir of [repository, worktreeRoot, handoff, join(stateRoot, 'inventory'), join(stateRoot, 'artifacts'),
@@ -2053,7 +2080,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
     const invoke = invokeWithSignal.bind(null, t.signal);
     // The guest may have a shallow candidate checkout. Run the pinned release from the
     // immutable archive, with the same lockfile and an isolated writable release directory.
-    const historical = admission === 'd1-legacy' ? await checkoutLegacyRelease(t, 'ff4a29b') : undefined;
+    const historical = usesD1Legacy(admission) ? await checkoutLegacyRelease(t, 'ff4a29b') : undefined;
     const resumeBaseline = historical && await checkoutLegacyRelease(t, '13dc107');
     const launchRelease = async (release: string, input: string, extraEnv: NodeJS.ProcessEnv, verb: string, args: string[]) => {
       const entry = join(release, productionPreload);
@@ -2675,7 +2702,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           await attemptCli('attest-import', ...args, '--in', response);
           const { proofFile } = z.object({ proofFile: z.string() }).parse(await attemptCli('attest', ...args, expiry));
           const hostEnv = await executionHost(worktree, requestFile, manifestFile, proofFile);
-          if (admission === 'd1-legacy') hostEnv.G5_LEDGER_PATH = join(legacyExecutorState, 'publish.sqlite');
+          if (usesD1Legacy(admission)) hostEnv.G5_LEDGER_PATH = join(legacyExecutorState, 'publish.sqlite');
           // Keep the fake daemon transport current, even when the production entry is historical.
           const driver = fileURLToPath(new URL('./fixtures/g5-preload-driver.ts', import.meta.url));
           const run = (overrides: NodeJS.ProcessEnv = {}) => exec(process.execPath, ['--import', 'tsx', '--import', driver,
@@ -2836,7 +2863,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.equal(git('show', '-s', '--format=%P', sha).trim(), request.write.baseSha);
             assert.equal(execFileSync('git', ['-C', worktree, 'show', sha + ':' + request.write.file], { encoding: 'utf8' }), runId + '\n');
             // Hand the closed successor ledger back to Control for reconciliation.
-            if (admission === 'd1-legacy') await copyFile(hostEnv.G5_LEDGER_PATH, attempt.ledgerPath);
+            if (usesD1Legacy(admission)) await copyFile(hostEnv.G5_LEDGER_PATH, attempt.ledgerPath);
             assert.partialDeepStrictEqual(await recover(), { attemptId: request.attemptId, published: { number: 7, sha } });
             await hooks.verifyPublish(request, sha);
             return;

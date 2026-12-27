@@ -352,6 +352,12 @@ void test('#587 resume-probe classifies the checkpoint tuple read-only and repor
   assert.equal(missing.exitCode, 1, JSON.stringify(missing));
   assert.partialDeepStrictEqual(JSON.parse(missing.stdout), { probe: 'resume-classification', status: 'drift',
     reasons: ['predecessor_claim'], goalId: path.goalId, planId: null, taskId: null, predecessorRequestId: 'no-such-request' });
+  // A real predecessor of Goal B, same scope, named on Goal A's command: drift on A, never a classification of B.
+  pilot.seedForeignClaim('goal-b-claim', 'g5-' + 'b'.repeat(64));
+  const foreign = await pilot.cliRun(['resume-probe', ...tuple.slice(0, 3), 'goal-b-claim', checkpoint, '0', 'resume-command']);
+  assert.equal(foreign.exitCode, 1, JSON.stringify(foreign));
+  assert.partialDeepStrictEqual(JSON.parse(foreign.stdout), { probe: 'resume-classification', status: 'drift',
+    reasons: ['predecessor_claim'], goalId: path.goalId, planId: null, taskId: null, predecessorRequestId: 'goal-b-claim' });
 });
 
 void test('#382 pilot dispatch resumes an expired claim from a checkpoint', async t => {

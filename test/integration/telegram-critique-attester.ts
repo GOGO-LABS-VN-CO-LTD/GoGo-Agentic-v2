@@ -288,12 +288,15 @@ export async function telegramCritiqueAttesterCase(t: TestContext, db: CaseDb) {
   assert.equal(fourth.kind, 'attested', JSON.stringify(fourth));
   assert.deepEqual(await attester.verdict(claimed.worker, attemptId, fourthRequest.slot, fourthDigest), fourth);
   assert.equal(await entries(), entriesBefore + 1);
-  // The raw ClaimedCritic (no replay) on a lost ACK errors: the module's replay is what recovers it.
+  // The raw ClaimedCritic once every verdict is committed: it skips slots whose verdict the ledger already holds
+  // (claimed-critique.ts review), so the armed lost ACK is never reached and the review resolves from the committed
+  // verdicts. No new entry.
   loseAck = fourthRequest.slot;
-  await assert.rejects(review(), /claimed_attester_unavailable/u);
-  assert.equal(await entries(), entriesBefore + 1);
   const reviewed = await review();
   assert.deepEqual([reviewed.kind, 'ready' in reviewed && reviewed.ready], ['reviewed', true], JSON.stringify(reviewed));
+  assert.equal(loseAck, fourthRequest.slot, 'no verdict call for a committed slot');
+  loseAck = undefined;
+  assert.equal(await entries(), entriesBefore + 1);
   const committed = await verdicts();
   assert.equal(committed.length, ready.requestDigests.length);
   // A replay of the review commits nothing new.

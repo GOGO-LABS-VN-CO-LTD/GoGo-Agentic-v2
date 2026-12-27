@@ -428,8 +428,10 @@ async function socketJournalCases(input: { db: CaseDb; claimed: ClaimedAttempt; 
     const committed = await one('SELECT observation FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2', [scope, record.turn.turnId]);
     assert.deepEqual(committed?.observation, record.observed.envelope);
     assert.equal(record.observed.envelope.keyId, 'critique-observation-test-v1');
-    // Observed, raced with a revoke: the Owner's direct-input authorization is revoked before the readback. The attester's
-    // live recheck denies the verdict: parked at `verdict` (terminal in the durable state: readbackClaimedPark), no verdict
+    // Observed, raced with a revoke: the Owner's direct-input authorization is revoked before the readback. The live fence
+    // (0119 telegram_planning_live) and the plan bindings (0127) do not read the authorization; the verdict's recheck of the
+    // schedule evidence does (0132 → 0128 telegram_planning_direct_input_facts → readClaimedScheduleEvidence):
+    // `claimed_schedule_direct_input`, parked at `verdict` (terminal in the durable state: readbackClaimedPark), no verdict
     // written, no new start.
     const authorizationId = claimed.claims.directInputUse?.authorizationId;
     assert.ok(authorizationId);
@@ -439,10 +441,8 @@ async function socketJournalCases(input: { db: CaseDb; claimed: ClaimedAttempt; 
         WHERE scope_id = $1 AND authorization_id = $2`, [scope, authorizationId])).rowCount;
     }));
     assert.equal(await setRevoked('now()'), 1);
-    const revoked = await readback();
-    assert.ok(revoked.kind === 'parked' && revoked.stage === 'verdict' && revoked.slot === crashPark.slot
-      && revoked.requestDigest === crashPark.requestDigest && /^(planning_[a-z_]+|claimed_schedule_direct_input)$/u.test(revoked.code),
-    JSON.stringify(revoked));
+    assert.deepEqual(await readback(), { kind: 'parked', stage: 'verdict', code: 'claimed_schedule_direct_input', slot: crashPark.slot,
+      requestDigest: crashPark.requestDigest });
     assert.deepEqual([spawned.length, await slotVerdicts(input.crash)], [1, 0]);
     assert.equal(await setRevoked('NULL'), 1);
     // Observed: the readback settles from the receipt (no dispatch, no new start) and the attester writes the slot's one

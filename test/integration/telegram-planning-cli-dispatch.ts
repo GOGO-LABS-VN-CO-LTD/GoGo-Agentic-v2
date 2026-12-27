@@ -512,6 +512,7 @@ export async function telegramPlanningCliDispatchCases(input: {
     `SELECT v2.record_telegram_planning_session_end('${lostTurn.turnId}', 'p', '${session}', '${evidence}'::jsonb)`,
     'SELECT v2.open_claimed_cli_sessions()',
     `SELECT v2.claimed_dispatch_cas('${lostTurn.turnId}', '${lostStart.leaseId}', 'challenger', 'claude_cli')`,
+    'SELECT v2.lock_claimed_dispatch_gate()',
     'SELECT count(*) FROM v2.telegram_planning_cli_sessions']) {
     await assert.rejects(asWorker(statement), (error: unknown) => sqlState(error) === '42501', statement);
     for (const role of ['v2_planner_adapter', 'v2_planner_verifier'] as const) {

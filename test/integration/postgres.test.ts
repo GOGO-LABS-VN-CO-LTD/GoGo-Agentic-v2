@@ -1178,6 +1178,27 @@ void test('PostgreSQL + pgvector persistence and restore', {
         race });
     });
 
+  // TGP-P1b I5 (tgp1b-i5-scope.md): each database serves two fresh claimed attempts at the two-planner-turn cap. Racers run
+  // on `race` (two connections) and the one-connection `recovery` pool (real Recovery); the admin pool only observes.
+  for (const [title, name, cases] of [
+    ['#574 TGP-P1b I5 publish and critic dispatch serialize with policy-change writers (document/source ACL, grant epoch)',
+      'v2_telegram_i5_policy', 'telegramPolicyWriterRaces'],
+    ['#574 TGP-P1b I5 publish serializes with a journaled read-grant revoke; a cited tombstone denies',
+      'v2_telegram_i5_revoke_publish', 'telegramRevokePublishRaces'],
+    ['#574 TGP-P1b I5 critic dispatch serializes with a journaled read-grant revoke',
+      'v2_telegram_i5_revoke_critic', 'telegramRevokeCriticRaces'],
+  ] as const) {
+    await t.test(title, { timeout: 60_000 }, async suite => {
+      const { db, caseJournal } = await telegramDatabase(suite, name);
+      const race = pool(name, undefined, 2);
+      const recovery = pool(name, 'recovery');
+      suite.after(() => Promise.all([close(race), close(recovery)]).then(() => undefined));
+      const races = await import('./telegram-claimed-races.ts');
+      await races[cases](suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, recovery, journal: caseJournal,
+        owner: contexts.gogo, race });
+    });
+  }
+
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
     const binding = (activityId: string, attempt = 1) => Object.freeze({
       temporal: Object.freeze({ workflowId: 'goal-' + 'f'.repeat(64), runId: 'run-s10', activityId, attempt }),

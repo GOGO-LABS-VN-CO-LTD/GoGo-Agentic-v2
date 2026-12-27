@@ -64,7 +64,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:a',
     title: 'PostgreSQL + pgvector persistence and restore',
-    minimum: 204,
+    minimum: 205,
     requiredCases: ['G4 #272 Telegram catalog replay with PostgreSQL'],
     gate: 'Reject a skipped or empty integration run',
   },

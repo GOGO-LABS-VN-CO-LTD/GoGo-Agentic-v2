@@ -36,7 +36,7 @@ const sqlState = (error: unknown) => error instanceof Error && 'code' in error ?
 export async function telegramClaimedScheduleCase(t: TestContext, db: { admin: ConnectionPool; app: ConnectionPool;
   attester: ConnectionPool; journal: DenialJournal; owner: TenantContext }) {
   const began = performance.now();
-  const { attempt } = await twoGoalLane(db, 'pg-i6c2-schedule');
+  const { attempt, lane } = await twoGoalLane(db, 'pg-i6c2-schedule');
   const superuser = (statement: string, values: unknown[] = []) => withConnection(db.admin, client => transaction(client, async sql => {
     await sql.query('SET LOCAL session_replication_role = replica');
     return (await sql.query(statement, values)).rowCount ?? 0;
@@ -53,24 +53,35 @@ export async function telegramClaimedScheduleCase(t: TestContext, db: { admin: C
     if (outcome.kind === 'parked') assert.match(outcome.code, code);
   };
 
-  const first = await attempt(601);
+  // The lineage documents expire at different times (the earlier one bounds freshUntil). Set before the synthesis turn
+  // is prepared: its export pins the lineage (min freshUntil included), and assembly, the sealed requests and the
+  // schedule must all read that same lineage (52089943790, 52095933544).
+  const later = new Date(Date.now() + 36 * 3600_000).toISOString();
+  const earlier = new Date(Date.now() + 30 * 3600_000).toISOString();
+  const expireEvidence = (scopeId: string, evidenceId: string, at: string) => superuser(`UPDATE v2.documents d SET expires_at = $3::timestamptz
+    FROM v2.artifact_documents l WHERE (l.scope_id, l.evidence_id) = ($1, $2)
+      AND (d.scope_id, d.brain_id, d.document_id) = (l.document_scope_id, l.document_brain_id, l.document_id)`, [scopeId, evidenceId, at]);
+  const goal601 = lane.goal(601);
+  let seededFiles: string[] = [];
+  const first = await attempt(601, undefined, async () => {
+    const scopeId = scopeKey(goal601.scope);
+    // The Goal's snapshot files by path (the turn's file order).
+    seededFiles = z.array(z.object({ evidence_id: z.string() })).parse((await withConnection(db.admin, sql => sql.query(
+      `SELECT evidence_id FROM v2.goal_evidence_bindings WHERE scope_id = $1 AND goal_id = $2 AND origin->>'kind' = 'file'
+       ORDER BY origin->>'locator'`, [scopeId, goal601.goalId]))).rows).map(row => row.evidence_id);
+    assert.equal(seededFiles.length, 2, JSON.stringify(seededFiles));
+    assert.ok(await expireEvidence(scopeId, goal601.goalId, later) > 0);
+    assert.ok(await expireEvidence(scopeId, seededFiles[0]!, later) > 0);
+    assert.ok(await expireEvidence(scopeId, seededFiles[1]!, earlier) > 0);
+  });
   const scope = scopeKey(first.goal.scope);
   // Turn order (direct input, then files by path) against the critique's evidenceId order: file IDs are digests, so the
   // fixture decides whether they differ; recorded here, forced both ways by the unit test of readClaimedScheduleEvidence.
   const turnOrder = [first.turn.input, ...first.turn.evidence].map(item => item.ref.evidenceId);
   const turnOrderDiffers = canonicalDigest(turnOrder) !== canonicalDigest([...turnOrder].sort());
-  // The two files' lineage documents expire at different times (the earlier one bounds freshUntil).
   const fileDocument = (index: number) => z.string().parse(index < 0 ? first.turn.input.ref.evidenceId : first.turn.evidence[index]!.ref.evidenceId);
-  const later = new Date(Date.now() + 36 * 3600_000).toISOString();
-  const earlier = new Date(Date.now() + 30 * 3600_000).toISOString();
-  const expire = (index: number, at: string) => superuser(`UPDATE v2.documents d SET expires_at = $3::timestamptz FROM v2.artifact_documents l
-    WHERE (l.scope_id, l.evidence_id) = ($1, $2) AND (d.scope_id, d.brain_id, d.document_id) = (l.document_scope_id, l.document_brain_id, l.document_id)`,
-  [scope, fileDocument(index), at]);
-  // Before synthesis: the candidate's provenance (and the sealed requests' manifest digest) is fixed at handoff from the
-  // lineage it read, so a lineage expiry changed after handoff is a changed source, never the same schedule (52089943790).
-  assert.ok(await expire(-1, later) > 0);
-  assert.ok(await expire(0, later) > 0);
-  assert.ok(await expire(1, earlier) > 0);
+  assert.deepEqual([fileDocument(-1), fileDocument(0), fileDocument(1)], [goal601.goalId, ...seededFiles]);
+  const expire = (index: number, at: string) => expireEvidence(scope, fileDocument(index), at);
   const ready = await handedOff(first);
   const fixedAt = new Map([[fileDocument(-1), later], [fileDocument(0), later], [fileDocument(1), earlier]]);
   for (const item of ready.candidate.plan.planning.provenance) {

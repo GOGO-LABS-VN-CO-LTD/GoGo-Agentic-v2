@@ -89,7 +89,9 @@ export async function twoGoalLane(db: Pick<RaceDatabase, 'admin' | 'app' | 'jour
     ? intake.encryption.open(keyId, ciphertext, sealed) : snapshots.open(keyId, ciphertext, sealed);
   const claimedTopics = new Map<number, Awaited<ReturnType<typeof claimTelegramPlanning>>>();
   // `custody` (I6b): the snapshot reader's keyring over IPC in place of the in-process test key, with the worker's decryptor.
-  const attempt = async (topic: number, custody?: { custody: SnapshotCustody; decrypt: ArtifactDecryptor }): Promise<ClaimedAttempt> => {
+  // `beforePrepare`: after the snapshot is written, before the synthesis turn pins its lineage.
+  const attempt = async (topic: number, custody?: { custody: SnapshotCustody; decrypt: ArtifactDecryptor },
+    beforePrepare?: () => Promise<void>): Promise<ClaimedAttempt> => {
     const goal = lane.goal(topic);
     const { binding, workerBroker, worker } = commission;
     // A repeated attempt of a topic (I6 whole-attempt retry, restart) keeps its claim: the create is projected once.
@@ -102,7 +104,7 @@ export async function twoGoalLane(db: Pick<RaceDatabase, 'admin' | 'app' | 'jour
     const claims = claimed.manifest.claims;
     const claimRef = { attemptId: receipt.attemptId, planId: receipt.planId, grantId: receipt.grant.grantId, grantSetDigest: receipt.grantSetDigest };
     const prepared = await prepareClaimedSynthesis({ admin, claims, worker, workerBroker, binding, decrypt }, { goal, receipt, claimRef },
-      custody?.custody);
+      custody?.custody, beforePrepare);
     return { admin, workerBroker, worker, binding, claims, goal, receipt, claimRef, decrypt: custody?.decrypt ?? decrypt, ...prepared };
   };
   return { lane, commission, attempt };

@@ -48,8 +48,9 @@ type Commissioned = { admin: ConnectionPool; claims: TelegramPlanningClaims; wor
 // keyring over its IPC: the trusted writer seals under the pinned active ID, the worker opens through the reader.
 // `pin` is the writer's per-attempt active-ID read; `keyId` is the ID the attempt's files are expected to carry.
 export type SnapshotCustody = { seal: Pick<ArtifactEncryption, 'seal'>; pin: () => Promise<string>; keyId: string; open: ArtifactDecryptor };
+// `beforePrepare`: runs once the snapshot is written and before the turn is prepared (its export pins the lineage).
 export async function prepareClaimedSynthesis({ admin, claims, worker, workerBroker, binding }: Commissioned, live: Live,
-  custody?: SnapshotCustody) {
+  custody?: SnapshotCustody, beforePrepare?: () => Promise<void>) {
   const owner = worker.principal.subject;
   const keyId = custody?.keyId ?? 'telegram-snapshot-key';
   const brainId = claims.providerGrantPolicy.brainId;
@@ -64,6 +65,7 @@ export async function prepareClaimedSynthesis({ admin, claims, worker, workerBro
   await write({ path: live.goal, attemptId: live.receipt.attemptId, environmentId: binding.environmentId,
     collectorPrincipalId: 'telegram-snapshot-reader', observedAt: live.receipt.issuedAt }, claims, target,
   { commit, files: target.paths.map(path => ({ path, bytes: new TextEncoder().encode(`${commit}:${path}`) })) });
+  await beforePrepare?.();
   const turns = new TelegramPlanningTurns(workerBroker.transactions, worker, () => binding);
   // tgp1b-intake-design.md §1, I2 GREEN on real roles: the claimed path exports the Owner-authorized direct input (0128
   // definer, synthesis use) and the snapshot files (the worker's goal-artifact collector, export/verify grant port), in

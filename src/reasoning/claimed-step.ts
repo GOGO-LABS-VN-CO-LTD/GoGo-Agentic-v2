@@ -295,7 +295,7 @@ export async function claimedPublishStep(ports: ClaimedStepPorts, create: Planni
   const signal = signalOr(stop);
   if (!sealed) return { kind: 'parked', stage: 'handoff', code: 'claimed_handoff_unsealed' };
   const bound = await ports.turns.bindPublish(sealed.claim, sealed.publish, signal);
-  if (bound.kind === 'bound') {
+  if (bound.kind === 'bound' && signal.aborted) {
     const committed = await committedPublish(ports, create, sealed, signal);
     if (committed) return published(sealed, committed);
   }

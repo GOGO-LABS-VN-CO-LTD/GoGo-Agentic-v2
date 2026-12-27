@@ -449,6 +449,19 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   const store = new ClaimedPlanningStore(workerBroker.transactions, worker, winner.turn,
     new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',
     new ClaimedReceiptVerifier(admin, environmentId, readback));
+  // 0133 (NULL-safe digest): an envelope whose digest is missing or JSON null raises 22023 and writes nothing.
+  const winnerWrites = async () => (await withConnection(admin, async sql => (await sql.query(`SELECT
+    (SELECT count(*)::int FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2 AND observation IS NOT NULL) AS observations,
+    (SELECT count(*)::int FROM v2.telegram_planning_receipts WHERE scope_id = $1 AND turn_id = $2) AS receipts`,
+  [scopeKey(winner.goal.scope), winner.turn.turnId])).rows[0]));
+  assert.deepEqual(await winnerWrites(), { observations: 0, receipts: 0 });
+  for (const envelope of [{ keyId: 'claimed-observation-key' }, { keyId: 'claimed-observation-key', digest: null }]) {
+    await assert.rejects(workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read' }, sql => sql.query(
+      'SELECT v2.record_telegram_planning_observation($1,$2::jsonb)', [winner.turn.turnId, JSON.stringify(envelope)])),
+    (error: unknown) => sqlState(error) === '22023' && error instanceof Error && error.message === 'telegram_planning_observation_invalid',
+    JSON.stringify(envelope));
+    assert.deepEqual(await winnerWrites(), { observations: 0, receipts: 0 });
+  }
   await store.observe({ output, receipt, billedUsd: 0.05 });
   // Row 7, observation first: the sealed observation is the fact; the reconciler never closes the start over it.
   assert.equal(await reconciler.reconcile(winner.turn, proof(winner, 'observed')), 'observed');

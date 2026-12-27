@@ -60,7 +60,9 @@ BEGIN
   IF jsonb_typeof(settlement_body) IS DISTINCT FROM 'object'
       OR settlement_body->'invocation' IS DISTINCT FROM inv OR inv->>'route' IS DISTINCT FROM 'claude_cli'
       OR settlement_body->>'recordId' IS DISTINCT FROM v2.g5_canonical_digest(jsonb_build_object('invocation', inv, 'kind', 'settlement'))
-      OR settlement_body->>'kind' IS DISTINCT FROM 'settlement' OR settlement_body->>'outcome' NOT IN ('succeeded', 'failed')
+      OR settlement_body->>'kind' IS DISTINCT FROM 'settlement'
+      -- A missing or JSON-null outcome is SQL NULL: the test must be TRUE, not merely not FALSE (tgp1b-slice2-rulings.md).
+      OR NOT COALESCE(settlement_body->>'outcome' IN ('succeeded', 'failed'), false)
       OR jsonb_typeof(settlement_body->'providerRequestId') IS DISTINCT FROM 'null' THEN
     RAISE EXCEPTION 'telegram_planning_receipt_invalid' USING ERRCODE = '22023';
   END IF;

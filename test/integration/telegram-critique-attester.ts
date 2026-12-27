@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
@@ -10,7 +12,17 @@ import type { ClaimedAttestation } from '../../src/planning/claimed-attester.ts'
 import { attestCritique } from '../../src/planning/critique-attestation.ts';
 import type { CritiqueEntry } from '../../src/planning/critique-ledger.ts';
 import type { DenialJournal } from '../../src/persistence/journal.ts';
-import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { fileCliJournal } from '../../deploy/g5/host/g5-cli-supervisor.ts';
+import { listenPlannerAdapter } from '../../deploy/g5/host/g5-planner-adapter.ts';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { ClaimedCliDispatch } from '../../src/persistence/telegram-planning-trusted.ts';
+import type { CliJournal, CliSpawn } from '../../src/persistence/telegram-planning-trusted.ts';
+import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
+import type { CritiqueRequest } from '../../src/planning/critique.ts';
+import { createPlannerDispatchClient } from '../../src/reasoning/planner-ipc-client.ts';
+import type { ClaimedAttempt } from './fixtures/claimed-attempt.ts';
+import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { claimedCriticHarness } from './fixtures/claimed-attempt.ts';
 import { critiqueObservationTestRing, testCritiqueObservationOpener, testCritiqueObservationSealer } from '../fixtures/critique-observation-double.ts';
@@ -19,7 +31,14 @@ import { handedOff, twoGoalLane } from './telegram-claimed-races.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
 const state = (code: string) => (error: unknown) => sqlState(error) === code;
+const attesterOnly = (error: unknown) => sqlState(error) === '42501' && error instanceof Error
+  && error.message === 'telegram_planning_critic_observation_attester_only';
+// `g5Worker`: a pool on the G5 worker login shaped as deploy/g5/bootstrap.sql provisions it (g5_exec_app: LOGIN INHERIT,
+// member of v2_app only).
+type CaseDb = { admin: ConnectionPool; app: ConnectionPool; attester: ConnectionPool; g5Worker: ConnectionPool; journal: DenialJournal;
+  owner: TenantContext };
 const signal = new AbortController().signal;
+type Harness = Awaited<ReturnType<typeof claimedCriticHarness>>;
 
 // TGP-P1b I6 (#574, tgp1b-i6a-decisions.md ruling 4, option C; migration 0131) on real roles. The claimed worker's login
 // (v2_app_fixture) cannot call the attested write, assume v2_runtime_admin or v2_critique_writer, take the policy
@@ -31,8 +50,7 @@ const signal = new AbortController().signal;
 // the schedule, a tampered, rebound or rotated-key envelope, and a slot or request digest that is not the sealed pair all
 // park with zero rows; a lost ACK replays the committed verdict. NOT here: the credential-access denial under the actual
 // worker OS UID (host step), the attester socket (slice 3).
-export async function telegramCritiqueAttesterCase(t: TestContext, db: { admin: ConnectionPool; app: ConnectionPool;
-  attester: ConnectionPool; journal: DenialJournal; owner: TenantContext }) {
+export async function telegramCritiqueAttesterCase(t: TestContext, db: CaseDb) {
   const began = performance.now();
   const login = (pool: ConnectionPool, roles: readonly string[], work: (sql: Sql) => Promise<unknown>) =>
     withConnection(pool, client => transaction(client, async sql => {
@@ -61,7 +79,7 @@ export async function telegramCritiqueAttesterCase(t: TestContext, db: { admin: 
   const directory = mkdtempSync(join(tmpdir(), 'tgp-i6c-attester-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const attestor = fixtureBroker(db.attester, db.journal, true);
-  const { compose, ledger, attester, criticTurn, ring } = await claimedCriticHarness(claimed, { turns: ready.turns, facts: ready.facts,
+  const { compose, ledger, attester, criticTurn, ring, spawn, sealer: harnessSealer, manifestId } = await claimedCriticHarness(claimed, { turns: ready.turns, facts: ready.facts,
     directory, attestor });
   const scope = scopeKey(claimed.goal.scope);
   const verdicts = async () => z.array(z.object({ body: z.unknown() })).parse((await withConnection(db.admin, sql => sql.query(
@@ -136,6 +154,36 @@ export async function telegramCritiqueAttesterCase(t: TestContext, db: { admin: 
   assert.deepEqual(await attester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), attested);
   assert.equal((await verdicts()).length, 1);
 
+  // tgp1b-slice2-rulings.md point 2, on this settled turn over real logins: EXECUTE stays granted to v2_app and the
+  // definer admits only a session login that is a member (directly or not) of v2_critique_writer. The attester login
+  // under v2_app reads; the worker fixture login and the G5 worker login (bootstrap.sql `g5_exec_app`, INHERIT, member of
+  // v2_app only) are refused by the guard, and neither can assume the writer. No other non-superuser login is a member.
+  const readback = (sql: Sql) => sql.query('SELECT v2.telegram_planning_critic_observation($1) AS o', [firstTurn.turnId]);
+  const read = z.object({ sessionId: z.string(), envelope: z.unknown(), receiptDigest: z.string() }).parse((await attestor.run(
+    claimed.worker, { purpose: 'command', action: 'read', recoveryShared: true }, readback)).rows[0]?.o);
+  assert.deepEqual([read.sessionId, read.envelope, read.receiptDigest], [durable.session_id, stored, stored.digest]);
+  await assert.rejects(claimed.workerBroker.transactions.run(claimed.worker, { purpose: 'reason', action: 'read' }, readback), attesterOnly);
+  for (const [pool, user] of [[db.app, 'v2_app_fixture'], [db.g5Worker, 'g5_exec_app']] as const) {
+    const who = z.object({ login: z.string(), app: z.boolean(), writer: z.boolean() }).parse((await withConnection(pool, sql => sql.query(
+      `SELECT session_user AS login, pg_has_role(session_user, 'v2_app', 'MEMBER') AS app,
+        pg_has_role(session_user, 'v2_critique_writer', 'MEMBER') AS writer`))).rows[0]);
+    assert.deepEqual(who, { login: user, app: true, writer: false });
+    await assert.rejects(login(pool, [], readback), attesterOnly, user);
+    await assert.rejects(login(pool, ['v2_app'], readback), attesterOnly, user);
+    await assert.rejects(login(pool, [], assume('v2_critique_writer')), state('42501'), user);
+  }
+  assert.deepEqual((await withConnection(db.admin, sql => sql.query(`SELECT rolname FROM pg_roles WHERE rolcanlogin AND NOT rolsuper
+    AND pg_has_role(oid, 'v2_critique_writer', 'MEMBER') ORDER BY rolname`))).rows, [{ rolname: 'v2_critique_attester_fixture' }]);
+  // The deployed role map: the G5 worker login is a member of v2_app only; the writer is granted to the attester login alone.
+  const bootstrapSql = readFileSync(new URL('../../deploy/g5/bootstrap.sql', import.meta.url), 'utf8');
+  assert.match(bootstrapSql, /"g5_exec_app":\["v2_app"\]/u);
+  assert.deepEqual(bootstrapSql.split('\n').filter(line => line.includes('v2_critique_writer')).map(line => line.trim()),
+    ["'v2_artifact_key_registrar', 'v2_critique_writer'",
+      `THEN '{"g5_critique_attester":["v2_app","v2_critique_writer"]}'::jsonb ELSE '{}'::jsonb END;`]);
+
+  await socketJournalCases({ db, claimed, compose, attester, spawn, sealer: harnessSealer, ring, manifestId, directory,
+    challenger: ready.challenger, sealed: ready.requestDigests, crash: ready.requests[1]!, lost: ready.requests[2]!, verdicts });
+
   const review = () => compose(ready.requestDigests, ready.challenger).critic.review(claimed.worker, ready.candidate, ready.critique, signal);
   const reviewed = await review();
   assert.deepEqual([reviewed.kind, 'ready' in reviewed && reviewed.ready], ['reviewed', true], JSON.stringify(reviewed));
@@ -161,4 +209,164 @@ export async function telegramCritiqueAttesterCase(t: TestContext, db: { admin: 
   }
   assert.deepEqual(await verdicts(), committed);
   t.diagnostic(JSON.stringify({ case: 'tgp-i6c-critique-attester', durationMs: Math.round(performance.now() - began) }));
+}
+
+// tgp1b-slice2-rulings.md point 1, over the real mTLS socket and PostgreSQL. The critic's reply never reaches the
+// supervisor's disk: the fsynced temporary file just before its rename, and the exit record after the rename (before
+// any database write), are read under the supervisor's UID (this process) and hold neither the reply's bytes nor any
+// review field. (a) The supervisor crashes after the journal and before the PG commit: point 3 first (a settlement with
+// no outcome, or a JSON-null outcome, raises 22023 and writes no receipt or observation); then a restart holding only
+// key v2, whose sealer fails if called, commits exactly the journaled v1 envelope; the worker's retry settles from the
+// receipt and the attester writes one verdict. (b) The ACK is lost after the commit (the record's removal fails): the
+// same restart replays the record against the committed rows; the retry settles from the receipt. Each: one physical
+// start, one settlement, one verdict, and no ACK carries the reply.
+async function socketJournalCases(input: { db: CaseDb; claimed: ClaimedAttempt; compose: Harness['compose']; attester: Harness['attester'];
+  spawn: Harness['spawn']; sealer: Harness['sealer']; ring: Harness['ring']; manifestId: string; directory: string; challenger: Parameters<Harness['compose']>[1];
+  sealed: readonly string[]; crash: CritiqueRequest; lost: CritiqueRequest; verdicts: () => Promise<CritiqueEntry[]> }) {
+  const { db, claimed, attester, sealer, manifestId } = input;
+  const scope = scopeKey(claimed.goal.scope);
+  const environmentId = claimed.binding.environmentId;
+  const attemptId = claimed.claimRef.attemptId;
+  const leaks = (text: string) => text.includes('"verdict"') || text.includes('"reviews"') || text.includes('"citations"');
+  const exits = join(input.directory, 'socket-exits');
+  const temporaries: string[] = [];
+  const records: string[] = [];
+  const files = await fileCliJournal(exits, { beforeRename: async temporary => { temporaries.push(await readFile(temporary, 'utf8')); } });
+  let crash = false;
+  const journal: CliJournal = { ...files, async write(record) {
+    await files.write(record);
+    for (const name of (await readdir(exits)).filter(entry => entry.endsWith('.json'))) records.push(await readFile(join(exits, name), 'utf8'));
+    if (crash) throw new Error('supervisor_crashed');
+  } };
+  const spawned: string[] = [];
+  const spawn: CliSpawn = run => { spawned.push(run.sessionId); return input.spawn(run); };
+  let current = new ClaimedCliDispatch(db.admin, environmentId, manifestId, spawn, journal, [sealer]);
+  const socketDirectory = mkdtempSync(join(tmpdir(), 'tgp-attester-sock-'));
+  const certs = brokerFixtureCertificates(socketDirectory);
+  const path = join(socketDirectory, 'rpc.sock');
+  const acks: string[] = [];
+  const served: Promise<unknown>[] = [];
+  const server = await listenPlannerAdapter({ ...certs.trust, ...certs.broker, workerUri: 'urn:gogo:worker', path }, {
+    dispatch: (turn: ClaimedTurn, leaseId: string, prompt: string) => {
+      const run = current.dispatch(turn, leaseId, prompt).then(outcome => { acks.push(JSON.stringify(outcome)); return outcome; });
+      served.push(run.catch(() => undefined));
+      return run;
+    } });
+  try {
+    const client = createPlannerDispatchClient({ ...certs.trust, ...certs.worker, adapterUri: 'urn:gogo:broker', path });
+    const run = (request: CritiqueRequest, stop = signal) => input.compose(input.sealed, input.challenger, undefined, client)
+      .dispatch.run(claimed.worker, request, stop);
+    const one = async (statement: string, values: unknown[]) => (await withConnection(db.admin, sql => sql.query(statement, values))).rows[0];
+    const turnOf = async (request: CritiqueRequest) => z.object({ turn_id: z.string(), invocation_id: z.string() }).parse(await one(
+      `SELECT turn_id, invocation_id FROM v2.telegram_planning_turns WHERE scope_id = $1 AND slot = $2`, [scope, `critique-${canonicalDigest(request)}`]));
+    const counts = async (request: CritiqueRequest) => {
+      const { turn_id, invocation_id } = await turnOf(request);
+      return z.object({ sessions: z.int(), receipts: z.int(), observations: z.int(), settlements: z.int() }).parse(await one(`SELECT
+        (SELECT count(*)::int FROM v2.telegram_planning_cli_sessions WHERE scope_id = $1 AND turn_id = $2 AND launched_at IS NOT NULL) AS sessions,
+        (SELECT count(*)::int FROM v2.telegram_planning_receipts WHERE scope_id = $1 AND turn_id = $2) AS receipts,
+        (SELECT count(*)::int FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2 AND observation IS NOT NULL) AS observations,
+        (SELECT count(*)::int FROM v2.usage_ledger WHERE scope_id = $1 AND invocation_id = $3 AND kind = 'settlement') AS settlements`,
+      [scope, turn_id, invocation_id]));
+    };
+    const slotVerdicts = async (request: CritiqueRequest) => (await input.verdicts())
+      .filter(entry => entry.kind === 'verdict' && entry.requestDigest === canonicalDigest(request)).length;
+    const noLeak = () => {
+      assert.ok(temporaries.length > 0 && records.length > 0, 'the journal checks ran');
+      for (const text of [...temporaries, ...records, ...acks]) assert.equal(leaks(text), false, text.slice(0, 200));
+    };
+
+    // (a) Crash after the journal fsync, before the PG commit.
+    crash = true;
+    await assert.rejects(run(input.crash));
+    crash = false;
+    await Promise.all(served);
+    noLeak();
+    assert.equal(spawned.length, 1);
+    assert.deepEqual(await counts(input.crash), { sessions: 1, receipts: 0, observations: 0, settlements: 0 });
+    const [saved] = await files.list();
+    const record = z.object({ sessionId: z.string(), turn: z.object({ turnId: z.string() }), observed: z.object({
+      envelope: z.strictObject({ version: z.literal(1), keyId: z.string(), digest: z.string(), ciphertext: z.string() }),
+      settlement: z.record(z.string(), z.unknown()) }) }).parse(saved);
+    // The reply really is in the sealed observation: the leak check would see its bytes.
+    const opened = await testCritiqueObservationOpener(input.ring, environmentId, claimed.claims.scope)
+      .open(record.observed.envelope, { environment: environmentId, scope: claimed.claims.scope, attemptId, turnId: record.turn.turnId,
+        slot: `critique-${canonicalDigest(input.crash)}`, requestDigest: canonicalDigest(input.crash),
+        invocationId: (await turnOf(input.crash)).invocation_id, sessionId: record.sessionId });
+    assert.equal(leaks(JSON.stringify(opened.observation)), true);
+    // Point 3 (0133): a settlement whose outcome is missing or JSON null raises 22023 and writes nothing.
+    const supervisorCall = (settlementBody: object) => withConnection(db.admin, client => transaction(client, async sql => {
+      const [kind, root, workspace, product] = scopeParts(claimed.goal.scope);
+      await sql.query('SET LOCAL ROLE v2_planner_supervisor');
+      await sql.query(`SELECT set_config('v2.root_kind', $1, true), set_config('v2.root_id', $2, true), set_config('v2.workspace', $3, true),
+        set_config('v2.product', $4, true), set_config('v2.environment', $5, true)`, [kind, root, workspace, product, environmentId]);
+      return sql.query('SELECT v2.record_telegram_planning_cli_observation($1,$2,$3::jsonb,$4::jsonb) AS ok',
+        [record.turn.turnId, record.sessionId, JSON.stringify(record.observed.envelope), JSON.stringify(settlementBody)]);
+    }));
+    const withoutOutcome = Object.fromEntries(Object.entries(record.observed.settlement).filter(([key]) => key !== 'outcome'));
+    for (const body of [withoutOutcome, { ...withoutOutcome, outcome: null }]) {
+      await assert.rejects(supervisorCall(body), (error: unknown) => sqlState(error) === '22023' && error instanceof Error
+        && error.message === 'telegram_planning_receipt_invalid', JSON.stringify(body.outcome ?? 'missing'));
+      assert.deepEqual(await counts(input.crash), { sessions: 1, receipts: 0, observations: 0, settlements: 0 });
+    }
+    // The restart: only key v2 is held, and its sealer fails if called. The journaled v1 envelope is committed as is.
+    const events: string[] = [];
+    const rotated = { ...testCritiqueObservationSealer(critiqueObservationTestRing({ 'critique-observation-test-v2': randomBytes(32) }),
+      'critique-observation-test-v2', environmentId, claimed.claims.scope), seal: () => assert.fail('resealed on restart') };
+    current = new ClaimedCliDispatch(db.admin, environmentId, manifestId, () => assert.fail('respawned'), journal, [rotated], randomUUID,
+      event => events.push(`${event.code}:${event.turnId ?? ''}`));
+    await current.recover([claimed.goal.scope]);
+    assert.deepEqual(events, [`claimed_cli_session_recovered:${record.turn.turnId}`]);
+    assert.deepEqual(await files.list(), []);
+    const committed = await one('SELECT observation FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2', [scope, record.turn.turnId]);
+    assert.deepEqual(committed?.observation, record.observed.envelope);
+    assert.equal(record.observed.envelope.keyId, 'critique-observation-test-v1');
+    // The worker's retry settles from the receipt (no dispatch); the attester writes one verdict.
+    const retried = await run(input.crash);
+    assert.deepEqual(retried, { kind: 'observed' });
+    assert.equal(leaks(JSON.stringify(retried)), false);
+    assert.equal((await attester.verdict(claimed.worker, attemptId, input.crash.slot, canonicalDigest(input.crash))).kind, 'attested');
+    assert.deepEqual([spawned.length, await counts(input.crash), await slotVerdicts(input.crash)],
+      [1, { sessions: 1, receipts: 1, observations: 1, settlements: 1 }, 1]);
+
+    // (b) The ACK is lost after the commit: the receipt and envelope committed, then the record's removal failed, so the
+    // dispatch errors and the worker hears nothing. The restart (key v2 only, sealer fails if called) replays the
+    // journaled record against the committed rows (0133's same-envelope replay) and removes it; the retry settles from
+    // the receipt.
+    let removeFails = true;
+    const lostJournal: CliJournal = { ...journal, remove: async sessionId => {
+      if (removeFails) { removeFails = false; throw new Error('journal_remove_failed'); }
+      await journal.remove(sessionId);
+    } };
+    current = new ClaimedCliDispatch(db.admin, environmentId, manifestId, spawn, lostJournal, [sealer]);
+    await assert.rejects(run(input.lost));
+    await Promise.all(served);
+    assert.equal(spawned.length, 2);
+    assert.deepEqual(await counts(input.lost), { sessions: 1, receipts: 1, observations: 1, settlements: 0 });
+    const lostRecord = z.object({ turn: z.object({ turnId: z.string() }), observed: z.object({ envelope: z.unknown() }) })
+      .parse((await files.list())[0]);
+    const lostCommitted = async () => (await one('SELECT observation FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2',
+      [scope, lostRecord.turn.turnId]))?.observation;
+    assert.deepEqual(await lostCommitted(), lostRecord.observed.envelope);
+    events.length = 0;
+    current = new ClaimedCliDispatch(db.admin, environmentId, manifestId, () => assert.fail('respawned'), journal, [rotated], randomUUID,
+      event => events.push(`${event.code}:${event.turnId ?? ''}`));
+    await current.recover([claimed.goal.scope]);
+    assert.deepEqual(events, [`claimed_cli_session_recovered:${lostRecord.turn.turnId}`]);
+    assert.deepEqual(await files.list(), []);
+    assert.deepEqual(await lostCommitted(), lostRecord.observed.envelope);
+    assert.deepEqual(await counts(input.lost), { sessions: 1, receipts: 1, observations: 1, settlements: 0 });
+    const again = await run(input.lost);
+    assert.deepEqual(again, { kind: 'observed' });
+    assert.equal((await attester.verdict(claimed.worker, attemptId, input.lost.slot, canonicalDigest(input.lost))).kind, 'attested');
+    assert.deepEqual([spawned.length, await counts(input.lost), await slotVerdicts(input.lost)],
+      [2, { sessions: 1, receipts: 1, observations: 1, settlements: 1 }, 1]);
+    // No answer reached the worker over the socket in either case, and nothing written held the reply.
+    assert.deepEqual(acks, []);
+    noLeak();
+    assert.equal(leaks(JSON.stringify(again)), false);
+  } finally {
+    await Promise.all(served);
+    await server.close();
+    rmSync(socketDirectory, { recursive: true, force: true });
+  }
 }

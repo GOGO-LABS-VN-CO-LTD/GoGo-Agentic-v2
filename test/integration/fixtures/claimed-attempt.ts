@@ -29,6 +29,7 @@ import type { ContextCollector } from '../../../src/context/collection.ts';
 import { productionCriticRoute } from '../../../src/entry/production-planning.ts';
 import type { CommandAuthority } from '../../../src/persistence/commands.ts';
 import { ClaimedCliDispatch } from '../../../src/persistence/telegram-planning-trusted.ts';
+import type { ClaimedDispatchOutcome } from '../../../src/persistence/telegram-planning-trusted.ts';
 import { buildClaimedTurn, criticSlot } from '../../../src/persistence/telegram-planning-turns.ts';
 import type { TelegramPlanningTurns } from '../../../src/persistence/telegram-planning-turns.ts';
 import { deny } from '../../../src/contracts/scope.ts';
@@ -158,26 +159,34 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
   const ring = critiqueObservationTestRing();
   const sealer = testCritiqueObservationSealer(ring, 'critique-observation-test-v1', binding.environmentId, claims.scope);
   const opener = testCritiqueObservationOpener(ring, binding.environmentId, claims.scope);
-  const supervisor = new ClaimedCliDispatch(admin, binding.environmentId, sample.tool.manifestId, ({ sessionId, prompt }) => {
+  // The critic's reply: one clear review per asked discipline, citing the first exported item (its own bytes are the
+  // canary a journal check looks for: CritiqueReply has no free-text field).
+  const spawn = ({ sessionId, prompt }: { sessionId: string; prompt: string }) => {
     sessions.push(sessionId);
     const asked = Prompt.parse(JSON.parse(prompt));
     return Promise.resolve({ receipt: { raw: { source: 'claude_result' as const, eventId: sessionId, usage: { input_tokens: 4, output_tokens: 2 } },
       served, servedSource: 'provider_reported' as const, providerRequestId: null, completedTurn: true as const },
     output: { reviews: asked.review.map(({ discipline }) => ({ discipline, verdict: 'clear', citations: [asked.evidence[0]!.ref], objections: [] })) } });
-  }, await fileCliJournal(join(directory, 'exits')), [sealer]);
+  };
+  const supervisor = new ClaimedCliDispatch(admin, binding.environmentId, sample.tool.manifestId, spawn,
+    await fileCliJournal(join(directory, 'exits')), [sealer]);
   const observationKey = randomBytes(32);
   const criticStore = (turn: ClaimedTurn) => new ClaimedPlanningStore(workerBroker.transactions, worker, turn,
     new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',
     new ClaimedReceiptVerifier(admin, binding.environmentId, () => Promise.resolve({ kind: 'missing' })));
   const ledger = new PostgresCritiqueLedger(workerBroker.transactions, attestor, 'v2_critique_writer');
   const attester = new ClaimedCritiqueAttester(ledger, () => binding, opener, afterDerive);
+  // `dispatch`: the worker's transport to a supervisor (default: this harness's supervisor in process; a case may pass
+  // the mTLS socket client).
   const compose = (sealed: readonly string[], challenger: Pick<ContextCollector, 'use'>,
-    beforePrepare: (turn: ClaimedTurn) => Promise<void> = () => Promise.resolve()) => {
+    beforePrepare: (turn: ClaimedTurn) => Promise<void> = () => Promise.resolve(),
+    transport: (turn: ClaimedTurn, leaseId: string, prompt: string, signal: AbortSignal) => Promise<ClaimedDispatchOutcome> =
+    (bound, leaseId, text) => supervisor.dispatch(bound, leaseId, text)) => {
     const dispatch = claimedCritiqueDispatch({ worker, sealed, reader: challenger, turn: criticTurn,
       prepare: async (turn, stop) => { await beforePrepare(turn); return turns.prepare(turn, stop); },
       critique: (turn, prompt, stop) => runClaimedCritic({ broker: workerBroker.transactions, policy, context: worker, planning, turn,
         turnDigest: canonicalDigest(turn), route: productionCriticRoute, leaseMs: CLAIMED_SYNTHESIS_LEASE_MS, signal: stop },
-      { start: startClaimedPlanningTurn, store: criticStore(turn), dispatch: (bound, leaseId, text) => supervisor.dispatch(bound, leaseId, text) }, prompt) });
+      { start: startClaimedPlanningTurn, store: criticStore(turn), dispatch: transport }, prompt) });
     const claimed = new ClaimedCritic({ attester, ledger, dispatch });
     const critic = { async review(context: TenantContext, candidate: PlanCandidate, critique: CritiqueAuthority, stop: AbortSignal) {
       const built = await claimedCritiqueRequests(context, attempt.goal, challenger, critique, claims, stop);
@@ -189,7 +198,7 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
     } };
     return { dispatch, critic };
   };
-  return { sessions, criticTurn, compose, ledger, attester, opener, ring };
+  return { sessions, criticTurn, compose, ledger, attester, opener, ring, spawn, sealer, manifestId: sample.tool.manifestId };
 }
 
 // The worker's Commands as the reasoning worker composes it: the attempt's publish grant for `plan.publish` and the claimed

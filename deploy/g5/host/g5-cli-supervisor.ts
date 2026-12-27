@@ -33,8 +33,11 @@ export async function startCliSupervisor(input: Readonly<{ pin: PlannerAdapterPi
 const recordName = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/u;
 
 // Exit records on the supervisor's own disk: one file per session, written atomically (temporary file, fsync, rename,
-// directory fsync) before any database write, removed only after the session's end is recorded.
-export async function fileCliJournal(directoryPath: string): Promise<CliJournal> {
+// directory fsync) before any database write, removed only after the session's end is recorded. A record holds no critic
+// reply (CliExitRecord v3): only the binding, the sealed envelope with its settlement and the end digest.
+// `beforeRename`: a test barrier only, with the fsynced temporary file in place.
+export async function fileCliJournal(directoryPath: string,
+  hooks: { beforeRename?: (temporary: string) => Promise<void> } = {}): Promise<CliJournal> {
   const directory = resolve(directoryPath);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const metadata = await lstat(directory);
@@ -60,6 +63,7 @@ export async function fileCliJournal(directoryPath: string): Promise<CliJournal>
         await handle.writeFile(JSON.stringify(value));
         await handle.sync();
       } finally { await handle.close(); }
+      await hooks.beforeRename?.(temporary);
       await rename(temporary, target);
       await syncDirectory();
     },

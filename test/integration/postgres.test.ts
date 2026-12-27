@@ -1247,7 +1247,21 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const name = 'v2_telegram_i6_attester';
     const { db, caseJournal } = await telegramDatabase(suite, name);
     const { telegramCritiqueAttesterCase } = await import('./telegram-critique-attester.ts');
-    await telegramCritiqueAttesterCase(suite, { admin: db.admin, app: db.app, attester: db.attester, journal: caseJournal, owner: contexts.gogo });
+    // The G5 worker login as deploy/g5/bootstrap.sql provisions it (LOGIN INHERIT, member of v2_app only). Roles are
+    // cluster-wide: the G5 entry variants below create the same login, so it is dropped when this case ends.
+    const g5Password = randomBytes(24).toString('hex');
+    await inspect(host, sql => sql.query(`CREATE ROLE g5_exec_app LOGIN INHERIT NOSUPERUSER NOBYPASSRLS IN ROLE v2_app
+      PASSWORD '${g5Password}'`));
+    const g5Uri = new URL(databaseUri(name));
+    g5Uri.username = 'g5_exec_app';
+    g5Uri.password = g5Password;
+    const g5Worker = postgresPool(g5Uri.href, 1);
+    suite.after(async () => {
+      await close(g5Worker);
+      await inspect(host, sql => sql.query('DROP ROLE g5_exec_app'));
+    });
+    await telegramCritiqueAttesterCase(suite, { admin: db.admin, app: db.app, attester: db.attester, g5Worker, journal: caseJournal,
+      owner: contexts.gogo });
   });
 
   // TGP-P1b I6c-1 claimed evidence factory (#574, tgp1b-i6c-design.md §2): the worker's production composition.

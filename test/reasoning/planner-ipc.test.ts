@@ -1,5 +1,6 @@
 import { getEventListeners } from 'node:events';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -549,7 +550,9 @@ void test('#574 launcher supervisor: another session or an unpinned model is nev
 void test('#574 launcher supervisor: recovery after restart resolves only first-hand facts', async () => {
   const { ClaimedCliDispatch } = await import('../../src/persistence/telegram-planning-trusted.ts');
   const critic = criticTurn();
-  const spawnOk = ({ sessionId }: { sessionId: string }) => Promise.resolve({ receipt: sessionReceipt(critic, sessionId), output: { findings: [] } });
+  const canary = 'tgp-canary-' + 'c'.repeat(16);
+  const spawnOk = ({ sessionId }: { sessionId: string }) => Promise.resolve({ receipt: sessionReceipt(critic, sessionId),
+    output: { findings: [{ note: canary }] } });
   const noSpawn = () => Promise.reject(new Error('respawned'));
   // (a) The DB fails on the end after the receipt: the exit record survives; the restart replays both, idempotently.
   const a: CliDb = { launched: false, fail: new Set(['record_telegram_planning_session_end']), calls: [] };
@@ -557,16 +560,24 @@ void test('#574 launcher supervisor: recovery after restart resolves only first-
   await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, a), environmentId, critic.tool.manifestId, spawnOk, ja.journal, sealers, () => uuid(1))
     .dispatch(critic, leaseId, 'Critique this plan'), /session_end_db_down/u);
   assert.equal(ja.records.size, 1);
+  // tgp1b-slice2-rulings.md point 1: the journaled record carries the sealed envelope, never the reply.
+  assert.equal(JSON.stringify([...ja.records.values()]).includes(canary), false);
   assert.equal(a.calls.includes('record_telegram_planning_cli_observation'), true);
   const sealedBefore = a.receipt?.sealed;
-  assert.ok(sealedBefore);
+  const settledBefore = a.receipt?.settlement;
+  assert.ok(sealedBefore && settledBefore);
   assert.equal(JSON.stringify(a.proof), undefined);
   const events: string[] = [];
-  await new ClaimedCliDispatch(cliDbPool(critic, a), environmentId, critic.tool.manifestId, noSpawn, ja.journal, sealers, () => uuid(9),
+  // The restart holds only a rotated key, and its sealer fails if called: the replay resends the journaled facts.
+  const rotated = [{ ...testCritiqueObservationSealer(critiqueObservationTestRing({ 'critique-observation-test-v2': randomBytes(32) }),
+    'critique-observation-test-v2', environmentId, claims.scope), seal: () => assert.fail('resealed') }];
+  await new ClaimedCliDispatch(cliDbPool(critic, a), environmentId, critic.tool.manifestId, noSpawn, ja.journal, rotated, () => uuid(9),
     event => events.push(event.code)).recover([gogo]);
   assert.deepEqual([a.receipt?.session, a.proof?.session, ja.records.size], [uuid(1), uuid(1), 0]);
-  // The replay committed the journaled envelope byte for byte (a fresh seal would differ: random nonce).
+  // The replay committed the journaled envelope byte for byte (a fresh seal would differ: random nonce) and its settlement.
   assert.equal(a.receipt?.sealed, sealedBefore);
+  assert.equal(a.receipt?.settlement, settledBefore);
+  assert.equal((JSON.parse(sealedBefore) as { keyId: string }).keyId, 'critique-observation-test-v1');
   assert.deepEqual(events, ['claimed_cli_session_recovered']);
   // (b) A crash between the CAS and the launch: never launched, proven ended; a late launch of that session is refused.
   const b: CliDb = { launched: false, fail: new Set(['record_telegram_planning_cli_launch']), calls: [] };
@@ -631,8 +642,8 @@ void test('#574 launcher supervisor: file exit records survive a restart and are
   const { statSync, writeFileSync, readdirSync } = await import('node:fs');
   const directory = join(mkdtempSync(join(tmpdir(), 'cli-journal-')), 'exits');
   t.after(() => rmSync(join(directory, '..'), { recursive: true, force: true }));
-  const record = { version: 2 as const, turn: criticTurn(), leaseId, sessionId: uuid(7), run: null, exitedAt: '2026-12-26T00:00:00.000Z',
-    envelope: null };
+  const record = { version: 3 as const, turn: criticTurn(), leaseId, sessionId: uuid(7), exitedAt: '2026-12-26T00:00:00.000Z',
+    observed: null, endDigest: 'e'.repeat(64) };
   const first = await fileCliJournal(directory);
   await first.write(record);
   assert.equal(statSync(directory).mode & 0o777, 0o700);

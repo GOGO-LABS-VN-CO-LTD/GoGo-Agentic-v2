@@ -88,3 +88,18 @@ void test('I6c-2 schedule evidence denies a definer denial, an expired item, a f
   await assert.rejects(readClaimedScheduleEvidence(sql({ ...duplicate, files: [duplicate.files[0], duplicate.files[0]] }), worker, claim,
     'challenger', now), denied('claimed_schedule_refs'));
 });
+
+// PG-A 52089943790: the attester parked `claimed_attester_provenance` because the case moved lineage expiries after the
+// candidate was synthesized. The projection is the export's, item for item; the provenance digest carries the lineage's
+// minimum expiry, so the same rows read before and after an expiry change are different items (a changed source).
+void test('I6c-2 schedule items equal the synthesis items for the same lineage, and differ after a lineage expiry change', async () => {
+  const now = Date.parse('2026-06-01T00:00:00Z');
+  const synthesis = await readClaimedScheduleEvidence(sql(facts()), worker, claim, 'synthesis', now);
+  const schedule = await readClaimedScheduleEvidence(sql(facts('sorted')), worker, claim, 'challenger', now);
+  assert.deepEqual(schedule.manifest.map(item => canonicalDigest(item)), synthesis.manifest.map(item => canonicalDigest(item)));
+  const moved = facts();
+  moved.files[1]!.rows[0]!.expires_at = '2999-01-01T00:00:00.000Z';
+  const after = await readClaimedScheduleEvidence(sql(moved), worker, claim, 'challenger', now);
+  const entries = new Set(after.manifest.map(item => canonicalDigest(item)));
+  assert.deepEqual(synthesis.manifest.filter(item => !entries.has(canonicalDigest(item))).map(item => item.ref.evidenceId), ['tgp-file-a']);
+});

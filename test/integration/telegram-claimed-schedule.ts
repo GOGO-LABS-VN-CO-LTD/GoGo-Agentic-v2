@@ -54,7 +54,6 @@ export async function telegramClaimedScheduleCase(t: TestContext, db: { admin: C
   };
 
   const first = await attempt(601);
-  const ready = await handedOff(first);
   const scope = scopeKey(first.goal.scope);
   // Turn order (direct input, then files by path) against the critique's evidenceId order: file IDs are digests, so the
   // fixture decides whether they differ; recorded here, forced both ways by the unit test of readClaimedScheduleEvidence.
@@ -67,9 +66,17 @@ export async function telegramClaimedScheduleCase(t: TestContext, db: { admin: C
   const expire = (index: number, at: string) => superuser(`UPDATE v2.documents d SET expires_at = $3::timestamptz FROM v2.artifact_documents l
     WHERE (l.scope_id, l.evidence_id) = ($1, $2) AND (d.scope_id, d.brain_id, d.document_id) = (l.document_scope_id, l.document_brain_id, l.document_id)`,
   [scope, fileDocument(index), at]);
+  // Before synthesis: the candidate's provenance (and the sealed requests' manifest digest) is fixed at handoff from the
+  // lineage it read, so a lineage expiry changed after handoff is a changed source, never the same schedule (52089943790).
   assert.ok(await expire(-1, later) > 0);
   assert.ok(await expire(0, later) > 0);
   assert.ok(await expire(1, earlier) > 0);
+  const ready = await handedOff(first);
+  const fixedAt = new Map([[fileDocument(-1), later], [fileDocument(0), later], [fileDocument(1), earlier]]);
+  for (const item of ready.candidate.plan.planning.provenance) {
+    const at = fixedAt.get(item.ref.evidenceId);
+    if (at) assert.equal(Date.parse(item.freshUntil), Date.parse(at), item.ref.evidenceId);
+  }
 
   // Changed destination: the challenger launcher disabled.
   const launcher = first.claims.providerGrantPolicy.launchers.challenger;

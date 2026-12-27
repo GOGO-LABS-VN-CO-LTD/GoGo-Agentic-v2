@@ -10,8 +10,8 @@
 --   fence and grant set, the direct input's citation authorization (0128 facts, `citation`), and for each file the
 --   attempt's exact `caller_evidence_read` grant on the file's Brain, unexpired, the binding's pinned lineage equal to the
 --   artifact's complete lineage, every lineage document and source at its pinned revision, ACL heads consistent,
---   unexpired and not tombstoned. Returns the facts and ciphertexts the caller decrypts with the snapshot key and
---   digest-checks, or {"denied": code}. No caller-selected subject, Brain or attempt is accepted.
+--   unexpired and not tombstoned. Returns the facts and ciphertexts (unwrapped base64: `encode` breaks lines every 76
+--   characters) the caller decrypts with the snapshot key and digest-checks, or {"denied": code}. No caller-selected subject, Brain or attempt is accepted.
 
 GRANT CREATE ON SCHEMA v2 TO v2_policy;
 
@@ -54,6 +54,10 @@ BEGIN
     IF item = turn->'input' THEN
       direct := v2.telegram_planning_direct_input_facts(a, 'citation');
       IF direct IS NULL THEN RETURN '{"denied":"direct_input"}'::jsonb; END IF;
+      -- The sealed input is the Goal's one input binding now (Brain and exact ref).
+      IF direct#>>'{evidence,brain}' IS DISTINCT FROM item->>'brain' OR direct#>'{evidence,ref}' IS DISTINCT FROM item->'ref' THEN
+        RETURN '{"denied":"direct_input_ref"}'::jsonb;
+      END IF;
       CONTINUE;
     END IF;
     IF NOT (turn->'evidence') @> jsonb_build_array(item) THEN RETURN '{"denied":"refs"}'::jsonb; END IF;
@@ -101,7 +105,7 @@ BEGIN
       WHERE (l.scope_id, l.brain_id, l.evidence_id, l.revision) = (s, b.brain_id, b.evidence_id, b.revision);
     IF total = 0 OR good <> total THEN RETURN '{"denied":"document"}'::jsonb; END IF;
     files := files || jsonb_build_array(jsonb_build_object('evidence', item, 'origin', b.origin, 'rows', lineage_rows,
-      'keyId', art.key_id, 'ciphertext', encode(art.ciphertext, 'base64')));
+      'keyId', art.key_id, 'ciphertext', translate(encode(art.ciphertext, 'base64'), E'\n', '')));
   END LOOP;
   RETURN jsonb_build_object('direct', direct, 'files', files);
 END $$;

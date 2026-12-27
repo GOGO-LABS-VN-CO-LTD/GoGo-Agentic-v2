@@ -168,6 +168,20 @@ ALTER FUNCTION v2.claimed_turn_prompt_binding(text) OWNER TO v2_policy;
 REVOKE ALL ON FUNCTION v2.claimed_turn_prompt_binding(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.claimed_turn_prompt_binding(text) TO v2_planner_adapter;
 
+-- I5 (tgp1b-i5-scope.md): the dispatch compare-and-set holds the recovery gate row shared through commit, taken after
+-- (171,2) and before the route keys, so a policy-change writer (guard_policy_change takes the row FOR UPDATE: a grant-epoch
+-- bump, an ACL or grant write) and the CAS serialize in one order. Owned by v2_recovery, which may lock the row;
+-- executable by v2_policy (the CAS's owner) only. False when the gate is closed.
+CREATE FUNCTION v2.lock_claimed_dispatch_gate() RETURNS boolean
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+  SELECT COALESCE((SELECT g.is_open FROM v2.recovery_gate g WHERE g.singleton FOR SHARE), false)
+$$;
+GRANT CREATE ON SCHEMA v2 TO v2_recovery;
+ALTER FUNCTION v2.lock_claimed_dispatch_gate() OWNER TO v2_recovery;
+REVOKE CREATE ON SCHEMA v2 FROM v2_recovery;
+REVOKE ALL ON FUNCTION v2.lock_claimed_dispatch_gate() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.lock_claimed_dispatch_gate() TO v2_policy;
+
 -- tgp1b-revoke-cas-design.md: the dispatch compare-and-set (0124's body, both entry points) rechecks the live
 -- direct-input authorization before it marks a start dispatched.
 CREATE OR REPLACE FUNCTION v2.claimed_dispatch_cas(target_turn text, lease_key text, want_role text, want_route text) RETURNS jsonb
@@ -190,6 +204,8 @@ BEGIN
   SELECT r.bot_id INTO bot FROM v2.telegram_intake_routes r WHERE r.route_id = a.route_id;
   IF a.attempt_id IS NULL OR bot IS NULL OR a.environment_id::text IS DISTINCT FROM env THEN RETURN NULL; END IF;
   PERFORM pg_advisory_xact_lock_shared(171, 2);
+  -- I5: the gate row shared before the route keys; every liveness read below is a later READ COMMITTED statement.
+  IF v2.lock_claimed_dispatch_gate() IS NOT TRUE THEN RETURN NULL; END IF;
   PERFORM pg_advisory_xact_lock_shared(hashtextextended('telegram-planning-manifest:' || a.environment_id || ':' || a.route_id, 0));
   PERFORM pg_advisory_xact_lock_shared(hashtextextended('telegram-intake-binding:' || bot, 0));
   PERFORM pg_advisory_xact_lock_shared(hashtextextended('telegram-planning-pin:' || a.environment_id, 0));

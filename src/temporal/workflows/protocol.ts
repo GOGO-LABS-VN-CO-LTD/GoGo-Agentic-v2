@@ -1,5 +1,6 @@
 import { goalEdges } from './goal-edges.ts';
 import type { Goal } from '../../contracts/domain.ts';
+import type { ClaimedPlanning } from './claimed-planning.ts';
 
 export type Cursor = { sequence: number; token: string | null };
 export type GoalRef = { goal: string; lineage: string };
@@ -125,6 +126,8 @@ export type Snapshot = {
   reconciliationPending?: boolean;
   stallPending?: boolean;
   recovery?: Recovery;
+  // TGP-P1b slice 4: a claimed planning attempt's step state and park (claimed-planning.ts).
+  claimedPlanning?: ClaimedPlanning;
   pending: Pending | null;
   wake: number;
 };

@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { TestContext } from 'node:test';
+import { z } from 'zod';
+import { launchFailure } from '../../src/contracts/cli-diagnostics.ts';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
+import type { TenantContext } from '../../src/contracts/identity.ts';
+import { PRE_TURN_AUTH_EXIT } from '../../src/launcher/pins.ts';
+import type { DenialJournal } from '../../src/persistence/journal.ts';
+import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import type { CliSpawn } from '../../src/persistence/telegram-planning-trusted.ts';
+import { claimedPublishCommand } from '../../src/reasoning/claimed-critique.ts';
+import { claimedMayProceed, recordClaimedCritique } from '../../src/temporal/workflows/claimed-planning.ts';
+import { claimedCritiqueReplySchema } from '../../src/temporal/workflows/schema.ts';
+import type { ClaimedPlanning } from '../../src/temporal/workflows/claimed-planning.ts';
+import type { ClaimedAttempt } from './fixtures/claimed-attempt.ts';
+import { claimedCriticHarness } from './fixtures/claimed-attempt.ts';
+import { fixtureBroker } from './pg-fixture.ts';
+import { handedOff, twoGoalLane } from './telegram-claimed-races.ts';
+
+const signal = new AbortController().signal;
+type ParkDb = { admin: ConnectionPool; app: ConnectionPool; attester: ConnectionPool; journal: DenialJournal; owner: TenantContext };
+
+// The critic exits on a pre-turn authentication refusal: a terminal receipt that reported nothing (unavailable).
+const unavailableRun: CliSpawn = () => Promise.resolve({ receipt: { servedSource: null, served: null, providerRequestId: null,
+  raw: { source: 'unavailable' as const, reason: 'not_reported' as const }, preTurnRefusal: 'auth' as const,
+  failure: launchFailure(PRE_TURN_AUTH_EXIT, '', 'auth') }, output: null });
+// The critic exits with nothing the supervisor accepts: the start's outcome is not known (no receipt, no settlement).
+const unreportedRun: CliSpawn = () => Promise.resolve(JSON.parse('{"receipt":{},"output":null}') as Awaited<ReturnType<CliSpawn>>);
+
+// TGP-P1b slice 4 (#574, tgp1b-i6c2-schedule.md §2) on real roles, two separate cases on one lane: Goal 601's first critic
+// is unavailable, Goal 602's first critic exits unreported (outcome unknown). Each parks with its own code, the slot and
+// the request digest (the durable Temporal state's record); the attester's committed schedule stays; zero deferred and
+// zero verdict entries; the next slot never starts; the publish binding parks. A restart (a new composition) and a
+// duplicate wake (two more re-runs) answer the same park, start no second CLI session, and leave the rows as they were.
+// NOT here: the Goal workflow scheduling the activity under `patched('telegram-claimed-planning-v1')` (I6c-3).
+export async function telegramClaimedParkCases(t: TestContext, db: ParkDb) {
+  const { attempt } = await twoGoalLane(db, 'pg-tgp-park');
+  await parkCase(t, db, await attempt(601), unavailableRun, 'claimed_critic_unavailable');
+  await parkCase(t, db, await attempt(602), unreportedRun, 'claimed_planning_reconciliation_required');
+}
+
+async function parkCase(t: TestContext, db: ParkDb, claimed: ClaimedAttempt, run: CliSpawn, code: string) {
+  const ready = await handedOff(claimed);
+  const directory = mkdtempSync(join(tmpdir(), 'tgp-park-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { compose, sessions } = await claimedCriticHarness(claimed, { turns: ready.turns, facts: ready.facts, directory,
+    attestor: fixtureBroker(db.attester, db.journal, true), run });
+  const scope = scopeKey(claimed.goal.scope);
+  const [firstRequest] = ready.requests;
+  const [firstDigest] = ready.requestDigests;
+  assert.ok(firstRequest && firstDigest && ready.requests.length > 1, code);
+  const rows = async () => z.object({ schedules: z.int(), verdicts: z.int(), deferred: z.int(), sessions: z.int(), turns: z.int() })
+    .parse((await withConnection(db.admin, sql => sql.query(`SELECT
+      (SELECT count(*)::int FROM v2.plan_critique_entries WHERE scope_id = $1 AND goal_id = $2 AND body->>'kind' = 'schedule') AS schedules,
+      (SELECT count(*)::int FROM v2.plan_critique_entries WHERE scope_id = $1 AND goal_id = $2 AND body->>'kind' = 'verdict') AS verdicts,
+      (SELECT count(*)::int FROM v2.plan_critique_entries WHERE scope_id = $1 AND goal_id = $2 AND body->>'kind' = 'deferred') AS deferred,
+      (SELECT count(*)::int FROM v2.telegram_planning_cli_sessions c JOIN v2.telegram_planning_turns u USING (scope_id, turn_id)
+        WHERE c.scope_id = $1 AND u.attempt_id = $3) AS sessions,
+      (SELECT count(*)::int FROM v2.telegram_planning_turns WHERE scope_id = $1 AND attempt_id = $3 AND slot LIKE 'critique-%') AS turns`,
+    [scope, claimed.goal.goalId, claimed.claimRef.attemptId]))).rows[0]);
+  const review = () => compose(ready.requestDigests, ready.challenger).critic.review(claimed.worker, ready.candidate, ready.critique, signal);
+  const expected = { kind: 'parked', code, slot: firstRequest.slot, requestDigest: firstDigest };
+
+  const first = await review();
+  assert.deepEqual(first, expected, JSON.stringify(first));
+  assert.equal(canonicalDigest(firstRequest), firstDigest);
+  const parkedRows = await rows();
+  // One schedule (committed before the first dispatch), no verdict, nothing deferred, one CLI session of the first slot.
+  assert.deepEqual(parkedRows, { schedules: 1, verdicts: 0, deferred: 0, sessions: 1, turns: 1 }, code);
+  assert.equal(sessions.length, 1, code);
+  // The durable Temporal state records the park; nothing proceeds.
+  const state = recordClaimedCritique({ attemptId: claimed.claimRef.attemptId, park: null }, claimedCritiqueReplySchema.parse(first));
+  assert.deepEqual(state, { attemptId: claimed.claimRef.attemptId, park: { code, slot: firstRequest.slot, requestDigest: firstDigest } });
+  assert.equal(claimedMayProceed(state), false);
+
+  // Restart (a new composition) and a duplicate wake: the same park, no second session, the rows unchanged.
+  let durable: ClaimedPlanning = state;
+  for (let wake = 0; wake < 3; wake++) {
+    const again = await review();
+    assert.deepEqual(again, expected, `${code} wake ${wake}: ${JSON.stringify(again)}`);
+    durable = recordClaimedCritique(durable, claimedCritiqueReplySchema.parse(again));
+  }
+  assert.equal(durable, state);
+  assert.deepEqual(await rows(), parkedRows, code);
+  assert.equal(sessions.length, 1, code);
+  // The publish binding parks: the critique is not attested.
+  const { command, requestHash } = claimedPublishCommand(claimed.claimRef, ready.candidate);
+  assert.deepEqual(await ready.turns.bindPublish(claimed.claimRef, { commandId: command.commandId, requestHash,
+    expectedRevision: command.expectedRevision }), { kind: 'parked', code: 'critique_unattested' }, code);
+}

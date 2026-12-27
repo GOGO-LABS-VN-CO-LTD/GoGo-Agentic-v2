@@ -1262,6 +1262,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
     await telegramCritiqueAttesterCase(suite, { admin: db.admin, app: db.app, attester: db.attester, g5Worker, journal: caseJournal,
       owner: contexts.gogo });
+    // TGP-P1b slice 4 (tgp1b-i6c2-schedule.md §2): an unavailable and an unreported critic park durably, on their own lane.
+    const park = await telegramDatabase(suite, 'v2_telegram_i6_park');
+    const { telegramClaimedParkCases } = await import('./telegram-claimed-park.ts');
+    await telegramClaimedParkCases(suite, { admin: park.db.admin, app: park.db.app, attester: park.db.attester, journal: park.caseJournal,
+      owner: contexts.gogo });
   });
 
   // TGP-P1b I6c-1 claimed evidence factory (#574, tgp1b-i6c-design.md §2): the worker's production composition.

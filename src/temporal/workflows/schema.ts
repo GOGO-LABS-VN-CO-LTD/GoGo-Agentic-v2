@@ -3,6 +3,7 @@ import { ApplicationFailure, patched } from '@temporalio/workflow';
 import { GoalStateSchema } from '../../contracts/domain.ts';
 import { digest, id, revision } from '../../contracts/scope.ts';
 import { blockReasons } from './protocol.ts';
+import type { ClaimedCritiqueReply, ClaimedPark, ClaimedPlanning } from './claimed-planning.ts';
 import type { ControlActivities, GoalRef, Incident, Operation, ReasoningActivities, Recovery, RecoveryActivities, Snapshot } from './protocol.ts';
 
 export const cursorSchema = z.strictObject({ sequence: revision, token: digest.nullable() }).refine(
@@ -98,6 +99,18 @@ function recoveryMatchesSnapshot({ goal, lineage, recovery }: Snapshot): boolean
   return refs.every(ref => !ref || (ref.goal === goal && ref.lineage === lineage));
 }
 
+// TGP-P1b slice 4 (claimed-planning.ts): the claimed planning attempt's state carried in the snapshot, and the worker's
+// critique activity reply (status, IDs and digests only: a review or receipt field is rejected).
+const claimedCode = z.string().regex(/^[a-z][a-z0-9_]{0,127}$/u);
+const claimedSlot = z.string().min(1).max(64);
+export const claimedParkSchema = z.strictObject({ code: claimedCode, slot: claimedSlot, requestDigest: digest }) satisfies z.ZodType<ClaimedPark>;
+export const claimedPlanningSchema = z.strictObject({ attemptId: id, park: claimedParkSchema.nullable() }) satisfies z.ZodType<ClaimedPlanning>;
+export const claimedCritiqueReplySchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('reviewed') }),
+  z.strictObject({ kind: z.literal('parked'), code: claimedCode, slot: claimedSlot, requestDigest: digest }),
+  z.strictObject({ kind: z.literal('invalid_input'), code: claimedCode }),
+]) satisfies z.ZodType<ClaimedCritiqueReply>;
+
 const reasoningQueueSchema = z.string().min(1);
 // Older runs omit the recovery driver state and newer bookkeeping fields.
 export const snapshotSchema = z.strictObject({
@@ -110,7 +123,7 @@ export const snapshotSchema = z.strictObject({
   blockWriteFailure: BlockReasonSchema.exactOptional(), recoveryThrough: revision.exactOptional(),
   reasoningRetry: z.strictObject({ failures: revision, retryAt: revision, reason: BlockReasonSchema.exactOptional() }).exactOptional(),
   reconciliationPending: z.boolean().exactOptional(), stallPending: z.boolean().exactOptional(), recovery: recoverySchema.exactOptional(),
-  pending: pendingSchema.nullable(), wake: revision,
+  claimedPlanning: claimedPlanningSchema.exactOptional(), pending: pendingSchema.nullable(), wake: revision,
 }).refine(recoveryMatchesSnapshot, { path: ['recovery'], message: 'invalid_recovery_goal_ref' }) satisfies z.ZodType<Snapshot>;
 
 export const goalStartSchema = z.object({

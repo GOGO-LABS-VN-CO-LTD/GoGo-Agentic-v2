@@ -29,7 +29,7 @@ import type { ContextCollector } from '../../../src/context/collection.ts';
 import { productionCriticRoute } from '../../../src/entry/production-planning.ts';
 import type { CommandAuthority } from '../../../src/persistence/commands.ts';
 import { ClaimedCliDispatch } from '../../../src/persistence/telegram-planning-trusted.ts';
-import type { ClaimedDispatchOutcome } from '../../../src/persistence/telegram-planning-trusted.ts';
+import type { ClaimedDispatchOutcome, CliSpawn } from '../../../src/persistence/telegram-planning-trusted.ts';
 import { buildClaimedTurn, criticSlot } from '../../../src/persistence/telegram-planning-turns.ts';
 import type { TelegramPlanningTurns } from '../../../src/persistence/telegram-planning-turns.ts';
 import { deny } from '../../../src/contracts/scope.ts';
@@ -144,11 +144,13 @@ export async function assembleClaimedAttempt(attempt: ClaimedAttempt, store: Pic
 // broker, which must be the attester login: v2_app + v2_critique_writer) writes the schedule and every verdict. `compose`
 // builds a fresh worker composition each call (a restart); `critic.review` rebuilds the requests from the worker's
 // challenger export and refuses any that are not the sealed digests.
-export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, facts, directory, attestor, afterDerive }: {
+export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, facts, directory, attestor, afterDerive, run }: {
   turns: TelegramPlanningTurns; facts: NonNullable<Awaited<ReturnType<TelegramPlanningTurns['facts']>>>; directory: string;
   attestor: ConstructorParameters<typeof PostgresCritiqueLedger>[1];
   // The attester's test seam between its derivation and the recheck (claimed-attester.ts).
-  afterDerive?: () => Promise<void> }) {
+  afterDerive?: () => Promise<void>;
+  // The CLI session's exit in place of the clear reply (a case's unavailable or unreported critic).
+  run?: CliSpawn }) {
   const { admin, workerBroker, worker, binding, claims, receipt } = attempt;
   const { planning, policy } = claimedAttemptPorts(attempt);
   const criticTurn = (requestDigest: string) => buildClaimedTurn({ receipt, claims, facts, slot: criticSlot(requestDigest), requestDigest,
@@ -162,8 +164,10 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
   const opener = testCritiqueObservationOpener(ring, binding.environmentId, claims.scope);
   // The critic's reply: one clear review per asked discipline, citing the first exported item (its own bytes are the
   // canary a journal check looks for: CritiqueReply has no free-text field).
-  const spawn = ({ sessionId, prompt }: { sessionId: string; prompt: string }) => {
+  const spawn: CliSpawn = input => {
+    const { sessionId, prompt } = input;
     sessions.push(sessionId);
+    if (run) return run(input);
     const asked = Prompt.parse(JSON.parse(prompt));
     return Promise.resolve({ receipt: { raw: { source: 'claude_result' as const, eventId: sessionId, usage: { input_tokens: 4, output_tokens: 2 } },
       served, servedSource: 'provider_reported' as const, providerRequestId: null, completedTurn: true as const },

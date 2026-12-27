@@ -71,7 +71,7 @@ export function claimedCritiqueDispatch(ports: ClaimedCriticPorts): ClaimedCriti
       if (turn.attemptId !== attemptId) return deny('claimed_critique_binding');
       let settled: ClaimedCriticOutcome | undefined;
       try {
-        settled = await ports.settle(turn, signal);
+        settled = await ports.critique(turn, '', signal);
       } catch (error) {
         if (unconfirmed(error)) return { kind: 'unconfirmed' };
         throw error;

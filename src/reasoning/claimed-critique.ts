@@ -180,7 +180,6 @@ export class ClaimedCritic {
   // a park whose slot and request digest are not one of the attempt's sealed requests, is refused before any read.
   async readback(context: TenantContext, attemptId: string, requests: readonly CritiqueRequest[], park: ClaimedSlotPark,
     signal: AbortSignal) {
-    if (park.stage !== 'critic' || park.code !== 'claimed_planning_reconciliation_required') return deny('claimed_readback_park');
     const request = requests.find(item => item.slot === park.slot && canonicalDigest(item) === park.requestDigest)
       ?? deny('claimed_readback_request');
     const { slot, requestDigest } = park;

@@ -40,10 +40,18 @@ case "$1 $2" in
     printf '%s\\n' 'F05 entrypoints: pristine ok' 'F05 entrypoints: patched ok' 'F05 entrypoints: imports ok' \\
       'F05 routes: ok' 'F05 recorder: correlation ok' 'F05 gate: E evidence and bearer binding ok' ;;
   'compose '*)
-    if [[ " $* " == *' down '* && \${F05_STUB_DOWN_FAIL:-} == 1 ]]; then echo 'Error: network in use' >&2; exit 1; fi ;;
+    if [[ " $* " == *' down '* && \${F05_STUB_DOWN_FAIL:-} == 1 ]]; then echo 'Error: network in use' >&2; exit 1; fi
+    if [[ -n \${F05_STUB_SERVICE_LOGS:-} ]]; then
+      if [[ " $* " == *' ps --all --quiet '* ]]; then echo "cid-\${!#}"
+      elif [[ " $* " == *' ps --all '* ]]; then printf '%s\\n' 'cognee-gate state=exited status=Exited (137) ports=' 'front state=running status=Up ports=127.0.0.1:40000->8443/tcp'
+      elif [[ " $* " == *' logs '* ]]; then cat "$F05_STUB_SERVICE_LOGS"; fi
+    fi ;;
   *)
     case "$1" in
       pull) ref=\${!#}; printf '%s\\n' "$ref" >> "$F05_STUB_LOCAL" ;;
+      info) echo 'ncpu=2 mem_total=6000000000 rootless=name=rootless' ;;
+      inspect) printf '%s status=exited exit=137 oom_killed=true\\n' "\${!#}" ;;
+      stats) printf '%s cpu=0.00%% mem=5.9GiB / 6GiB mem_pct=98.50%% pids=40\\n' "\${!#}" ;;
       *) exit 9 ;;
     esac ;;
 esac
@@ -303,4 +311,49 @@ void test('#580 run keeps the build directory and run root outside the checkout'
 void test('#580 the F-05 Dockerfile names no remote frontend', () => {
   const dockerfile = readFileSync(join(root, 'deploy/cognee/f05/Dockerfile'), 'utf8');
   assert.doesNotMatch(dockerfile, /^\s*#\s*syntax\s*=/im);
+});
+
+void test('#576 diagnose prints service state and log tails, redacted, prefixed and bounded, on the pinned project', t => {
+  const { work, oracleWith, runDir } = fixture(t);
+  const run = runDir();
+  writeFileSync(join(run, 'ports.env'), '');
+  const logs = join(work, 'services.txt');
+  const secretLines = ['gate | password admin-secret in a DSN', 'gate | jwt-secret leaked', 'gate | dsn gate-secret',
+    'gate | Authorization: Bearer abc.def-ghi', 'gate | token eyJhbGciOi.eyJzdWIi.c2lnbmF0dXJl',
+    'gate | \u001b[31mcolour\u001b[0m ' + 'y'.repeat(1000)];
+  writeFileSync(logs, [...secretLines, ...Array.from({ length: 500 }, (_, i) => `gate | line ${i}`)].join('\n') + '\n');
+  const result = oracleWith({ F05_STUB_SERVICE_LOGS: logs }, 'diagnose', run);
+  assert.equal(result.status, 0, result.output);
+  const lines = result.output.split('\n').filter(Boolean);
+  assert.ok(lines.every(line => line.startsWith('F05 diag: ')), result.output);
+  assert.ok(lines.length <= 160, String(lines.length));
+  assert.ok(lines.every(line => line.length <= 'F05 diag: '.length + 300));
+  for (const secret of ['admin-secret', 'jwt-secret', 'gate-secret', 'abc.def-ghi', 'eyJhbGciOi', '\u001b']) {
+    assert.ok(!result.output.includes(secret), secret);
+  }
+  assert.match(result.output, /<redacted>/);
+  assert.match(result.output, /Bearer <redacted>/);
+  assert.match(result.output, /<jwt-redacted>/);
+  assert.match(result.output, /^F05 diag: ncpu=2 mem_total=6000000000 /m);
+  assert.match(result.output, /^F05 diag: cognee-gate state=exited status=Exited \(137\) ports=$/m);
+  assert.match(result.output, /^F05 diag: cid-cognee-gate status=exited exit=137 oom_killed=true$/m);
+  assert.match(result.output, /^F05 diag: cid-cognee-gate cpu=0\.00% mem=5\.9GiB \/ 6GiB mem_pct=98\.50% pids=40$/m);
+  assert.ok(result.calls.includes('docker stats --no-stream --format cognee-gate cpu={{.CPUPerc}} mem={{.MemUsage}} mem_pct={{.MemPerc}} pids={{.PIDs}} cid-cognee-gate'),
+    result.calls.join('\n'));
+  const compose = result.calls.filter(call => call.startsWith('docker compose '));
+  assert.ok(compose.length > 0 && compose.every(call => call.startsWith(`docker compose --project-name ${project} `)), compose.join('\n'));
+  assert.ok(compose.some(call => call.endsWith(' logs --no-color --timestamps --tail 100 cognee-gate')));
+  assert.ok(compose.some(call => call.endsWith(' logs --no-color --timestamps --tail 20 front')));
+  assert.ok(!result.calls.some(call => / (pull|up|down|rm|kill|stop|restart)( |$)/.test(call.replace(/^docker compose --project-name \S+ /, ''))),
+    result.calls.join('\n'));
+});
+
+void test('#576 diagnose is best effort: a failing engine still exits 0 with what it saw', t => {
+  const { oracleWith, runDir } = fixture(t);
+  const run = runDir();
+  writeFileSync(join(run, 'ports.env'), '');
+  const result = oracleWith({}, 'diagnose', run);
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /^F05 diag: --- compose ps --all ---$/m);
+  assert.match(result.output, /^F05 diag: cognee-gate: no container$/m);
 });

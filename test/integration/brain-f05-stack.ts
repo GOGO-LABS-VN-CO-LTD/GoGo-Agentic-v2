@@ -3,10 +3,13 @@
 // listener (separate CA), and the registration export that turns Cognee's persisted chunks into D2 registration
 // overrides. Nothing here talks to the gate listener's search route; the oracle does that through the real chain.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { randomBytes, X509Certificate } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { request } from 'node:https';
+import { connect } from 'node:net';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { sha256 } from '../../src/contracts/digests.ts';
 import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
@@ -107,14 +110,72 @@ function json(response: F05Response, label: string): Record<string, unknown> {
 
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-/** The gate image has no healthcheck: poll the admin listener (never the front, whose attempts log is evidence). */
-export async function waitF05Ready(stack: F05Stack, timeoutMs = 300_000) {
-  const deadline = Date.now() + timeoutMs;
+const oracleScript = fileURLToPath(new URL('../../deploy/cognee/f05/run-oracle.sh', import.meta.url));
+const maxDiagnostics = 48 * 1024;
+/** One line, printable, bounded: an error code and message, never a stack or argument list. */
+function describeError(error: unknown) {
+  const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined;
+  const name = error instanceof Error ? error.name : typeof error;
+  const message = error instanceof Error ? error.message : String(error);
+  return `${code ?? name}: ${message}`.replace(/[\p{Cc}\p{Cf}]+/gu, ' ').slice(0, 300);
+}
+
+/** Whether anything accepts a TCP connection on a loopback port (the compose PostgreSQL publish, for comparison). */
+export function probeLoopback(port: number, timeoutMs = 3_000): Promise<string> {
+  return new Promise(resolve => {
+    const socket = connect({ host: '127.0.0.1', port });
+    const done = (result: string) => { socket.destroy(); resolve(result); };
+    socket.setTimeout(timeoutMs, () => done('timeout'));
+    socket.once('connect', () => done('open'));
+    socket.once('error', error => done(describeError(error)));
+  });
+}
+
+/** `run-oracle.sh diagnose`: service state, exit facts and log tails, redacted and bounded by the script. */
+export function f05Diagnose(stack: F05Stack): string {
+  const result = spawnSync('bash', [oracleScript, 'diagnose', stack.runDir], {
+    encoding: 'utf8', timeout: 60_000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: process.env,
+  });
+  if (result.error) return `F05 diag: diagnose did not run (${describeError(result.error)})`;
+  const lines = result.stdout.split('\n').filter(line => line.startsWith('F05 diag: '));
+  if (result.status !== 0) lines.push(`F05 diag: diagnose exit ${result.status}`);
+  return lines.join('\n');
+}
+
+/**
+ * The gate image has no healthcheck: poll the admin listener (never the front, whose attempts log is evidence).
+ * On timeout the failure carries the last client error, a loopback probe of the PostgreSQL publish and the stack's
+ * own state (#576: the offline guest relays only the TAP stream, so stderr log dumps never reach the run log).
+ */
+export async function waitF05Ready(stack: F05Stack, timeoutMs = 300_000, diagnose: (stack: F05Stack) => string = f05Diagnose) {
+  const started = Date.now();
+  const deadline = started + timeoutMs;
+  // Outcome per attempt (HTTP status or error code): whether the listener ever changed behaviour while starting.
+  const outcomes = new Map<string, number>();
+  let attempts = 0;
   for (;;) {
+    attempts += 1;
+    let lastError = 'none';
     const status = await f05Call(stack, stack.adminOrigin, '/openapi.json', { client: stack.operator,
-      signal: AbortSignal.timeout(10_000) }).then(response => response.status, () => 0);
+      signal: AbortSignal.timeout(10_000) }).then(response => response.status, (error: unknown) => {
+      lastError = describeError(error);
+      return 0;
+    });
+    const outcome = status === 0 ? lastError.slice(0, lastError.indexOf(':')) : `http-${status}`;
+    outcomes.set(outcome, (outcomes.get(outcome) ?? 0) + 1);
     if (status === 200) return;
-    if (Date.now() >= deadline) throw new Error(`f05: gate not ready (last status ${status})`);
+    if (Date.now() >= deadline) {
+      const pg = await probeLoopback(stack.pgPort);
+      let report: string;
+      try { report = diagnose(stack); } catch (error) { report = `F05 diag: diagnose failed (${describeError(error)})`; }
+      throw new Error([
+        `f05: gate not ready (last status ${status})`,
+        `f05: waited_ms=${Date.now() - started} attempts=${attempts} last_error=${lastError}`,
+        `f05: outcomes ${[...outcomes].map(([key, count]) => `${key}=${count}`).join(' ').slice(0, 300)}`,
+        `f05: admin=${stack.adminOrigin} pg_port_probe=${pg}`,
+        report.slice(0, maxDiagnostics),
+      ].join('\n'));
+    }
     await pause(2_000);
   }
 }

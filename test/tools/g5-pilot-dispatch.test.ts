@@ -38,7 +38,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
 import { pilotBudgetDigest } from '../../src/reasoning/routes.ts';
-import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { PlanVersionSchema } from '../../src/contracts/domain.ts';
 import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import { pilotProofArgv } from '../../src/entry/g5-pilot-planning.ts';
@@ -307,6 +307,38 @@ void test('#379 claim and export resume the same approval with signed successor 
   await assert.rejects(pilot.claim(), blocked('approve/owner-review'));
   pilot.revoke(repo.grantId);
   await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
+});
+
+void test('#587 resume-probe classifies the checkpoint tuple read-only and reports the committed receipt', async t => {
+  const pilot = fixture(t, 'ordered');
+  seedEmptyPublishLedger(attempt.ledgerPath);
+  t.after(() => rmSync(attempt.ledgerPath, { force: true }));
+  await pilot.claim();
+  pilot.expireClaim();
+  const checkpoint = pilot.persistResumeCheckpoint();
+  // The fixture's renewal tips expired at 2026-01-02 by the wall clock the fake database returns. Its claim-grant SQL
+  // (covered_approval_grant, controlGrantCurrent) is faked as allowed, so resume-claim below still claims; on PostgreSQL
+  // both read the same database clock.
+  const temporal = t.mock.method(Connection.prototype, 'ensureConnected', () => assert.fail('the probe touched Temporal'));
+  const ready = await pilot.probeResume(checkpoint);
+  assert.equal(temporal.mock.callCount(), 0);
+  temporal.mock.restore();
+  assert.equal(JSON.stringify(ready), canonicalize(1, ready), 'printed record is canonical JSON with sorted keys');
+  assert.partialDeepStrictEqual(ready, { probe: 'resume-classification', status: 'needs_renew', checkpoint: 'exact',
+    reasons: ['renewal_expired:approval', 'renewal_expired:agent', 'renewal_expired:repository'],
+    renewalSteps: 0, successor: null, checkpointDigest: checkpoint, expectedGeneration: 0, commandId: 'resume-command',
+    predecessorRequestId: 'pilot-dispatch-attempt' });
+  assert.ok(pilot.transactionRequests().length > 0);
+  assert.ok(pilot.transactionRequests().every(request => z.object({ readOnly: z.literal(true) }).safeParse(request).success),
+    JSON.stringify(pilot.transactionRequests()));
+  const mutation = /\b(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE)\b|FOR (?:UPDATE|SHARE|NO KEY|KEY)|lock_open_gate|advisory_lock|reassign_scheduler_claim/iu;
+  assert.deepEqual(pilot.sqlLog().filter(statement => mutation.test(statement)), []);
+  const resumed = z.object({ requestId: z.string() }).parse(await pilot.resume(checkpoint));
+  assert.partialDeepStrictEqual(await pilot.probeResume(checkpoint), { status: 'committed',
+    successor: { requestId: resumed.requestId, commandId: 'resume-command' } });
+  assert.partialDeepStrictEqual(await pilot.probeResume(checkpoint, 'resume-other'), { status: 'drift', reasons: ['receipt_binding'] });
+  await assert.rejects(pilot.attemptFor('pilot-dispatch-attempt', 'resume-claim', checkpoint, '0', 'resume-other'),
+    { message: 'command_id_conflict' });
 });
 
 void test('#382 pilot dispatch resumes an expired claim from a checkpoint', async t => {

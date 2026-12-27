@@ -1421,6 +1421,13 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     await assert.rejects(cli('export', ...args), /BLOCKED attempt_live_grants/u);
     await assert.rejects(claim(), /BLOCKED approve\/owner-review/u);
     if (expiredCheckpoint) await assert.rejects(resume(expiredCheckpoint, 'resume-without-approval'), /BLOCKED approve\/owner-review/u);
+    if (expiredCheckpoint) {
+      // #587: the read-only classification of the CP2 tuple while all three grants are expired.
+      const expired = z.object({ status: z.string(), reasons: z.array(z.string()), checkpoint: z.string() }).parse(await cli('resume-probe',
+        ...args, expiredCheckpoint.digest, String(expiredCheckpoint.projection.expectedGeneration), 'resume-a'));
+      assert.deepEqual({ ...expired, reasons: expired.reasons.toSorted() }, { status: 'needs_renew', checkpoint: 'exact',
+        reasons: ['renewal_expired:agent', 'renewal_expired:approval', 'renewal_expired:repository'] });
+    }
     assert.deepEqual(await snapshot(), before);
     const draft = async (kind: 'approval' | 'agent' | 'repository', edge = '') => {
       // Strict on purpose: the Owner signer accepts exactly this draft shape from the CLI.
@@ -1493,9 +1500,16 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
           WHERE (scope_id,goal_id)=($1,$2)`, keys)).rows[0];
         return head?.ready === true;
       }, 25);
-      const saved = await checkpoint();
+      // #587: resume the CP2 tuple written before the grants expired. Only the three renewals moved the head since; no
+      // new checkpoint is taken (a newer one would retire this tuple).
+      assert.ok(expiredCheckpoint);
+      const saved = expiredCheckpoint;
       assert.deepEqual(saved.manifest, { logicalRunId: identity.logicalRunId, requestRevision: 1,
         planDigest: prepared.planDigest, approvalId, claimRequestId: requestId });
+      const probe = async (command: string) => z.object({ probe: z.literal('resume-classification'), status: z.string(),
+        reasons: z.array(z.string()), checkpoint: z.string().nullable(), renewalSteps: z.number() }).passthrough().parse(
+        await cli('resume-probe', ...args, saved.digest, String(saved.projection.expectedGeneration), command));
+      assert.partialDeepStrictEqual(await probe('resume-a'), { status: 'ready', reasons: [], checkpoint: 'renewed', renewalSteps: 3 });
       const verify = async (result: unknown) => {
         const parsed = admittedSuccessorSchema.parse(result);
         assert.notEqual(parsed.requestId, requestId);
@@ -1550,7 +1564,11 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
         received = await handover(result);
       }
       const successor = await verify(result);
-      assert.deepEqual(await resume(saved, 'replay-resume'), successor);
+      // A lost ACK replays only the same tuple; another command ID is refused without a claim.
+      assert.deepEqual(await resume(saved, successor.commandId), successor);
+      await assert.rejects(resume(saved, 'replay-resume'), /BLOCKED command_id_conflict/u);
+      assert.partialDeepStrictEqual(await probe(successor.commandId), { status: 'committed',
+        successor: { requestId: successor.requestId, commandId: successor.commandId } });
       assert.deepEqual(await cli('resume-claim', ...args, saved.digest,
         String(saved.projection.expectedGeneration + 1), 'stale-resume-generation'), { status: 'stale_checkpoint' });
       assert.deepEqual(await cli('status', ...successorArgs(successor.requestId)), received);
@@ -1560,7 +1578,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       assert.deepEqual(after.modelCalls, before.modelCalls);
       assert.deepEqual(after.binding, [{ ...before.binding[0], execution_bindings: 2 }]);
       await cli('revoke', path.goalId, prepared.repositoryId);
-      assert.deepEqual(await resume(saved, 'replay-resume'), { ...successor, admitted: false });
+      assert.deepEqual(await resume(saved, successor.commandId), { ...successor, admitted: false });
       await assert.rejects(cli('export', ...successorArgs(successor.requestId)), /BLOCKED attempt_live_grants/u);
       assert.deepEqual(await cli('status', ...successorArgs(successor.requestId)), received);
       if (mode === 'claim-successor') {

@@ -546,7 +546,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const journal = new FileDenialJournal(root, 'unused', Buffer.alloc(32));
   t.mock.method(journal, 'head', () => Promise.resolve(head));
   const transactions = new ConnectionBroker(pool, { head: () => Promise.resolve(head) });
-  t.mock.method(transactions, 'run', async (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) => {
+  const transactionRequests: unknown[] = [];
+  t.mock.method(transactions, 'run', async (_context: unknown, request: unknown, work: (sql: Sql) => Promise<unknown>) => {
+    transactionRequests.push(request);
     const prior = saved;
     try {
       const result = await work(sql);
@@ -861,6 +863,13 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     claim: (requestId = 'pilot-dispatch-attempt') =>
       runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch), requestId]),
     resume: (checkpointDigest: string) => attemptFor('pilot-dispatch-attempt', 'resume-claim', checkpointDigest, '0', 'resume-command'),
+    // #587: the read-only resume classification, same arguments as resume-claim. Records the worker's broker requests.
+    probeResume(checkpointDigest: string, commandId = 'resume-command') {
+      sqlLog.length = 0;
+      transactionRequests.length = 0;
+      return attemptFor('pilot-dispatch-attempt', 'resume-probe', checkpointDigest, '0', commandId);
+    },
+    transactionRequests: () => [...transactionRequests],
     persistResumeCheckpoint: () => (committedCheckpoint = checkpoint()).digest,
     async initializeJournal() {
       const directory = mkdtempSync(join(root, 'journal-'));

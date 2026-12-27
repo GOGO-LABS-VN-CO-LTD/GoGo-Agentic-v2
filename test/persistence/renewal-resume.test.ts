@@ -12,7 +12,7 @@ import { scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../../src/persistence/postgres.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
 import type { ResumeClaim } from '../../src/scheduler/claim.ts';
-import { project } from '../../src/temporal/wire.ts';
+import { project, stepSchema } from '../../src/temporal/wire.ts';
 import { end, epoch, gogo, grant, hash, now, owner, planAuthority, start, task, taskPath, worker } from '../contracts/fixtures.ts';
 
 type Row = Record<string, unknown>;
@@ -40,6 +40,10 @@ const worktreeContext = createTrustedAdapter(() => ({ version: 1, channel: 'work
   selectedPrincipal: { version: 1, subject: worker, scope: gogo, role: 'service' }, boundScope: gogo, scopeEpoch: epoch,
   sessionId: 'worker-session' }))(null);
 const token = (sequence: number) => canonicalDigest({ token: sequence });
+// GoalOrder.commit's token: the digest of the whole projected step, chained to the previous token.
+const writerToken = (sequence: number, previous: string | null, pending: ReturnType<typeof project>) => canonicalDigest(
+  stepSchema.parse({ ref: { goal: workflowKey(env, goalPath), lineage }, before: { sequence: sequence - 1, token: previous }, pending,
+    phase: 'executing', wait: null, admission: false }));
 const sources = { goal_heads: ['goal_id'], plan_versions: ['plan_id'], approvals: ['approval_id'], scheduler_claims: ['request_id'],
   request_bindings: ['request_namespace', 'request_id'], request_revisions: ['request_namespace', 'request_id', 'request_revision'] } as const;
 
@@ -108,9 +112,10 @@ function model() {
         predecessor_epoch: predecessor.revokeEpoch, successor_id: successor.grantId, successor_revision: successor.revision,
         successor_epoch: successor.revokeEpoch, renewal_policy: hash, renewal_proof: proof });
       // The workflow projects the renewal event: it moves only workflow_sequence and workflow_token.
-      m.steps.set(sequence, { sequence, lineage, token: token(sequence), fingerprint: project(event, null).fingerprint,
+      const stepToken = writerToken(sequence, String(m.steps.get(sequence - 1)!.token), project(event, null));
+      m.steps.set(sequence, { sequence, lineage, token: stepToken, fingerprint: project(event, null).fingerprint,
         phase: 'executing', wait: null, approval_requested: false });
-      Object.assign(m.head, { revision: Number(m.head.revision) + 1, sequence, workflow_sequence: sequence, workflow_token: token(sequence) });
+      Object.assign(m.head, { revision: Number(m.head.revision) + 1, sequence, workflow_sequence: sequence, workflow_token: stepToken });
       m.current[0]!.row = { ...m.head };
       m.tipOf.set(kind, successor);
       m.tips.set(roots[kind].grantId, tipGrant(kind, successor, end));
@@ -127,10 +132,12 @@ function model() {
         inbox_body: event, renewal_environment: null, renewal_goal: null, renewal_plan: null, renewal_approval: null,
         predecessor_id: null, predecessor_revision: null, predecessor_epoch: null, successor_id: null, successor_revision: null,
         successor_epoch: null, renewal_policy: null, renewal_proof: null });
-      m.steps.set(sequence, { sequence, lineage, token: token(sequence), fingerprint: hash, phase: 'executing', wait: null,
+      const pending = project(event, { kind: 'stall' });
+      const stepToken = writerToken(sequence, String(m.steps.get(sequence - 1)!.token), pending);
+      m.steps.set(sequence, { sequence, lineage, token: stepToken, fingerprint: pending.fingerprint, phase: 'executing', wait: null,
         approval_requested: false });
       Object.assign(m.head, change, { revision: Number(m.head.revision) + 1, sequence, workflow_sequence: sequence,
-        workflow_token: token(sequence) });
+        workflow_token: stepToken });
       m.current[0]!.row = { ...m.head };
     },
     renewAll(prefix = 'renew') {
@@ -270,6 +277,36 @@ void test('#587 an unrenewed head still resumes on the exact digest', async () =
   assert.equal((await resume(m) as { status: string }).status, 'resumed');
 });
 
+void test('#587 F-01 the legacy-proof verifier checks CP2 with the same renewal continuity as resume and writes nothing', async () => {
+  const verify = (m: Model, change: Partial<ResumeClaim> = {}) =>
+    scheduler(m).verifyResumeCheckpoint(worktreeContext, { ...resumeOf(m), ...change });
+  const m = model();
+  m.renewAll();
+  assert.equal(await verify(m), true);
+  assert.equal(await verify(m, { expectedGeneration: 1 }), false);
+  assert.equal(await verify(m, { checkpointDigest: hash }), false);
+  assert.equal(await verify(m, { predecessorRequestId: 'other-claim' }), false);
+  const broken = model();
+  const [, second] = broken.renewAll();
+  broken.steps.get(second!.sequence)!.token = hash;
+  assert.equal(await verify(broken), false);
+  for (const checked of [m, broken]) {
+    assert.equal(checked.reassigned, 0);
+    assert.deepEqual(checked.successions, []);
+  }
+});
+
+void test('#587 the renewal window holds 256 steps after the checkpoint and refuses 257', async () => {
+  const renewed = (steps: number) => {
+    const m = model();
+    m.renewAll();
+    for (let n = 3; n < steps; n++) m.renew('approval', `renew-approval-${n}`);
+    return m;
+  };
+  assert.equal((await resume(renewed(256)) as { status: string }).status, 'resumed');
+  await stopsBeforeClaim(renewed(257));
+});
+
 const negative: [string, (m: Model) => void, (RegExp | string)?][] = [
   ['partial renewal (one tip still expired)', m => { m.renew('approval', 'renew-approval'); m.renew('repository', 'renew-repository'); }, /grant_unavailable/u],
   ['missing audit row', m => { const [first] = m.renewAll(); m.evidence.delete(first!.sequence); }],
@@ -307,6 +344,8 @@ const negative: [string, (m: Model) => void, (RegExp | string)?][] = [
     const [, second] = m.renewAll();
     m.steps.get(second!.sequence)!.wait = { kind: 'owner', digest: hash };
   }],
+  // F-02: an intermediate receipt whose token is not the writer's digest of that step, ends and fingerprints intact.
+  ['intermediate workflow token not chained', m => { const [, second] = m.renewAll(); m.steps.get(second!.sequence)!.token = hash; }],
   ['projection of another event', m => { const [first] = m.renewAll(); m.steps.get(first!.sequence)!.fingerprint = hash; }],
   ['head moved outside any command', m => { m.renewAll(); Object.assign(m.head, { workflow_wake_sequence: 9 }); m.current[0]!.row = { ...m.head }; }],
   ['projection pending (sequence ahead of workflow)', m => { m.renewAll(); Object.assign(m.head, { workflow_sequence: Number(m.head.sequence) - 1 }); m.current[0]!.row = { ...m.head }; }],

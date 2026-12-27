@@ -1159,12 +1159,14 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
         return;
       }
       // The same pre-reconcile digest is passed directly to both callers.
-      const [one, two] = await Promise.all([resume('d1-resume-a'), resume('d1-resume-b')]);
+      // #587: concurrent callers of one tuple share its command ID; a lost ACK replays with that ID; another ID is refused.
+      const [one, two] = await Promise.all([resume('d1-resume-a'), resume('d1-resume-a')]);
       t.diagnostic(JSON.stringify({ beforeReconcile: saved, results: [one, two],
         successions: await count('scheduler_claim_successions') }));
       successor = d1Successor.parse(one);
       assert.deepEqual(two, successor);
-      assert.deepEqual(await resume('d1-resume-replay'), successor);
+      assert.deepEqual(await resume('d1-resume-a'), successor);
+      await assert.rejects(resume('d1-resume-b'), /BLOCKED command_id_conflict/u);
       assert.notEqual(successor.requestId, requestId);
       assert.partialDeepStrictEqual(successor, { predecessorRequestId: requestId, checkpointDigest: saved[0],
         logicalRunId: identity.logicalRunId, requestRevision: 1, leaseEpoch: request.leaseEpoch + 1,
@@ -1344,8 +1346,12 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       assert.partialDeepStrictEqual(await cli('quarantine-reject', ...args.slice(0, 3), evidence, 'withdraw-old-adoption',
         'No durable proof confirmed adoption.'), { status: 'rejected', withdrawnAdoption: 'old-adoption' });
     }
-    const [first, second] = await Promise.all([resume('post-lease-resume-one'), resume('post-lease-resume-two')]);
+    // #587: one tuple, one command ID for both concurrent callers and for a lost-ACK replay; another ID is refused.
+    const [first, second] = await Promise.all([resume('post-lease-resume-one'), resume('post-lease-resume-one')]);
     assert.deepEqual(first, second);
+    assert.deepEqual(await resume('post-lease-resume-one'), first);
+    await assert.rejects(resume('post-lease-resume-two'), /BLOCKED command_id_conflict/u);
+    assert.equal((await query('SELECT 1 FROM v2.scheduler_claim_successions WHERE (scope_id,goal_id)=($1,$2)', keys)).rowCount, 1);
     const successor = z.object({ status: z.literal('resumed'), admitted: z.literal(true), requestId: id, leaseEpoch: revision }).parse(first);
     assert.ok(successor.leaseEpoch > priorRequest.leaseEpoch);
     assert.notEqual(successor.requestId, requestId);

@@ -709,7 +709,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       authorizationFenced = false;
     };
   }
-  async function cliSetup() {
+  async function cliSetup(withAttempt = false) {
       const files = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime', config.environmentId);
       const claims = { channel: 'cli', subject: owner, externalId: config.identities.owner.externalId,
         scope: gogo, environmentId: config.environmentId, policyDigest: deployment.policyDigest,
@@ -723,6 +723,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       }));
       const { database, custody, inventory } = files.config;
       const file = await files.file('dispatch-config.json', JSON.stringify({ ...deployment, database, custody, inventory,
+        ...(withAttempt && { dispatch: { ...dispatch, attempt } }),
         identities: { owner: { ...deployment.identities.owner, proofFile },
           worker: { ...deployment.identities.worker, proofFile: workerProof, publicKeyFile: files.config.identities.worker.publicKeyFile } } }));
       await new FileDenialJournal(custody.directory, custody.witness, await readFile(custody.keyFile)).initialize();
@@ -742,7 +743,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
             const rows = statement.includes(' AS app_only') ? [{ app_only: true }]
               : statement.includes('registry_incarnation') ? [{ is_open: true, sequence: genesis.sequence, hash: genesis.hash,
                 pending: false, restore_required: false, proof: randomUUID(), incarnation: '1' }]
-              : statement.includes('v2.lock_open_gate(') || statement.includes("v2.binding('command')") ? [{ ready: true }]
+              : statement.includes('v2.lock_open_gate(') || statement.includes("v2.binding('command')")
+                || statement.includes("v2.binding('dispatch')") ? [{ ready: true }]
               : statement.startsWith('SET TRANSACTION SNAPSHOT ') ? []
               : statement.includes('v2.resolve_principal(') || statement.includes('v2.policy_facts()') ? [member]
               : /^(?:BEGIN|COMMIT|ROLLBACK|SET LOCAL ROLE|SELECT set_config)/u.test(statement) ? [] : undefined;
@@ -788,6 +790,24 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         stderr.mock.restore();
         process.exitCode = exitCode;
         restore();
+      }
+    },
+    // #587: any dispatch verb through the CLI entry, the real brokers and the pg driver: stdout, stderr, exit code.
+    async cliRun(args: string[]) {
+      const { file, files } = await cliSetup(true);
+      const out: string[] = [];
+      const err: string[] = [];
+      const exitCode = process.exitCode;
+      const stdout = t.mock.method(process.stdout, 'write', (chunk: unknown) => { out.push(String(chunk)); return true; });
+      const stderr = t.mock.method(process.stderr, 'write', (chunk: unknown) => { err.push(String(chunk)); return true; });
+      try {
+        process.exitCode = undefined;
+        await pilotMain([args[0]!, file, ...args.slice(1)], files.testPinPath);
+        return { exitCode: process.exitCode ?? 0, stdout: out.join(''), stderr: err.join('') };
+      } finally {
+        stdout.mock.restore();
+        stderr.mock.restore();
+        process.exitCode = exitCode;
       }
     },
     sqlLog: () => [...sqlLog],

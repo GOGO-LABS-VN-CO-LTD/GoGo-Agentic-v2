@@ -13,6 +13,7 @@ import { SavedWorkStore, diffDenialFile } from '../../src/execution/internal/sav
 import { ProcessLifecycle } from '../../src/execution/internal/process-lifecycle.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
+import { Scheduler } from '../../src/scheduler/claim.ts';
 import { daemon, image, limits } from '../execution/fake-daemon.ts';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
@@ -338,7 +339,19 @@ void test('#587 resume-probe classifies the checkpoint tuple read-only and repor
     successor: { requestId: resumed.requestId, commandId: 'resume-command' } });
   assert.partialDeepStrictEqual(await pilot.probeResume(checkpoint, 'resume-other'), { status: 'drift', reasons: ['receipt_binding'] });
   await assert.rejects(pilot.attemptFor('pilot-dispatch-attempt', 'resume-claim', checkpoint, '0', 'resume-other'),
-    { message: 'command_id_conflict' });
+    blocked('command_id_conflict'));
+  // F-04: through the CLI entry the refusal is `BLOCKED command_id_conflict` on stderr with exit 1, not g5_pilot_failed.
+  const tuple = [path.goalId, approval.planDigest, String(plan.scopeEpoch), 'pilot-dispatch-attempt', checkpoint, '0'];
+  const conflict = await pilot.cliRun(['resume-claim', ...tuple, 'resume-other']);
+  assert.deepEqual(conflict, { exitCode: 1, stdout: '', stderr: 'BLOCKED command_id_conflict\n' });
+  const replay = await pilot.cliRun(['resume-claim', ...tuple, 'resume-command']);
+  assert.equal(replay.exitCode, 0, JSON.stringify(replay));
+  assert.partialDeepStrictEqual(JSON.parse(replay.stdout), { status: 'resumed', requestId: resumed.requestId, commandId: 'resume-command' });
+  // F-05: a predecessor that is missing, or belongs to another Goal of the scope, is structured drift with exit 1.
+  const missing = await pilot.cliRun(['resume-probe', ...tuple.slice(0, 3), 'no-such-request', checkpoint, '0', 'resume-command']);
+  assert.equal(missing.exitCode, 1, JSON.stringify(missing));
+  assert.partialDeepStrictEqual(JSON.parse(missing.stdout), { probe: 'resume-classification', status: 'drift',
+    reasons: ['predecessor_claim'], goalId: path.goalId, planId: null, taskId: null, predecessorRequestId: 'no-such-request' });
 });
 
 void test('#382 pilot dispatch resumes an expired claim from a checkpoint', async t => {
@@ -1432,7 +1445,19 @@ for (const [scenario, title] of [
             assert.equal(observations, 0);
           } finally { await fs.unlink(sidecar); }
         }
+        // #587 F-01: the absence writer asks the scheduler's continuity-aware CP2 check for exactly this tuple, and a
+        // refusal there keeps the predecessor in reconciliation.
+        const refused = t.mock.method(Scheduler.prototype, 'verifyResumeCheckpoint', () => Promise.resolve(false));
+        assert.deepEqual(await resume(proof), { status: 'reconcile_required' }, 'continuity-aware CP2 refused');
+        assert.equal(observations, 0);
+        assert.equal(refused.mock.callCount(), 1);
+        refused.mock.restore();
+        const verified = t.mock.method(Scheduler.prototype, 'verifyResumeCheckpoint');
         assert.partialDeepStrictEqual(await resume(proof), { status: 'resumed', leaseEpoch: 2, admitted: true });
+        assert.equal(verified.mock.callCount(), 1);
+        assert.partialDeepStrictEqual(verified.mock.calls[0]!.arguments[1], { predecessorRequestId: requestId, checkpointDigest: saved,
+          expectedGeneration: 0, commandId: 'resume-command' });
+        assert.equal(await verified.mock.calls[0]!.result, true);
       }
       const provenance = join(stateRoot, '.publish-ledger.json');
       if (!legacyDenial) {

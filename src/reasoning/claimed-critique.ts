@@ -181,7 +181,7 @@ export class ClaimedCritic {
   async readback(context: TenantContext, attemptId: string, requests: readonly CritiqueRequest[], park: ClaimedSlotPark,
     signal: AbortSignal) {
     if (park.stage !== 'critic' || park.code !== 'claimed_planning_reconciliation_required') return deny('claimed_readback_park');
-    const request = requests.find(item => item.slot === park.slot && canonicalDigest(item) === park.requestDigest)
+    const request = requests.find(item => item.slot === park.slot || canonicalDigest(item) === park.requestDigest)
       ?? deny('claimed_readback_request');
     const { slot, requestDigest } = park;
     const parked = (stage: 'critic' | 'verdict', code: string) => ({ kind: 'parked' as const, stage, code, slot, requestDigest });

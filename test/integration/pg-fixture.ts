@@ -162,6 +162,7 @@ export async function bootstrap(admin: ConnectionPool) {
     CREATE ROLE v2_planner_verifier NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_planner_supervisor NOLOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_artifact_key_registrar NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE v2_critique_writer NOLOGIN NOSUPERUSER NOBYPASSRLS;
     GRANT v2_brain_receipt_definer,v2_brain_issuance_definer,v2_brain_inventory_definer TO v2_owner;
     GRANT v2_policy,v2_recovery,v2_registry_controller,v2_credential_provisioner,v2_registry_audit TO v2_owner;
     CREATE ROLE g5_check_ingest LOGIN NOSUPERUSER NOBYPASSRLS;
@@ -183,6 +184,8 @@ export async function bootstrap(admin: ConnectionPool) {
     CREATE ROLE v2_key_registrar_fixture LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS
       IN ROLE v2_artifact_key_registrar PASSWORD 'v2-key_registrar-fixture';
     CREATE ROLE v2_provision_fixture LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS IN ROLE v2_provision PASSWORD 'v2-provision-fixture';
+    CREATE ROLE v2_critique_attester_fixture LOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS
+      IN ROLE v2_app,v2_critique_writer PASSWORD 'v2-critique_attester-fixture';
     GRANT CREATE ON DATABASE test TO v2_owner;
     GRANT CREATE ON SCHEMA public TO v2_owner;
     CREATE EXTENSION vector WITH SCHEMA public;

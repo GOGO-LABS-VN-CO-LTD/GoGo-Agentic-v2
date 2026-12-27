@@ -1240,6 +1240,16 @@ void test('PostgreSQL + pgvector persistence and restore', {
         } });
     });
 
+  // TGP-P1b I6 critique attester (#574, tgp1b-i6a-decisions.md ruling 4, 0131): the narrow writer on its own login.
+  await t.test('#574 TGP-P1b I6 claimed critique attester writes through v2_critique_writer only', { timeout: 60_000 }, async suite => {
+    const name = 'v2_telegram_i6_attester';
+    const { db, caseJournal } = await telegramDatabase(suite, name);
+    const attester = pool(name, 'critique_attester');
+    suite.after(() => close(attester).then(() => undefined));
+    const { telegramCritiqueAttesterCase } = await import('./telegram-critique-attester.ts');
+    await telegramCritiqueAttesterCase(suite, { admin: db.admin, app: db.app, attester, journal: caseJournal, owner: contexts.gogo });
+  });
+
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
     const binding = (activityId: string, attempt = 1) => Object.freeze({
       temporal: Object.freeze({ workflowId: 'goal-' + 'f'.repeat(64), runId: 'run-s10', activityId, attempt }),

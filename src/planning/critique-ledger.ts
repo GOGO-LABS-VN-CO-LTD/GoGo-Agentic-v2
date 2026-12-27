@@ -122,8 +122,13 @@ export class PostgresCritiqueLedger implements CritiqueLedger {
    * `attest` must run on a pool whose login may assume both `v2_app` and `v2_runtime_admin`
    * (a `ConnectionBroker` built with `assumeAppRole`). Authorization and the attested write
    * share that one transaction, so the write can never commit without its authorization.
+   *
+   * `writer` names the role the attested write switches to for the one definer call, then back to `v2_app`. The pilot
+   * keeps `v2_runtime_admin`. The Telegram attester (tgp1b-i6a-decisions.md ruling 4, 0131) passes `v2_critique_writer`
+   * and runs on its own NOINHERIT login (members: `v2_app`, `v2_critique_writer`), outside the worker's OS identity.
    */
-  constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly attest?: Pick<ConnectionBroker, 'run'>) {}
+  constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly attest?: Pick<ConnectionBroker, 'run'>,
+    private readonly writer: 'v2_runtime_admin' | 'v2_critique_writer' = 'v2_runtime_admin') {}
 
   read(context: TenantContext, plan: PlanVersion) {
     return this.broker.run(context, { purpose: 'command', action: 'read' }, sql => history(sql, plan));
@@ -189,7 +194,7 @@ export class PostgresCritiqueLedger implements CritiqueLedger {
         action: attestation.grant.capability.action, purpose: attestation.grant.capability.purpose,
         capabilityId: attestation.grant.capability.capabilityId, policyVersion: attestation.grant.policyVersion,
       };
-      await sql.query('SET LOCAL ROLE v2_runtime_admin');
+      await sql.query(this.writer === 'v2_critique_writer' ? 'SET LOCAL ROLE v2_critique_writer' : 'SET LOCAL ROLE v2_runtime_admin');
       await sql.query('SELECT v2.attest_plan_critique($1,$2,$3,$4,$5,$6,$7,$8,$9)', [...keys, entry,
         entry.kind === 'schedule' ? plan : null, entry.kind === 'schedule' ? planBytes(plan) : null, grant ?? null]);
       await sql.query('SET LOCAL ROLE v2_app');

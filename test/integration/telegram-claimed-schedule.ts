@@ -61,20 +61,15 @@ export async function telegramClaimedScheduleCase(t: TestContext, db: { admin: C
   const turnOrder = [first.turn.input, ...first.turn.evidence].map(item => item.ref.evidenceId);
   const turnOrderDiffers = canonicalDigest(turnOrder) !== canonicalDigest([...turnOrder].sort());
   // The two files' lineage documents expire at different times (the earlier one bounds freshUntil).
-  const fileDocument = (index: number) => z.string().parse(first.turn.evidence[index]!.ref.evidenceId);
+  const fileDocument = (index: number) => z.string().parse(index < 0 ? first.turn.input.ref.evidenceId : first.turn.evidence[index]!.ref.evidenceId);
   const later = new Date(Date.now() + 36 * 3600_000).toISOString();
   const earlier = new Date(Date.now() + 30 * 3600_000).toISOString();
   const expire = (index: number, at: string) => superuser(`UPDATE v2.documents d SET expires_at = $3::timestamptz FROM v2.artifact_documents l
     WHERE (l.scope_id, l.evidence_id) = ($1, $2) AND (d.scope_id, d.brain_id, d.document_id) = (l.document_scope_id, l.document_brain_id, l.document_id)`,
   [scope, fileDocument(index), at]);
+  assert.ok(await expire(-1, later) > 0);
   assert.ok(await expire(0, later) > 0);
   assert.ok(await expire(1, earlier) > 0);
-
-  // The worker login attesting directly (its own broker as the attested writer) is refused by PostgreSQL.
-  const workerLedger = new PostgresCritiqueLedger(first.workerBroker.transactions, fixtureBroker(db.app, db.journal, true), 'v2_critique_writer');
-  await assert.rejects(new ClaimedCritiqueAttester(workerLedger, () => first.binding).schedule(first.worker, first.claimRef.attemptId),
-    (error: unknown) => sqlState(error) === '42501');
-  assert.deepEqual(await rows(first), []);
 
   // Changed destination: the challenger launcher disabled.
   const launcher = first.claims.providerGrantPolicy.launchers.challenger;
@@ -105,17 +100,23 @@ export async function telegramClaimedScheduleCase(t: TestContext, db: { admin: C
   assert.deepEqual(await rows(first), []);
 
   // Expired export grant: parked at the fence or at the export grant, nothing written.
-  const exportGrant = z.object({ grant_id: z.string(), expires_at: z.coerce.date() }).parse((await withConnection(db.admin, sql => sql.query(
-    `SELECT grant_id, expires_at FROM v2.telegram_planning_attempt_grants WHERE scope_id = $1 AND attempt_id = $2 AND binding = 'caller_evidence_export'`,
-    [scope, first.claimRef.attemptId]))).rows[0]);
-  const setExportExpiry = async (expression: string, values: unknown[] = []) => {
-    for (const table of ['grants', 'telegram_planning_attempt_grants']) {
-      await superuser(`UPDATE v2.${table} SET expires_at = ${expression} WHERE scope_id = $1 AND grant_id = $2`, [scope, exportGrant.grant_id, ...values]);
-    }
-  };
-  await setExportExpiry("issued_at + interval '1 millisecond'");
+  // The stored expiry is restored from its exact text (microseconds kept: the grant pins digest covers it).
+  const exportGrant = z.string().parse((await withConnection(db.admin, sql => sql.query(
+    `SELECT grant_id FROM v2.telegram_planning_attempt_grants WHERE scope_id = $1 AND attempt_id = $2 AND binding = 'caller_evidence_export'`,
+    [scope, first.claimRef.attemptId]))).rows[0]?.grant_id);
+  const tables = ['grants', 'telegram_planning_attempt_grants'] as const;
+  const stored = new Map<string, string>();
+  for (const table of tables) {
+    stored.set(table, z.string().parse((await withConnection(db.admin, sql => sql.query(
+      `SELECT expires_at::text AS at FROM v2.${table} WHERE scope_id = $1 AND grant_id = $2`, [scope, exportGrant]))).rows[0]?.at));
+  }
+  for (const table of tables) {
+    await superuser(`UPDATE v2.${table} SET expires_at = issued_at + interval '1 millisecond' WHERE scope_id = $1 AND grant_id = $2`, [scope, exportGrant]);
+  }
   parked(await attesterOf(first).schedule(first.worker, first.claimRef.attemptId), /^(planning_grant_expired|claimed_schedule_(fence|export_grant))$/u);
-  await setExportExpiry('$3::timestamptz', [exportGrant.expires_at.toISOString()]);
+  for (const table of tables) {
+    await superuser(`UPDATE v2.${table} SET expires_at = $3::timestamptz WHERE scope_id = $1 AND grant_id = $2`, [scope, exportGrant, stored.get(table)]);
+  }
   assert.deepEqual(await rows(first), []);
 
   // Positive: the valid retry commits exactly one schedule.
@@ -161,6 +162,18 @@ export async function telegramClaimedScheduleCase(t: TestContext, db: { admin: C
     WHERE scope_id = $1 AND authorization_id = $2 AND revoked_at IS NULL`, [scopeKey(claimed.goal.scope), claimed.claims.directInputUse?.authorizationId]);
   const second = await attempt(602);
   await handedOff(second);
+  // The worker login attesting directly, on an attempt whose derivation inputs are valid (the same setup the first
+  // attempt just attested with): the derivation runs and the narrow write itself is refused by PostgreSQL (42501).
+  // The outcome is captured so a park before the write fails here with its code instead of passing silently.
+  const workerLedger = new PostgresCritiqueLedger(second.workerBroker.transactions, fixtureBroker(db.app, db.journal, true), 'v2_critique_writer');
+  const direct = await new ClaimedCritiqueAttester(workerLedger, () => second.binding).schedule(second.worker, second.claimRef.attemptId)
+    .then(outcome => ({ outcome, error: undefined }), (error: unknown) => ({ outcome: undefined, error }));
+  assert.equal(sqlState(direct.error), '42501', JSON.stringify(direct.outcome ?? String(direct.error)));
+  assert.deepEqual(await rows(second), []);
+  // And as raw SQL on the worker login: the narrow writer role cannot be assumed.
+  await assert.rejects(withConnection(db.app, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL ROLE v2_critique_writer');
+  })), (error: unknown) => sqlState(error) === '42501');
   let revoked = 0;
   parked(await attesterOf(second, async () => { revoked += await revokeDirectInput(second); }).schedule(second.worker,
     second.claimRef.attemptId), /^claimed_schedule_direct_input$/u);

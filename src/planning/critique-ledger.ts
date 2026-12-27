@@ -152,7 +152,9 @@ export class PostgresCritiqueLedger implements CritiqueLedger {
   attestDerived(context: TenantContext, derive: (sql: Sql) => Promise<{ plan: PlanVersion; entry: CritiqueEntry; proof: object;
     recheck?: (() => Promise<void>) | undefined }>) {
     if (!this.attest) return Promise.reject(new Error('critique_writer_required'));
-    return this.attest.run(context, { purpose: 'command', action: 'read' }, async sql => {
+    // The claimed lock order: the shared recovery lock (171,2) first, then the journal head and gate, then the derivation's
+    // route fence keys and Goal head (telegram-planning-claim.ts).
+    return this.attest.run(context, { purpose: 'command', action: 'read', recoveryShared: true }, async sql => {
       const derived = await derive(sql);
       const plan = PlanVersionSchema.parse(derived.plan);
       const entry = Entry.parse(derived.entry);

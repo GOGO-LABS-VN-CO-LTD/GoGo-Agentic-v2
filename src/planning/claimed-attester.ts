@@ -120,7 +120,7 @@ export class ClaimedCritiqueAttester {
     const state = TurnState.parse((await sql.query('SELECT v2.claimed_turn_state($1) AS state', [turn.turnId])).rows[0]?.state
       ?? deny('claimed_attester_author'));
     const authorUsage = state.settlement;
-    if (!authorUsage || authorUsage.kind !== 'settlement' || canonicalDigest(authorUsage.invocation) !== canonicalDigest(turn.invocation)
+    if (!authorUsage || authorUsage.kind !== 'settlement' || authorUsage.invocation.invocationId !== turn.invocation.invocationId
         || !state.author || state.author.invocationId !== turn.invocation.invocationId) return deny('claimed_attester_author');
     const pin = pinnedCritic(plan.pinnedModels);
     const challenger = pin && modelIdentity(pin);

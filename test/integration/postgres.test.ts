@@ -1226,6 +1226,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await telegramBrainKeyCase(suite, { admin: db.admin, app: db.app, runtimeAdmin: db.runtimeAdmin, journal: caseJournal,
         owner: contexts.gogo, registrar, writer, upgrade: () => migrate(db.admin),
         legacy: {
+          empty: () => provision(db.admin, async sql => {
+            const empty = { ...legacyBrain, brainId: 'brain-empty', keyId: 'empty-key' };
+            await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
+              [scopeKey(productB), empty.brainId, empty.ownerPrincipalId, empty.keyId, empty]);
+          }),
           write: async () => {
             await provision(db.admin, sql => seedBrain(sql, legacyBrain, contexts.b, [], { sourceId: 'upgrade-source',
               documentId: 'upgrade-document', memoryId: 'upgrade-memory' }));

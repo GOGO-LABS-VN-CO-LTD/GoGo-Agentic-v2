@@ -77,12 +77,16 @@ const StoredSnapshot = z.object({ repository_id: id, installation_id: id, base_r
   files: z.array(z.strictObject({ path: z.string(), digest: z.string(), evidence: ScopedEvidence })) });
 export type StoredSnapshot = z.infer<typeof StoredSnapshot>;
 
-export function telegramSnapshotWriter(pool: ConnectionPool, encryption: Pick<ArtifactEncryption, 'seal'>, keyId: string,
-  commissionedReaders: unknown) {
+// `pin`: a fixed key ID, or the snapshot reader's active ID (tgp1b-i6a-decisions.md ruling 2), read once per snapshot
+// attempt; every file of the attempt seals under that one ID. The reader seals only under the active ID, so a rotation
+// between two seals fails the attempt here, before its provisioning transaction (no artifact, no pin); retry re-pins.
+export function telegramSnapshotWriter(pool: ConnectionPool, encryption: Pick<ArtifactEncryption, 'seal'>,
+  pin: string | (() => Promise<string>), commissionedReaders: unknown) {
   const readers = TelegramIntakeReadersSchema.parse(commissionedReaders);
   return async (attempt: SnapshotAttempt, claims: TelegramPlanningClaims, target: SnapshotTarget, input: SnapshotRead) => {
     const read = verifySnapshotRead(target, input);
     if (readers.some(reader => !sameScope(reader.scope, attempt.path.scope))) throw new EvidenceFailure('evidence_denied');
+    const keyId = typeof pin === 'string' ? pin : await pin();
     const sealed = await Promise.all(read.files.map(async file => ({ file,
       artifact: await sealGoalArtifact(encryption, { ...snapshotArtifact(attempt, claims, target, read.commit, file, keyId), path: attempt.path }) })));
     const [kind, root, workspace, product] = scopeParts(attempt.path.scope);

@@ -44,14 +44,20 @@ type Commissioned = { admin: ConnectionPool; claims: TelegramPlanningClaims; wor
 
 // The canonical synthesis turn of another live attempt, prepared as the turn cases prepare goal(501)'s: snapshot pin
 // written by the trusted writer, facts read by the worker, one stored turn.
-export async function prepareClaimedSynthesis({ admin, claims, worker, workerBroker, binding }: Commissioned, live: Live) {
+// I6 custody (tgp1b-snapshot-key-design.md): `custody` replaces the in-process test key with the snapshot reader's
+// keyring over its IPC: the trusted writer seals under the pinned active ID, the worker opens through the reader.
+// `pin` is the writer's per-attempt active-ID read; `keyId` is the ID the attempt's files are expected to carry.
+export type SnapshotCustody = { seal: Pick<ArtifactEncryption, 'seal'>; pin: () => Promise<string>; keyId: string; open: ArtifactDecryptor };
+export async function prepareClaimedSynthesis({ admin, claims, worker, workerBroker, binding }: Commissioned, live: Live,
+  custody?: SnapshotCustody) {
   const owner = worker.principal.subject;
-  const keyId = 'telegram-snapshot-key';
+  const keyId = custody?.keyId ?? 'telegram-snapshot-key';
   const brainId = claims.providerGrantPolicy.brainId;
   await provision(admin, sql => sql.query(`INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)
     ON CONFLICT (scope_id,brain_id) DO NOTHING`, [scopeKey(live.goal.scope), brainId, owner.principalId, keyId,
     { version: 1, kind: 'product', scope: live.goal.scope, brainId, ownerPrincipalId: owner.principalId, keyId }]).then(() => undefined));
-  const write = telegramSnapshotWriter(admin, new ArtifactEncryption(() => Promise.resolve(telegramSnapshotTestKey)), keyId,
+  const write = telegramSnapshotWriter(admin, custody?.seal ?? new ArtifactEncryption(() => Promise.resolve(telegramSnapshotTestKey)),
+    custody?.pin ?? keyId,
     [{ scope: live.goal.scope, principalId: owner.principalId, actorId: owner.actorId, purpose: 'reason', export: true }]);
   const target = snapshotTarget(claims, binding.route);
   const commit = 'c'.repeat(40);
@@ -68,7 +74,7 @@ export async function prepareClaimedSynthesis({ admin, claims, worker, workerBro
   const open: ArtifactDecryptor = (keyId, ciphertext, sealed) => {
     opened.push(keyId);
     if (keyId !== keyIdSnapshot) return Promise.reject(new Error('claimed_evidence_key'));
-    return snapshots.open(keyId, ciphertext, sealed);
+    return custody ? custody.open(keyId, ciphertext, sealed) : snapshots.open(keyId, ciphertext, sealed);
   };
   const keyIdSnapshot = keyId;
   const planning = new TelegramPlanningAttempts(workerBroker.transactions, worker, () => binding);

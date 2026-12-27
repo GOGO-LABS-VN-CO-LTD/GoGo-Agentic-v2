@@ -1,7 +1,7 @@
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { DocumentSchema } from '../contracts/expansion.ts';
-import { canonicalize, sha256 } from '../contracts/digests.ts';
+import { sha256 } from '../contracts/digests.ts';
 import { PolicyRequestSchema } from '../contracts/policy.ts';
 import { deny, EvidenceRefSchema, id, ScopeSchema } from '../contracts/scope.ts';
 import type { EvidenceRef, Scope } from '../contracts/scope.ts';
@@ -11,39 +11,11 @@ import type { IngressPolicy } from './ingress-policy.ts';
 import { scopeKey, transactionIO, withTimeout } from './postgres.ts';
 import type { Sql } from './postgres.ts';
 
-export type ArtifactDecryptor = (keyId: string, ciphertext: Buffer, binding: {
-  scope: Scope; brainId: string; reference: EvidenceRef;
-}) => Promise<Uint8Array>;
-
-type ArtifactBinding = Parameters<ArtifactDecryptor>[2];
-type UnwrapKey = (keyId: string) => Promise<Uint8Array | undefined>;
-
-export class ArtifactEncryption {
-  constructor(private readonly unwrap: UnwrapKey) {}
-
-  async #key(keyId: string) {
-    const key = await this.unwrap(id.parse(keyId));
-    if (key?.byteLength !== 32) return deny('artifact_key_unavailable');
-    return key;
-  }
-
-  async seal(keyId: string, plaintext: Uint8Array, binding: ArtifactBinding): Promise<Buffer> {
-    if (sha256(plaintext) !== binding.reference.digest) return deny('artifact_digest_mismatch');
-    const nonce = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', await this.#key(keyId), nonce);
-    cipher.setAAD(Buffer.from(canonicalize(1, { keyId, binding })));
-    const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-    return Buffer.concat([Buffer.from([1]), nonce, cipher.getAuthTag(), encrypted]);
-  }
-
-  async open(keyId: string, sealed: Buffer, binding: ArtifactBinding): Promise<Buffer> {
-    if (sealed.length < 29 || sealed[0] !== 1) return deny('invalid_artifact_envelope');
-    const decipher = createDecipheriv('aes-256-gcm', await this.#key(keyId), sealed.subarray(1, 13));
-    decipher.setAuthTag(sealed.subarray(13, 29));
-    decipher.setAAD(Buffer.from(canonicalize(1, { keyId, binding })));
-    return Buffer.concat([decipher.update(sealed.subarray(29)), decipher.final()]);
-  }
-}
+// The envelope lives in a pg-free module (tgp1b-i6a-decisions.md ruling 3) so the snapshot reader process does not load
+// the database driver; re-exported here unchanged.
+export { ArtifactEncryption } from './artifact-encryption.ts';
+export type { ArtifactBinding, ArtifactDecryptor } from './artifact-encryption.ts';
+import type { ArtifactDecryptor } from './artifact-encryption.ts';
 
 export async function readArtifact(sql: Sql, scope: Scope, brain: string, ref: EvidenceRef, decrypt: ArtifactDecryptor) {
   const reference = EvidenceRefSchema.parse(ref);

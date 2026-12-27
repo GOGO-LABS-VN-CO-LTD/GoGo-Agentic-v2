@@ -10,7 +10,7 @@ import type { CaPin, TlsCredentials } from '../../../src/brain/broker-ipc-wire.t
 import { snapshotActiveOpcode, snapshotArtifactCap, SnapshotOpenRequest, snapshotOpenOpcode, snapshotReaderSocketPath, SnapshotReadRequest,
   snapshotReadOpcode, snapshotRequestCap, SnapshotSealRequest, snapshotSealOpcode } from '../../../src/context/snapshot-ipc-wire.ts';
 import { sha256 } from '../../../src/contracts/digests.ts';
-import { ArtifactEncryption } from '../../../src/persistence/brain.ts';
+import { ArtifactEncryption } from '../../../src/persistence/artifact-encryption.ts';
 import type { Keyring } from './g5-artifact-keyring.ts';
 import type { SnapshotReadRequest as Target } from '../../../src/context/snapshot-ipc-wire.ts';
 import { snapshotFileBytesLimit } from '../../../src/context/telegram-snapshot.ts';
@@ -27,6 +27,9 @@ import type { SnapshotRead } from '../../../src/context/telegram-snapshot.ts';
 // `writerUri` (I6): the trusted snapshot writer's client identity, admitted only for the active-ID and seal operations.
 export type SnapshotReaderPin = CaPin & TlsCredentials & Readonly<{ workerUri: string; writerUri?: string; path?: string }>;
 // I6 (tgp1b-snapshot-key-design.md §2): the snapshot keyring this reader holds. Absent, the reader stays read-only.
+// Seal is active-only (tgp1b-i6a-decisions.md ruling 2): the requested ID must equal the active ID at the seal, and the
+// envelope is sealed under exactly that ID. A rotation during a snapshot attempt fails its later seals, so the attempt
+// fails before its provisioning transaction and retries with a fresh pin. Open resolves any stored ID.
 export type SnapshotArtifactKeys = Readonly<{ keyring: Keyring }>;
 export type SnapshotReadScope = Readonly<Target>;
 type Read = (target: Target, signal: AbortSignal) => Promise<SnapshotRead>;
@@ -72,6 +75,7 @@ export async function listenSnapshotReader(pin: SnapshotReaderPin, scopeInput: S
       const request = SnapshotSealRequest.parse(json);
       const plaintext = Buffer.from(request.plaintext, 'base64');
       if (plaintext.byteLength > snapshotFileBytesLimit || sha256(plaintext) !== request.binding.reference.digest) throw new Error('denied');
+      if (request.keyId !== await keys.keyring.activeId().catch(() => undefined)) throw new Error('denied');
       const sealed = await encryption.seal(request.keyId, plaintext, request.binding).catch(() => { throw new Error('denied'); });
       return { keyId: request.keyId, ciphertext: sealed.toString('base64') };
     }

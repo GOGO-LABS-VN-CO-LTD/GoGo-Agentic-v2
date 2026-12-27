@@ -14,6 +14,7 @@ import type { ClaimedTurn, ClaimedTurnFacts } from '../persistence/telegram-plan
 import { modelIdentity } from '../reasoning/routes.ts';
 import type { RouteSelection } from '../reasoning/routes.ts';
 import type { PlanningAuthority } from './candidates.ts';
+import type { CritiqueAuthority } from './critique.ts';
 import type { PlanningClaimsBinding, TelegramPlanningClaims } from './telegram-planning-manifest.ts';
 
 // TGP-P1b slice B §1 (#574, tgp1b-sliceb-design.md): the PlanningAuthority of a claimed attempt, from the commissioned
@@ -24,6 +25,17 @@ import type { PlanningClaimsBinding, TelegramPlanningClaims } from './telegram-p
 // assembleCandidates itself against what this returns (one plan ID, the route's paths, the snapshot commit).
 // The pilot precedent is src/entry/g5-pilot-planning.ts.
 export const claimedRuntimeDigestVersion = 2;
+
+// The critique policy of a claimed candidate: the signed profile (compact or specialist set the policy flags; claimed
+// plans are never infrastructure) and the first signed skill digest. Built once, here, for the worker's critique authority
+// and for the critique attester. With several signed skill digests each caller parks `claimed_critique_skill_ambiguous`
+// before any critic (claimedCritiqueRequests, the attester's schedule op).
+export function claimedCritiquePolicy(claims: Pick<TelegramPlanningClaims, 'critique' | 'skillDigests'>,
+  effectiveConfigDigest: string): CritiqueAuthority['policy'] {
+  const profile = claims.critique.profile;
+  return { effectiveConfigDigest, ownerEnabledCompact: profile === 'compact', infrastructure: false,
+    securitySensitive: profile === 'specialist', skillDigest: claims.skillDigests[0]! };
+}
 
 export type ClaimedAuthorityInput = Readonly<{
   claims: TelegramPlanningClaims;

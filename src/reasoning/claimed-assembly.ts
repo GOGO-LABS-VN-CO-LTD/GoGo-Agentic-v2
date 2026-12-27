@@ -10,7 +10,7 @@ import { assembleCandidates, revalidateCandidateEvidence } from '../planning/can
 import type { PlanCandidate, PlanningAuthority } from '../planning/candidates.ts';
 import { critiqueRequests } from '../planning/critique.ts';
 import type { CritiqueAuthority } from '../planning/critique.ts';
-import { buildClaimedPlanningAuthority } from '../planning/telegram-claimed-authority.ts';
+import { buildClaimedPlanningAuthority, claimedCritiquePolicy } from '../planning/telegram-claimed-authority.ts';
 import type { ClaimedAuthorityInput } from '../planning/telegram-claimed-authority.ts';
 import type { TelegramPlanningClaims } from '../planning/telegram-planning-manifest.ts';
 
@@ -48,7 +48,6 @@ export function claimedCritique(input: { candidate: PlanCandidate; authority: Pl
   owner: Subject; settlement: UsageLedgerRecord }): CritiqueAuthority {
   const { candidate, authority, claims } = input;
   const { plan } = candidate;
-  const profile = claims.critique.profile;
   const digests: PlanDigests = { effectiveConfigDigest: authority.effectiveConfigDigest,
     grantSnapshotDigest: authority.grantSnapshotDigest, budgetPolicyDigest: authority.budgetPolicyDigest };
   return {
@@ -56,8 +55,7 @@ export function claimedCritique(input: { candidate: PlanCandidate; authority: Pl
       revision: plan.revision, ...digests },
     // The sole signed skill digest (tgp1b-i3a-decisions.md 2); with several, claimedCritiqueRequests parks the commission
     // as ambiguous before any critic: the signed schema names no critic skill among them.
-    policy: { effectiveConfigDigest: authority.effectiveConfigDigest, ownerEnabledCompact: profile === 'compact',
-      infrastructure: false, securitySensitive: profile === 'specialist', skillDigest: claims.skillDigests[0]! },
+    policy: claimedCritiquePolicy(claims, authority.effectiveConfigDigest),
     requirements: authority.requirements, evidence: authority.evidence,
     readAuthor: () => Promise.resolve({ planDigest: candidate.digest, usage: input.settlement }),
   };

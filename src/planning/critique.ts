@@ -92,6 +92,67 @@ export type CritiqueAuthority = {
 };
 type Verify = (context: TenantContext, planDigest: string, finding: Finding, signal: AbortSignal) => Promise<CritiqueVerification>;
 
+/**
+ * The verdict validation PlanCritic runs on one confirmed critic reply, shared with the claimed critique attester
+ * (tgp1b-obskey-decision.md: reviewer, signed model pin, provider-served family, discipline coverage, citations, objections,
+ * task IDs). `unverified`: the served model is not provider-verified (the caller queues `independent_family_unverified`).
+ * Every other refusal denies.
+ */
+export function critiqueVerdict(input: { context: TenantContext; live: PlanAuthority; slot: z.infer<typeof Slot>; requestDigest: string;
+  manifestDigest: string; inputs: readonly ScopedEvidence[]; authorUsage: unknown; authorModel: { family: string };
+  challenger: ReturnType<typeof modelIdentity>; verdicts: readonly { sessionId: string; invocationId: string }[]; output: unknown;
+  receipt: unknown }): { kind: 'unverified' } | { kind: 'verdict'; verdict: z.infer<typeof Verdict> } {
+  const { context, live, slot, requestDigest, manifestDigest, inputs, authorUsage, authorModel, challenger, verdicts, output } = input;
+  const plan = requireLivePlan(context, live);
+  const exactDigest = planDigest(plan);
+  const receipt = DispatchReceipt.parse(input.receipt);
+  if (receipt.requestDigest !== requestDigest || verdicts.some(entry =>
+    entry.sessionId === receipt.sessionId || entry.invocationId === receipt.invocationId)) {
+    return deny('invalid_or_dependent_critique');
+  }
+  const served = providerVerifiedModel(receipt.usage);
+  if (!served) return { kind: 'unverified' as const };
+  if (served.family === authorModel.family || canonicalDigest(served) !== canonicalDigest(challenger)) {
+    return deny('invalid_or_dependent_critique');
+  }
+  const parsed = CritiqueReply.safeParse(output);
+  if (!parsed.success) return deny('malformed_plan_critique');
+  if (receipt.outputDigest !== canonicalDigest(parsed.data)) return deny('critique_readback_mismatch');
+  const byDiscipline = new Map(parsed.data.reviews.map(item => [item.discipline, item]));
+  const disciplines = coverage(slot);
+  if (parsed.data.reviews.length !== disciplines.length || disciplines.some(key => !byDiscipline.has(key))) {
+    return deny('malformed_plan_critique');
+  }
+  const taskIds = new Set(plan.tasks.map(task => task.path.taskId));
+  const allowed = new Set(inputs.map(item => canonicalDigest(item.ref)));
+  const evidence = parsed.data.reviews.flatMap(item => [...item.citations, ...item.objections.flatMap(objection => objection.evidence)]);
+  if (evidence.some(ref => !allowed.has(canonicalDigest(ref)))) return deny('unauthorized_critique_evidence');
+  const details = disciplines.flatMap(discipline => byDiscipline.get(discipline)!.objections.map(objection => {
+    const affectedTaskIds = [...new Set(objection.affectedTaskIds)].sort();
+    if (affectedTaskIds.length !== objection.affectedTaskIds.length || affectedTaskIds.some(taskId => !taskIds.has(taskId))) {
+      return deny('invalid_critique_task');
+    }
+    const findingId = canonicalDigest({ exactDigest, slot, discipline, ...objection, affectedTaskIds });
+    const finding: Finding = {
+      version: 1, findingId, discipline, planDigest: exactDigest, path: plan.path, state: 'open',
+      exactRevision: exactDigest, taskId: affectedTaskIds.length === 1 ? affectedTaskIds[0]! : null,
+      severity: objection.severity, objector: context.principal.subject, servedModel: served,
+      evidence: objection.evidence, previousFindingRevision: null, resolution: null,
+      dod: { version: 1, dodId: findingId, assertion: objection.reason, verificationCheckId: findingId, evidenceRequired: true },
+    };
+    return { finding, affectedTaskIds };
+  }));
+  const critique = validateCritique(context, {
+    version: 1, path: plan.path, planDigest: exactDigest, reviewer: context.principal.subject, servedModel: served,
+    disciplines, findings: details.map(item => item.finding),
+  }, live, authorUsage, receipt.usage, inputs.map(item => item.ref));
+  const verdict = Verdict.parse({ kind: 'verdict', slot, sessionId: receipt.sessionId, invocationId: receipt.invocationId,
+    receipt: receipt.receipt, usage: receipt.usage, requestDigest, evidenceDigest: manifestDigest, critique,
+    citations: [...new Map(evidence.map(ref => [canonicalDigest(ref), ref])).values()],
+    objections: details.map(({ finding, affectedTaskIds }) => ({ findingId: finding.findingId, affectedTaskIds })) });
+  return { kind: 'verdict', verdict };
+}
+
 export function critiqueRequests(plan: PlanCandidate['plan'], policy: CritiqueAuthority['policy'],
   requirements: CritiqueAuthority['requirements'], evidence: readonly ScopedEvidence[], manifestDigest: string) {
   const pin = pinnedCritic(plan.pinnedModels);
@@ -198,54 +259,13 @@ export class PlanCritic {
       if (result.kind === 'invalid_input') return result;
       if (result.kind === 'unconfirmed') return { kind: 'waiting_readback' as const, slot };
       if ((await checkEvidence()).manifestDigest !== manifestDigest) throw new EvidenceFailure('source_changed');
-      const receipt = DispatchReceipt.parse(result.receipt);
-      if (receipt.requestDigest !== requestDigest || state.verdicts.some(entry =>
-        entry.sessionId === receipt.sessionId || entry.invocationId === receipt.invocationId)) {
-        return deny('invalid_or_dependent_critique');
-      }
-      const served = providerVerifiedModel(receipt.usage);
-      if (!served) {
+      const built = critiqueVerdict({ context, live, slot, requestDigest, manifestDigest, inputs, authorUsage, authorModel, challenger,
+        verdicts: state.verdicts, output: result.output, receipt: result.receipt });
+      if (built.kind === 'unverified') {
         await dispatch.queueAndNotify(context, request, 'independent_family_unverified', signal);
         return { kind: 'queued' as const, slot, reason: 'independent_family_unverified' as const };
       }
-      if (served.family === authorModel.family || canonicalDigest(served) !== canonicalDigest(challenger)) {
-        return deny('invalid_or_dependent_critique');
-      }
-      const parsed = CritiqueReply.safeParse(result.output);
-      if (!parsed.success) return deny('malformed_plan_critique');
-      if (receipt.outputDigest !== canonicalDigest(parsed.data)) return deny('critique_readback_mismatch');
-      const byDiscipline = new Map(parsed.data.reviews.map(item => [item.discipline, item]));
-      const disciplines = coverage(slot);
-      if (parsed.data.reviews.length !== disciplines.length || disciplines.some(key => !byDiscipline.has(key))) {
-        return deny('malformed_plan_critique');
-      }
-      const taskIds = new Set(plan.tasks.map(task => task.path.taskId));
-      const allowed = new Set(inputs.map(item => canonicalDigest(item.ref)));
-      const evidence = parsed.data.reviews.flatMap(item => [...item.citations, ...item.objections.flatMap(objection => objection.evidence)]);
-      if (evidence.some(ref => !allowed.has(canonicalDigest(ref)))) return deny('unauthorized_critique_evidence');
-      const details = disciplines.flatMap(discipline => byDiscipline.get(discipline)!.objections.map(objection => {
-        const affectedTaskIds = [...new Set(objection.affectedTaskIds)].sort();
-        if (affectedTaskIds.length !== objection.affectedTaskIds.length || affectedTaskIds.some(taskId => !taskIds.has(taskId))) {
-          return deny('invalid_critique_task');
-        }
-        const findingId = canonicalDigest({ exactDigest, slot, discipline, ...objection, affectedTaskIds });
-        const finding: Finding = {
-          version: 1, findingId, discipline, planDigest: exactDigest, path: plan.path, state: 'open',
-          exactRevision: exactDigest, taskId: affectedTaskIds.length === 1 ? affectedTaskIds[0]! : null,
-          severity: objection.severity, objector: context.principal.subject, servedModel: served,
-          evidence: objection.evidence, previousFindingRevision: null, resolution: null,
-          dod: { version: 1, dodId: findingId, assertion: objection.reason, verificationCheckId: findingId, evidenceRequired: true },
-        };
-        return { finding, affectedTaskIds };
-      }));
-      const critique = validateCritique(context, {
-        version: 1, path: plan.path, planDigest: exactDigest, reviewer: context.principal.subject, servedModel: served,
-        disciplines, findings: details.map(item => item.finding),
-      }, live, authorUsage, receipt.usage, inputs.map(item => item.ref));
-      const verdict = Verdict.parse({ kind: 'verdict', slot, sessionId: receipt.sessionId, invocationId: receipt.invocationId,
-        receipt: receipt.receipt, usage: receipt.usage, requestDigest, evidenceDigest: manifestDigest, critique,
-        citations: [...new Map(evidence.map(ref => [canonicalDigest(ref), ref])).values()],
-        objections: details.map(({ finding, affectedTaskIds }) => ({ findingId: finding.findingId, affectedTaskIds })) });
+      const { verdict } = built;
       await this.#record(context, plan, verdict);
       state.verdicts.push(verdict);
     }

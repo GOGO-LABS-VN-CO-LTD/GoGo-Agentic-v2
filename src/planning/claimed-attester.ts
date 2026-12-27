@@ -2,12 +2,16 @@ import { z } from 'zod';
 import { ContextRequirements } from '../context/assessment.ts';
 import { providerVerifiedModel } from '../contracts/cli.ts';
 import { canonicalDigest, planBytes, planDigest } from '../contracts/digests.ts';
+import { PlanAuthoritySchema, requireLivePlan } from '../contracts/admission.ts';
+import type { PlanAuthority } from '../contracts/admission.ts';
 import { PlanVersionSchema } from '../contracts/domain.ts';
+import type { PlanVersion } from '../contracts/domain.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, DomainDenial, id, sameScope, sameSubject } from '../contracts/scope.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
 import type { Sql } from '../persistence/postgres.ts';
 import { scopeKey } from '../persistence/postgres.ts';
+import { resolveClaimedPlanBindings } from '../persistence/telegram-planning-authority.ts';
 import { requireTelegramPlanningLive } from '../persistence/telegram-planning-claim.ts';
 import { readTelegramPlanningManifest } from '../persistence/telegram-planning-manifest.ts';
 import { readClaimedScheduleEvidence } from '../persistence/telegram-planning-schedule.ts';
@@ -17,6 +21,7 @@ import { modelIdentity, pinnedCritic } from '../reasoning/routes.ts';
 import { attestCritique } from './critique-attestation.ts';
 import type { CritiqueEntry, PostgresCritiqueLedger } from './critique-ledger.ts';
 import { critiqueRequests } from './critique.ts';
+import { claimedCritiquePolicy } from './telegram-claimed-authority.ts';
 import type { PlanningClaimsBinding } from './telegram-planning-manifest.ts';
 
 // TGP-P1b I6c-2 (#574, tgp1b-i6c-design.md §1, tgp1b-i6c2-schedule.md §1): the critique attester's core, run only in the
@@ -32,7 +37,9 @@ export type ClaimedAttestation = Readonly<{ kind: 'attested'; entryId: string; e
   | Readonly<{ kind: 'parked'; code: string }>;
 
 const Attempt = z.object({ attempt_id: id, goal_id: id, plan_id: id, grant_id: id, manifest_digest: digest,
-  worker_actor: id, worker_principal: id });
+  worker_actor: id, worker_principal: id, membership_epoch: z.coerce.number().int().nonnegative(),
+  scope_epoch: z.coerce.number().int().nonnegative() });
+const Owner = z.object({ owner_actor: id, owner_id: id });
 const TurnState = z.object({ author: ClaimedAuthor.nullable(), settlement: UsageLedgerRecordSchema.nullable(), invocation: z.unknown() });
 const SealedRequests = z.array(z.strictObject({ requestDigest: digest })).min(1).max(8);
 
@@ -76,14 +83,27 @@ export class ClaimedCritiqueAttester {
     return { plan: PlanVersionSchema.parse(saved.candidate), entry: saved.body as CritiqueEntry };
   }
 
+  async #live(sql: Sql, context: TenantContext, binding: PlanningClaimsBinding, plan: PlanVersion,
+    attempt: z.infer<typeof Attempt>): Promise<PlanAuthority> {
+    // No artifact key in this process: the resolver's evidence reader is never called here, and refuses if it were.
+    const bindings = await resolveClaimedPlanBindings(sql, context, plan.path, { binding: () => binding,
+      open: () => Promise.reject(new DomainDenial('claimed_attester_no_artifact_key')) }) ?? deny('claimed_attester_live');
+    const owner = Owner.safeParse((await sql.query('SELECT owner_actor, owner_id FROM v2.goals WHERE scope_id = $1 AND goal_id = $2',
+      [scopeKey(plan.path.scope), plan.path.goalId])).rows[0]).data ?? deny('claimed_attester_live');
+    return PlanAuthoritySchema.parse({ version: 1, plan, owner: { actorId: owner.owner_actor, principalId: owner.owner_id },
+      membershipEpoch: attempt.membership_epoch, scopeEpoch: attempt.scope_epoch, revision: plan.revision,
+      effectiveConfigDigest: bindings.effectiveConfigDigest, grantSnapshotDigest: bindings.grantSnapshotDigest,
+      budgetPolicyDigest: bindings.budgetPolicyDigest });
+  }
+
   async #schedule(sql: Sql, context: TenantContext, attemptId: string) {
     const binding = this.binding();
     if (context.channel !== 'worker' || context.principal.role !== 'service' || !sameScope(context.principal.scope, binding.scope)) {
       return deny('claimed_attester_worker');
     }
     const scope = scopeKey(binding.scope);
-    const rows = (await sql.query(`SELECT attempt_id, goal_id, plan_id, grant_id, manifest_digest, worker_actor, worker_principal
-      FROM v2.telegram_planning_attempts WHERE scope_id = $1 AND attempt_id = $2`, [scope, attemptId])).rows;
+    const rows = (await sql.query(`SELECT attempt_id, goal_id, plan_id, grant_id, manifest_digest, worker_actor, worker_principal,
+      membership_epoch, scope_epoch FROM v2.telegram_planning_attempts WHERE scope_id = $1 AND attempt_id = $2`, [scope, attemptId])).rows;
     if (rows.length !== 1) return deny('claimed_attester_attempt');
     const attempt = Attempt.parse(rows[0]);
     if (!sameSubject({ actorId: attempt.worker_actor, principalId: attempt.worker_principal }, context.principal.subject)) {
@@ -141,9 +161,11 @@ export class ClaimedCritiqueAttester {
     const entries = new Set(evidence.manifest.map(item => canonicalDigest(item)));
     if (plan.planning.provenance.some(item => !entries.has(canonicalDigest(item)))) return deny('claimed_attester_provenance');
     if (claims.skillDigests.length !== 1) return deny('claimed_critique_skill_ambiguous');
-    const profile = claims.critique.profile;
-    const policy = { effectiveConfigDigest: plan.effectiveConfigDigest, ownerEnabledCompact: profile === 'compact', infrastructure: false,
-      securitySensitive: profile === 'specialist', skillDigest: claims.skillDigests[0]! };
+    // The live plan authority, from the same resolver the publish uses (binding facts: budget window, release models,
+    // registered launchers; the attempt's epochs and the Goal's Owner): the sealed candidate must be bound to exactly it.
+    const live = await this.#live(sql, context, binding, plan, attempt);
+    requireLivePlan(context, live);
+    const policy = claimedCritiquePolicy(claims, live.effectiveConfigDigest);
     const requests = critiqueRequests(plan, policy, ContextRequirements.parse(claims.requirements), evidence.evidence, evidence.manifestDigest);
     if (!plan.skillDigests.includes(policy.skillDigest)) return deny('claimed_attester_requests');
     if (requests.length !== sealed.length || requests.some((request, index) => canonicalDigest(request) !== sealed[index])) {

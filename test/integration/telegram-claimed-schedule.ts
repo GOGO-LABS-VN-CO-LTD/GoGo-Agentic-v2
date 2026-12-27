@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { z } from 'zod';
 import { provenanceManifest } from '../../src/context/collection.ts';
-import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, planDigest } from '../../src/contracts/digests.ts';
+import { PlanVersionSchema } from '../../src/contracts/domain.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { DenialJournal } from '../../src/persistence/journal.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
@@ -115,6 +116,20 @@ export async function telegramClaimedScheduleCase(t: TestContext, db: { admin: C
   await expire(1, new Date(Date.now() - 1000).toISOString());
   parked(await attesterOf(first).schedule(first.worker, first.claimRef.attemptId), /^claimed_schedule_document$/u);
   await expire(1, earlier);
+  assert.deepEqual(await rows(first), []);
+
+  // A sealed candidate not bound to the live plan authority (its config digest is not the one the resolver derives from
+  // the binding facts): every earlier fact still agrees, the live check parks, nothing written.
+  const handoff = z.object({ candidate: z.unknown(), candidate_digest: z.string() }).parse((await withConnection(db.admin, sql => sql.query(
+    'SELECT candidate, candidate_digest FROM v2.telegram_planning_handoffs WHERE scope_id = $1 AND attempt_id = $2',
+    [scope, first.claimRef.attemptId]))).rows[0]);
+  const drifted = PlanVersionSchema.parse({ ...PlanVersionSchema.parse(handoff.candidate), effectiveConfigDigest: 'f'.repeat(64) });
+  const setHandoff = (candidate: unknown, candidateDigest: string) => superuser(`UPDATE v2.telegram_planning_handoffs
+    SET candidate = $3::jsonb, candidate_digest = $4 WHERE scope_id = $1 AND attempt_id = $2`,
+  [scope, first.claimRef.attemptId, JSON.stringify(candidate), candidateDigest]);
+  assert.equal(await setHandoff(drifted, planDigest(drifted)), 1);
+  parked(await attesterOf(first).schedule(first.worker, first.claimRef.attemptId), /^stale_plan_binding$/u);
+  assert.equal(await setHandoff(handoff.candidate, handoff.candidate_digest), 1);
   assert.deepEqual(await rows(first), []);
 
   // Expired export grant: parked at the fence or at the export grant, nothing written.

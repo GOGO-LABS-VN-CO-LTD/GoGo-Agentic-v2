@@ -13,7 +13,7 @@ import { sameGrant } from '../contracts/identity.ts';
 import { SignedRunRenewalSchema } from '../contracts/run-renewal.ts';
 import { digest, id, revision, sameGoal } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
-import { opaqueWorkflowId, project } from '../temporal/wire.ts';
+import { opaqueWorkflowId, project, stepSchema } from '../temporal/wire.ts';
 import { goalKey, HeadSchema, runRenewalRoots, workflowKey } from './commands.ts';
 import { scopeKey } from './postgres.ts';
 import type { Sql } from './postgres.ts';
@@ -92,8 +92,10 @@ export async function proveRenewalContinuity(sql: Sql, binding: RenewalBinding, 
     // Step `sequence` is the n-th renewal back from the head; it committed revision `revision`.
     const sequence = head.sequence - n + 1;
     const committedRevision = head.revision - n + 1;
+    const previous = sequence - 1 === 0 ? null : steps.get(sequence - 1)?.token;
+    if (previous === undefined) return null;
     const edge = renewalStep(binding, head, sequence, committedRevision, allowedActionsDigest,
-      outbox.get(sequence), evidence.get(sequence), steps.get(sequence));
+      outbox.get(sequence), evidence.get(sequence), steps.get(sequence), previous);
     if (!edge) return null;
     edges.unshift(edge);
     const cutoff = sequence - 1;
@@ -108,7 +110,7 @@ export async function proveRenewalContinuity(sql: Sql, binding: RenewalBinding, 
 
 function renewalStep(binding: RenewalBinding, head: z.infer<typeof HeadSchema>, sequence: number, committedRevision: number,
   allowedActionsDigest: string, row: z.infer<typeof outboxRow> | undefined, evidence: z.infer<typeof evidenceRow> | undefined,
-  step: z.infer<typeof stepRow> | undefined): RenewalEdge | null {
+  step: z.infer<typeof stepRow> | undefined, previousToken: string | null): RenewalEdge | null {
   const { path, environmentId, plan, approval } = binding;
   if (!row || !evidence || !step || row.workflow_control !== null) return null;
   const event = EventSchema.safeParse(row.body).data;
@@ -122,6 +124,12 @@ function renewalStep(binding: RenewalBinding, head: z.infer<typeof HeadSchema>, 
   const successor = edgeRef.safeParse({ grantId: evidence.successor_id, revision: evidence.successor_revision,
     revokeEpoch: evidence.successor_epoch }).data;
   if (!predecessor || !successor) return null;
+  // The projection writer's own token (GoalOrder.commit): the digest of the whole step, chained to the previous
+  // token. Checked at every step, so no intermediate receipt can be swapped while both ends still match.
+  const projected = stepSchema.safeParse({ ref: { goal: head.workflow_key, lineage: head.workflow_lineage },
+    before: { sequence: sequence - 1, token: previousToken }, pending: project(event, row.workflow_control),
+    phase: step.phase, wait: step.wait ?? null, admission: step.approval_requested }).data;
+  if (!projected || step.token !== canonicalDigest(projected)) return null;
   const ok = event.sequence === sequence && event.kind === 'goal_phase' && sameGoal(event.path, path)
     && event.commandId === commandId && event.eventId === commandId && event.correlationId === commandId
     && event.scopeEpoch === binding.scopeEpoch

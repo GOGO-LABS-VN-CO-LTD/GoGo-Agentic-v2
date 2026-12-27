@@ -337,6 +337,32 @@ export class Scheduler {
     });
   }
 
+  // The #544 legacy-proof verifier's CP2 check (#587 F-01): the same tuple, plan and checkpoint check as `resume`,
+  // renewal continuity included. Its caller already holds the Goal row FOR UPDATE in the absence writer and waits for this
+  // answer, so this reads the head without a row lock: a FOR UPDATE from the verifier's own connection would wait on that
+  // writer, which waits on the verifier. The writer's lock keeps the head fixed for the duration of this read.
+  // Writes nothing; the claim decision stays with `resume`.
+  verifyResumeCheckpoint(context: TenantContext, input: ResumeClaim): Promise<boolean> {
+    requireWorker(context);
+    const request = ResumeClaimSchema.parse(input);
+    const { path, planDigest, scopeEpoch, predecessorRequestId, checkpointDigest, expectedGeneration } = request;
+    requireContext(context, path.scope, context.scopeEpoch);
+    return this.broker.run(context, dispatch, async sql => {
+      const { rows: [authority] } = await sql.query('SELECT v2.claim_successor_dispatch($1,$2) AS allowed', [...goalKey(path)]);
+      if (authority?.allowed !== true) return deny('scheduler_resume_denied');
+      const prior = await readSchedulerClaim(sql, path.scope, predecessorRequestId);
+      if (!prior || !sameTask(prior.claim.path, path) || prior.claim.planDigest !== planDigest
+          || prior.claim.scopeEpoch !== scopeEpoch) return false;
+      const { rows: heads } = await sql.query('SELECT * FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)', [...goalKey(path)]);
+      if (heads.length !== 1) return false;
+      const head = HeadSchema.parse(heads[0]);
+      if (head.plan_id !== path.planId || head.scope_epoch !== scopeEpoch || head.recovery_generation !== expectedGeneration) return false;
+      const current = await currentPlan(sql, context, request, head);
+      if (!current || current.approvalId !== prior.claim.approvalId) return false;
+      return !!await checkClaimCheckpoint(sql, path, checkpointDigest, prior.claim, renewalContinuity(sql, request, current));
+    });
+  }
+
   // Read-only twin of `resume` for the host kit (#587): the same tuple, receipt, head, plan and checkpoint checks
   // (including renewal continuity) plus the three renewal tips, in one READ ONLY snapshot with no turn lock, no Goal
   // lock and no write. `committed`: the receipt for exactly this tuple exists, resume replays it. `ready`: no receipt,

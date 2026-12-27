@@ -35,10 +35,11 @@ import type { PrincipalBroker } from '../src/persistence/principal-broker.ts';
 import { ConnectionBroker, scopeKey, transaction, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import { readLegacyProofBytes } from '../src/execution/internal/legacy-publish-absence.ts';
-import { checkClaimCheckpoint, commitRunCheckpoint, readRunCheckpoint } from '../src/persistence/run-checkpoint.ts';
+import { commitRunCheckpoint, readRunCheckpoint } from '../src/persistence/run-checkpoint.ts';
 import { g5EffectiveBase, requireReplanReconciliation } from '../src/persistence/replan.ts';
 import { gogoGoal, OwnerReview } from '../src/planning/review-ingress.ts';
 import { completedTasks, isDispatchableGoalHead, readClaimSuccession, readSchedulerClaim, ResumeClaimSchema, Scheduler } from '../src/scheduler/claim.ts';
+import type { ResumeClassification } from '../src/scheduler/claim.ts';
 import type { PilotFenceResult } from '../src/temporal/ingress.ts';
 import { describePreplanExecution, GoalIngress, pilotPlanningFence, pilotReplanFence } from '../src/temporal/ingress.ts';
 import { opaqueWorkflowId, workflowQueues } from '../src/temporal/wire.ts';
@@ -1466,8 +1467,8 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
             const legacyProof = ownerProof ? {
               bytes: await permitted('publish_absence_unproven', () => Promise.resolve(readLegacyProofBytes(ownerProof))),
               checkpointDigest: request.checkpointDigest, generation: request.expectedGeneration,
-              verifyCheckpoint: () => db.run(context, dispatchRead, async sql =>
-                !!await checkClaimCheckpoint(sql, taskPath, request.checkpointDigest, claim)),
+              // #587 F-01: the same continuity-aware CP2 check as resume, read while the absence writer holds the Goal row lock.
+              verifyCheckpoint: () => scheduler.verifyResumeCheckpoint(context, request),
             } : undefined;
             return dispatchPilot(config, host, [
               'reconcile', path.goalId, request.planDigest, String(request.scopeEpoch), request.predecessorRequestId,
@@ -1507,18 +1508,27 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
       // with no turn or Goal lock, no write, no Temporal and no model start. `drift` exits 1.
       const context = worker!.context;
       const readClaim = { ...dispatchRead, readOnly: true } as const;
+      const counter = z.string().regex(/^(0|[1-9][0-9]*)$/u).transform(Number);
+      const tuple = { planDigest: digest.parse(reviewId), scopeEpoch: counter.parse(confirmation),
+        predecessorRequestId: claimRequestId!, checkpointDigest: digest.parse(args[5]), expectedGeneration: counter.parse(args[6]),
+        commandId: id.parse(args[7]) };
+      const print = (task: { planId: string | null; taskId: string | null }, classified: ResumeClassification) => {
+        const record = { probe: 'resume-classification', goalId: goalPath.goalId, ...task, ...tuple, ...classified };
+        return JSON.parse(canonicalize(1, record)) as typeof record;
+      };
+      // Bound to the command's own Goal, as resume-claim is: a missing predecessor, or one of another Goal in the
+      // same scope, is drift on this tuple, never a classification of the other Goal.
       const predecessor = await db.run(context, readClaim, sql => readSchedulerClaim(sql, path.scope, claimRequestId!));
-      requirePilot(predecessor, 'resume_probe_claim');
-      const request = ResumeClaimSchema.parse({ path: predecessor.claim.path, planDigest: digest.parse(reviewId),
-        scopeEpoch: z.string().regex(/^(0|[1-9][0-9]*)$/u).transform(Number).parse(confirmation),
-        predecessorRequestId: predecessor.claim.requestId, checkpointDigest: args[5],
-        expectedGeneration: z.string().regex(/^(0|[1-9][0-9]*)$/u).transform(Number).parse(args[6]), commandId: args[7] });
+      if (!predecessor || !sameGoal(predecessor.claim.path, goalPath)) {
+        const observedAt = await db.run(context, readClaim, async sql =>
+          z.date().parse((await sql.query('SELECT clock_timestamp() AS now')).rows[0]?.now).toISOString());
+        return print({ planId: null, taskId: null }, { status: 'drift', reasons: ['predecessor_claim'], checkpoint: null,
+          renewalSteps: 0, successor: null, renewals: [], observedAt });
+      }
+      const request = ResumeClaimSchema.parse({ path: { ...predecessor.claim.path, scope: goalPath.scope, goalId: goalPath.goalId },
+        ...tuple });
       const classified = await schedulerFor(request).scheduler.classifyResume(context, request);
-      const record = { probe: 'resume-classification', goalId: request.path.goalId, planId: request.path.planId,
-        taskId: request.path.taskId, planDigest: request.planDigest, scopeEpoch: request.scopeEpoch,
-        predecessorRequestId: request.predecessorRequestId, checkpointDigest: request.checkpointDigest,
-        expectedGeneration: request.expectedGeneration, commandId: request.commandId, ...classified };
-      return JSON.parse(canonicalize(1, record)) as typeof record;
+      return print({ planId: request.path.planId, taskId: request.path.taskId }, classified);
     }
     if (verb === 'renew-export') {
       const [, , kind, successorId, commandId, nonce, ttlSeconds] = args;
@@ -1756,6 +1766,10 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
     return { ...claim, admitted: true };
   } catch (error) {
     if (replan && error instanceof DomainDenial) throw new PilotBlocked(error.message, { cause: error });
+    // #587: a resume with another command ID than the committed succession is refused as BLOCKED, like any other gate.
+    if (verb === 'resume-claim' && error instanceof DomainDenial && error.message === 'command_id_conflict') {
+      throw new PilotBlocked(error.message, { cause: error });
+    }
     throw error;
   } finally { await connection.close(); }
 }

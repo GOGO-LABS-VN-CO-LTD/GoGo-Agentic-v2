@@ -1027,7 +1027,11 @@ resume được sau khi gia hạn lại cả ba grant. **Không chạy lại
 Gọi `resume-claim` với đúng tuple CP2 (checkpoint digest, generation) và một
 command ID cố định cho lượt resume. Mất ACK hoặc restart thì gọi lại với **đúng
 command ID đó** để nhận lại receipt đã commit; command ID khác trả
-`BLOCKED command_id_conflict` và không claim. Product chỉ chấp nhận Goal head
+`BLOCKED command_id_conflict` và không claim. Mỗi predecessor vẫn chỉ có tối đa
+một succession (ràng buộc của migration 0069 không đổi); điểm mới là replay thành
+công phải dùng đúng command ID của succession đó. Áp dụng cho cả `--legacy-proof`:
+verifier #544 kiểm CP2 bằng cùng phép chứng minh renewal, trong lúc writer absence
+đang giữ khoá dòng Goal. Product chỉ chấp nhận Goal head
 đã đổi khi chứng minh được mọi bước từ cutoff tới head là renewal của cùng scope,
 Goal, logical RUN, generation, plan, approval và request revision, nằm trên chuỗi
 predecessor→successor của root renewal; nếu thiếu bằng chứng thì
@@ -1051,7 +1055,8 @@ hay model. Stdout là một dòng JSON canonical:
   (`renewal_expired:<kind>`); gia hạn các kind đó rồi probe lại.
 - `ready`: CP2 chứng minh được và cả ba tip còn hạn; được gọi `resume-claim`.
   `ready` không thay kiểm tra trong `resume-claim`.
-- `drift` (exit 1): không resume tuple này. Lý do: `predecessor_claim`,
+- `drift` (exit 1): không resume tuple này. Lý do: `predecessor_claim` (thiếu
+  predecessor hoặc predecessor thuộc Goal khác với `<goalId>` của lệnh),
   `terminal`, `goal_head_binding`, `receipt_binding` (receipt khác command ID hoặc
   tuple), `recovery_generation`, `plan_binding`, `checkpoint` (head không chứng minh
   được là CP2 cộng renewal), `renewal_chain:<kind>` (chuỗi bị thu hồi hoặc gãy).

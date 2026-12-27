@@ -435,8 +435,14 @@ void test('#576 F-04 bearer credentials are redacted for any scheme case and any
   assert.match(result.output, /Bearer <redacted> trailing/);
 });
 
+function replacePasswordFileWithDirectory(run: string) {
+  const passwordPath = join(run, 'secrets/pg-admin-password');
+  rmSync(passwordPath);
+  mkdirSync(passwordPath);
+}
+
 for (const [name, prepare] of [
-  ['an unreadable secret file', (run: string) => chmodSync(join(run, 'secrets/pg-admin-password'), 0o000)],
+  ['an unreadable secret file', replacePasswordFileWithDirectory],
   ['a removed secret file', (run: string) => rmSync(join(run, 'secrets/gate-dsn'))],
   ['a stack.env without the JWT secret', (run: string) => writeFileSync(join(run, 'stack.env'), `F05_RUN_ID=${runId}\n`)],
 ] as const) {
@@ -454,7 +460,7 @@ void test('#576 F-05 dump_logs on teardown withholds logs the same way', t => {
   writeFileSync(join(run, 'ports.env'), '');
   const logs = join(work, 'services.txt');
   writeFileSync(logs, 'gate | password admin-secret\n');
-  chmodSync(join(run, 'secrets/pg-admin-password'), 0o000);
+  replacePasswordFileWithDirectory(run);
   const result = oracleWith({ F05_STUB_SERVICE_LOGS: logs }, 'down', run);
   assert.equal(result.status, 0, result.output);
   assert.ok(!result.output.includes('admin-secret'));

@@ -3,13 +3,14 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
 import { z } from 'zod';
-import { containerPreloadRefs, guestInstallArgs, guestSlotArgs } from '../../tools/ci-guest-like.ts';
+import { containerPreloadRefs, guestInstallArgs, guestSlotArgs, replaysLegacyRelease } from '../../tools/ci-guest-like.ts';
+import { lockManifest, replayLockSources, replayWarmLocks, type HostParser } from '../../tools/replay-locks.ts';
 import { transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { v2UnitShard } from '../../tools/ci-shards.ts';
 import { gateCommand, policySchema } from '../../tools/trusted-admission/contract.ts';
@@ -398,12 +399,19 @@ void test('container commands enforce offline install and read-only guest slots'
   assert.ok(install.includes('NPM_CONFIG_GLOBALCONFIG=/dev/null'));
   assert.ok(!install.some(arg => arg.startsWith('NPM_CONFIG_USERCONFIG=')));
   assert.ok(!install.some(arg => arg.includes('/v2-tmp')));
+  const replaying = roster.filter(gate => replaysLegacyRelease(gateCommand(gate, roster))).map(gate => gate.slot);
+  assert.deepEqual(replaying, ['integration-v2-unit-a', 'integration-postgres-b-recovery-resume', 'integration-temporal-pilot-critique-b']);
   for (const [index, gate] of roster.entries()) {
     const args = slots[index] ?? assert.fail(gate.slot);
+    // #590: only a replaying slot reads the warmed npm cache, and only read-only.
+    const replay = replaying.includes(gate.slot);
     assert.deepEqual(mounts(args), [
       ...common, 'type=bind,src=/stage/modules,dst=/checkout/node_modules,readonly',
-      'type=bind,src=/stage/dist,dst=/checkout/dist',
-    ]);
+      'type=bind,src=/stage/dist,dst=/checkout/dist', ...(replay ? ['type=bind,src=/stage/cache,dst=/cache,readonly'] : []),
+    ], gate.slot);
+    for (const env of ['NPM_CONFIG_CACHE=/cache', 'NPM_CONFIG_LOGS_MAX=0', 'NPM_CONFIG_GLOBALCONFIG=/dev/null']) {
+      assert.equal(args.includes(env), replay, gate.slot + ' ' + env);
+    }
     assert.deepEqual(args.slice(-5), ['npm', '--ignore-scripts', 'run', '--silent', gateCommand(gate, roster)]);
     if (gate.kind === 'check' || v2UnitShard(gate.slot)) {
       assert.deepEqual(tmpfs(args), ['/tmp:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700']);
@@ -433,4 +441,76 @@ void test('#580 the containers leg preloads the runtime pins only, never the F-0
   const script = readFileSync(new URL('tools/ci-guest-like.ts', root), 'utf8');
   assert.ok(script.includes('daemon = startIsolatedDaemon(work, daemonName, containerPreloadRefs(lock.images), nodeImage.ref);'));
   assert.doesNotMatch(script, /startIsolatedDaemon\([^)]*lock\.images\.map/);
+});
+
+void test('#590 the warm manifest comes from the approved lock, so a new dependency warms beside the old package.json', () => {
+  // The live pair is in sync in every repository state, so the derived manifest matches it field for field.
+  const live = readFileSync(new URL('package-lock.json', root));
+  const liveManifest = JSON.parse(readFileSync(new URL('package.json', root), 'utf8')) as Record<string, unknown>;
+  const derived = JSON.parse(lockManifest(live)) as Record<string, unknown>;
+  for (const field of ['name', 'version', 'dependencies', 'devDependencies', 'engines']) {
+    assert.deepEqual(derived[field], liveManifest[field], field);
+  }
+  assert.deepEqual(Object.keys(derived), ['name', 'version', 'dependencies', 'devDependencies', 'engines']);
+  // Fixed old/new inputs: the protected manifest is the old one, the approved candidate lock adds a dependency.
+  const root0 = { name: 'gogo-agentic-v2', version: '0.0.0', dependencies: { zod: '4.6.7' },
+    devDependencies: { tsx: '4.21.0' }, engines: { node: '>=22' } };
+  const oldManifest = { ...root0, private: true, type: 'module', scripts: { check: 'true' } };
+  const lockOf = (rootPackage: typeof root0) => Buffer.from(JSON.stringify({ name: rootPackage.name, version: rootPackage.version,
+    lockfileVersion: 3, requires: true, packages: { '': rootPackage } }));
+  const newRoot = { ...root0, dependencies: { ...root0.dependencies, 'libsodium-wrappers': '0.8.4' } };
+  assert.deepEqual(JSON.parse(lockManifest(lockOf(root0))), root0);
+  const next = JSON.parse(lockManifest(lockOf(newRoot))) as typeof newRoot;
+  assert.equal(next.dependencies['libsodium-wrappers'], '0.8.4');
+  assert.equal((oldManifest.dependencies as Record<string, string>)['libsodium-wrappers'], undefined);
+  assert.ok(!('scripts' in next) && !('type' in next));
+  for (const field of ['workspaces', 'overrides', 'scripts']) {
+    const refused = JSON.parse(lockOf(root0).toString('utf8')) as { packages: Record<string, Record<string, unknown>> };
+    refused.packages['']![field] = field === 'workspaces' ? ['x'] : {};
+    assert.throws(() => lockManifest(Buffer.from(JSON.stringify(refused))), /unrecognized/iu, field);
+  }
+  assert.throws(() => lockManifest(Buffer.from(JSON.stringify({ lockfileVersion: 2, packages: { '': { name: 'x' } } }))));
+  const script = readFileSync(new URL('tools/ci-guest-like.ts', root), 'utf8');
+  assert.ok(script.includes("writeFileSync(join(directory, 'package.json'), lockManifest(bytes));"));
+  assert.doesNotMatch(script, /join\(trusted, 'package\.json'\)/u);
+});
+
+void test('#590 F-01 historical locks come from the protected fixtures; no host parser sees candidate fixture bytes', () => {
+  const work = mkdtempSync(join(tmpdir(), 'replay-warm-'));
+  try {
+    // A candidate that keeps the approved lock but swaps every fixture, both formats, for a harmless invalid file.
+    const candidate = join(work, 'candidate');
+    const invalid = Buffer.from('harmless invalid candidate fixture\n');
+    for (const entry of replayLockSources) {
+      mkdirSync(dirname(join(candidate, entry.fixture)), { recursive: true });
+      writeFileSync(join(candidate, entry.fixture), invalid);
+    }
+    const protectedRoot = fileURLToPath(root);
+    const calls: { tool: string; args: string[]; input?: Buffer | undefined }[] = [];
+    const spy: HostParser = (tool, args, options) => {
+      calls.push({ tool, args, input: options.input });
+      return execFileSync(tool, args, { ...options, maxBuffer: 16 * 1024 * 1024 });
+    };
+    const { npmLocks } = JSON.parse(readFileSync(new URL('tools/trusted-admission/guest-image/inputs.lock.json', root), 'utf8')) as { npmLocks: string[] };
+    const locks = replayWarmLocks(protectedRoot, npmLocks, work, spy);
+    assert.ok(locks.size >= 1 && [...locks.keys()].every(digest => npmLocks.includes(digest)));
+    const tars = calls.filter(call => call.tool === 'tar');
+    const packs = calls.filter(call => call.args[0] === 'index-pack');
+    assert.equal(tars.length, 2);
+    assert.equal(packs.length, 2);
+    for (const call of calls) {
+      assert.ok(!call.args.some(arg => arg.startsWith(candidate)), call.args.join(' '));
+      assert.ok(!call.input?.equals(invalid), call.args.join(' '));
+    }
+    for (const call of tars) assert.ok(call.args[1]!.startsWith(protectedRoot), call.args[1]);
+    assert.deepEqual(packs.map(call => call.input), replayLockSources.flatMap(entry => 'commit' in entry
+      ? [readFileSync(join(protectedRoot, entry.fixture))] : []));
+    assert.throws(() => replayWarmLocks(protectedRoot, [], work, spy), /package-lock\.json has no approved input pin/u);
+    // The harness passes the protected checkout, never the staged candidate source.
+    const script = readFileSync(new URL('tools/ci-guest-like.ts', root), 'utf8');
+    assert.ok(script.includes('replayWarmLocks(trusted, lock.npmLocks, work)'));
+    assert.doesNotMatch(script, /replay(?:Warm)?Locks\(config\.source/u);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 });

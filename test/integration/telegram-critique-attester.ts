@@ -406,6 +406,16 @@ async function socketJournalCases(input: { db: CaseDb; claimed: ClaimedAttempt; 
         && error.message === 'telegram_planning_receipt_invalid', JSON.stringify(body.outcome ?? 'missing'));
       assert.deepEqual(await counts(input.crash), { sessions: 1, receipts: 0, observations: 0, settlements: 0 });
     }
+    // I6c-3 step 1 (tgp1b-park-clear-decision.md): the worker's retry found the start in progress and parked the slot for
+    // reconciliation. Its trusted readback before the supervisor's restart: the same park, nothing written.
+    const crashPark = { stage: 'critic', code: 'claimed_planning_reconciliation_required', slot: input.crash.slot,
+      requestDigest: canonicalDigest(input.crash) } as const;
+    const readback = () => input.compose(input.sealed, input.challenger, undefined, client).claimed
+      .readback(claimed.worker, attemptId, [input.crash], crashPark, signal);
+    assert.deepEqual(await run(input.crash), { kind: 'unconfirmed' });
+    assert.deepEqual(await readback(), { kind: 'parked', ...crashPark });
+    assert.deepEqual([spawned.length, await counts(input.crash), await slotVerdicts(input.crash)],
+      [1, { sessions: 1, receipts: 0, observations: 0, settlements: 0 }, 0]);
     // The restart: only key v2 is held, and its sealer fails if called. The journaled v1 envelope is committed as is.
     const events: string[] = [];
     const rotated = { ...testCritiqueObservationSealer(critiqueObservationTestRing({ 'critique-observation-test-v2': randomBytes(32) }),
@@ -418,11 +428,34 @@ async function socketJournalCases(input: { db: CaseDb; claimed: ClaimedAttempt; 
     const committed = await one('SELECT observation FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2', [scope, record.turn.turnId]);
     assert.deepEqual(committed?.observation, record.observed.envelope);
     assert.equal(record.observed.envelope.keyId, 'critique-observation-test-v1');
-    // The worker's retry settles from the receipt (no dispatch); the attester writes one verdict.
+    // Observed, raced with a revoke: the Owner's direct-input authorization is revoked before the readback. The attester's
+    // live recheck denies the verdict: parked at `verdict` (terminal in the durable state: readbackClaimedPark), no verdict
+    // written, no new start.
+    const authorizationId = claimed.claims.directInputUse?.authorizationId;
+    assert.ok(authorizationId);
+    const setRevoked = (expression: string) => withConnection(db.admin, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL session_replication_role = replica');
+      return (await sql.query(`UPDATE v2.telegram_planning_input_authorizations SET revoked_at = ${expression}
+        WHERE scope_id = $1 AND authorization_id = $2`, [scope, authorizationId])).rowCount;
+    }));
+    assert.equal(await setRevoked('now()'), 1);
+    const revoked = await readback();
+    assert.ok(revoked.kind === 'parked' && revoked.stage === 'verdict' && revoked.slot === crashPark.slot
+      && revoked.requestDigest === crashPark.requestDigest && /^(planning_[a-z_]+|claimed_schedule_direct_input)$/u.test(revoked.code),
+    JSON.stringify(revoked));
+    assert.deepEqual([spawned.length, await slotVerdicts(input.crash)], [1, 0]);
+    assert.equal(await setRevoked('NULL'), 1);
+    // Observed: the readback settles from the receipt (no dispatch, no new start) and the attester writes the slot's one
+    // verdict; the slot resolves. A replayed readback (lost reply) answers the committed verdict as is: still one. The
+    // worker's retry then settles the same, without dispatching.
+    const resolved = await readback();
+    assert.deepEqual(resolved, { kind: 'resolved', slot: crashPark.slot, requestDigest: crashPark.requestDigest });
+    assert.equal(leaks(JSON.stringify(resolved)), false);
+    assert.deepEqual(await readback(), resolved);
+    assert.equal(await slotVerdicts(input.crash), 1);
     const retried = await run(input.crash);
     assert.deepEqual(retried, { kind: 'observed' });
     assert.equal(leaks(JSON.stringify(retried)), false);
-    assert.equal((await attester.verdict(claimed.worker, attemptId, input.crash.slot, canonicalDigest(input.crash))).kind, 'attested');
     assert.deepEqual([spawned.length, await counts(input.crash), await slotVerdicts(input.crash)],
       [1, { sessions: 1, receipts: 1, observations: 1, settlements: 1 }, 1]);
 

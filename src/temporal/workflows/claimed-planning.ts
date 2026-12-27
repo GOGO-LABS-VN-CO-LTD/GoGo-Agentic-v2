@@ -4,8 +4,9 @@
 // the publish do not run: a duplicate wake, a replay or a re-run that answers again keeps the first park. Two codes are
 // the critic's own: `claimed_critic_unavailable` (the settled invocation reported nothing) and
 // `claimed_planning_reconciliation_required` (the start's outcome is not known; it waits for the trusted readback). Any
-// other code is the attester's park. Scheduling (the Goal workflow under `patched('telegram-claimed-planning-v1')`) and
-// what may clear a park (a durable Owner command or disposition at the right revision) are I6c-3.
+// other code is the attester's park. Scheduling (the Goal workflow under `patched('telegram-claimed-planning-v1')`) is
+// I6c-3. No Owner command clears a park (tgp1b-park-clear-decision.md); the only transition out of one is the guarded
+// trusted readback below.
 export const claimedCriticParkCodes = ['claimed_critic_unavailable', 'claimed_planning_reconciliation_required'] as const;
 
 // Validated by the strict wire schemas in schema.ts (claimedPlanningSchema, claimedCritiqueReplySchema). The stage says
@@ -31,4 +32,39 @@ export function recordClaimedCritique(state: ClaimedPlanning, reply: ClaimedCrit
 // The next slot and the publish run only while the attempt is not parked.
 export function claimedMayProceed(state: ClaimedPlanning) {
   return state.park === null;
+}
+
+// I6c-3 step 1 (tgp1b-park-clear-decision.md): the trusted readback of a `critic` /
+// `claimed_planning_reconciliation_required` park, on the same attempt and invocation. The worker reads the slot's
+// settlement from storage (zero new starts) and, when observed and matching, asks the attester for the slot's verdict once.
+export const claimedReadbackParkCode = 'claimed_planning_reconciliation_required';
+export type ClaimedReadbackAsk = { attemptId: string; slot: string; requestDigest: string };
+export type ClaimedReadbackReply = { kind: 'resolved'; slot: string; requestDigest: string }
+  | { kind: 'parked'; stage: 'critic' | 'verdict'; code: string; slot: string; requestDigest: string }
+  | { kind: 'invalid_input'; code: string };
+
+// The readback the state asks for: only an attempt parked at its critic slot with the reconciliation code has one.
+export function claimedReadbackAsk(state: ClaimedPlanning): ClaimedReadbackAsk | null {
+  const park = state.park;
+  if (park?.stage !== 'critic' || park.code !== claimedReadbackParkCode) return null;
+  return { attemptId: state.attemptId, slot: park.slot, requestDigest: park.requestDigest };
+}
+
+// The guarded transition. The reply applies only when the state still holds the exact park it was asked about (same
+// attempt, stage, code, slot and request digest) and the reply names that slot and digest; anything else (a stale or
+// duplicate reply, a reply for another attempt, slot or digest, a park already moved on) leaves the state unchanged.
+// resolved → the park clears (the slot's verdict is attested); still unknown → unchanged; `claimed_critic_unavailable` or an
+// attester denial at `verdict` → that park replaces it (terminal for the attempt: a retry is a new attempt).
+// `invalid_input` leaves the state as it is: malformed output is the attempt's invalid input, handled like the critique's.
+export function readbackClaimedPark(state: ClaimedPlanning, asked: ClaimedReadbackAsk, reply: ClaimedReadbackReply): ClaimedPlanning {
+  const current = claimedReadbackAsk(state);
+  if (!current || current.attemptId !== asked.attemptId || current.slot !== asked.slot || current.requestDigest !== asked.requestDigest) {
+    return state;
+  }
+  if (reply.kind === 'invalid_input' || reply.slot !== asked.slot || reply.requestDigest !== asked.requestDigest) return state;
+  if (reply.kind === 'resolved') return { ...state, park: null };
+  if (reply.stage === 'critic' && reply.code === claimedReadbackParkCode) return state;
+  const { kind, ...park } = reply;
+  void kind;
+  return { ...state, park };
 }

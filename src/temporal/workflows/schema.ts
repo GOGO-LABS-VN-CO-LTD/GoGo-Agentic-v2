@@ -3,7 +3,7 @@ import { ApplicationFailure, patched } from '@temporalio/workflow';
 import { GoalStateSchema } from '../../contracts/domain.ts';
 import { digest, id, revision } from '../../contracts/scope.ts';
 import { blockReasons } from './protocol.ts';
-import type { ClaimedCritiqueReply, ClaimedPark, ClaimedPlanning } from './claimed-planning.ts';
+import type { ClaimedCritiqueReply, ClaimedPark, ClaimedPlanning, ClaimedReadbackAsk, ClaimedReadbackReply } from './claimed-planning.ts';
 import type { ControlActivities, GoalRef, Incident, Operation, ReasoningActivities, Recovery, RecoveryActivities, Snapshot } from './protocol.ts';
 
 export const cursorSchema = z.strictObject({ sequence: revision, token: digest.nullable() }).refine(
@@ -115,6 +115,13 @@ export const claimedCritiqueReplySchema = z.union([
   z.strictObject({ kind: z.literal('parked'), stage: z.enum(['critic', 'verdict']), ...claimedSlotPark }),
   z.strictObject({ kind: z.literal('invalid_input'), code: claimedCode }),
 ]) satisfies z.ZodType<ClaimedCritiqueReply>;
+// I6c-3 step 1: the trusted readback's ask and reply (resolved names the slot it attested; nothing else is carried).
+export const claimedReadbackAskSchema = z.strictObject({ attemptId: id, slot: claimedSlot, requestDigest: digest }) satisfies z.ZodType<ClaimedReadbackAsk>;
+export const claimedReadbackReplySchema = z.union([
+  z.strictObject({ kind: z.literal('resolved'), slot: claimedSlot, requestDigest: digest }),
+  z.strictObject({ kind: z.literal('parked'), stage: z.enum(['critic', 'verdict']), ...claimedSlotPark }),
+  z.strictObject({ kind: z.literal('invalid_input'), code: claimedCode }),
+]) satisfies z.ZodType<ClaimedReadbackReply>;
 
 const reasoningQueueSchema = z.string().min(1);
 // Older runs omit the recovery driver state and newer bookkeeping fields.

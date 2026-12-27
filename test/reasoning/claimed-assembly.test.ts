@@ -14,8 +14,8 @@ import type { ClaimedAuthorityInput } from '../../src/planning/telegram-claimed-
 import type { TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { critiqueEvidenceReader } from '../../src/planning/critique-ledger.ts';
 import { assembleClaimedCandidate, claimedCritique, claimedCritiqueRequests } from '../../src/reasoning/claimed-assembly.ts';
-import { claimedCritiqueDispatch, claimedPublishCommand, publishClaimedCandidate } from '../../src/reasoning/claimed-critique.ts';
-import type { ClaimedCriticPorts } from '../../src/reasoning/claimed-critique.ts';
+import { ClaimedCritic, claimedCritiqueDispatch, claimedPublishCommand, publishClaimedCandidate } from '../../src/reasoning/claimed-critique.ts';
+import type { ClaimedCriticPorts, ClaimedCriticReply } from '../../src/reasoning/claimed-critique.ts';
 import { ClaimedTurnInProgress } from '../../src/persistence/telegram-planning-start.ts';
 import { criticSlot } from '../../src/persistence/telegram-planning-turns.ts';
 import { productionCriticRoute } from '../../src/entry/production-planning.ts';
@@ -232,7 +232,8 @@ void test('#574 claimed critic dispatch: sealed requests only, status-only readb
   const ports = (change: Partial<ClaimedCriticPorts> = {}): ClaimedCriticPorts => ({
     worker: context, sealed: built.requestDigests, reader: spy(), turn: criticTurn,
     prepare: (turn) => { calls.push('prepare'); return Promise.resolve({ kind: 'prepared', turnId: turn.turnId, turnDigest: canonicalDigest(turn), turn }); },
-    critique: (_turn, prompt) => { calls.push('critique'); prompts.push(prompt); return outcome() as never; }, ...change });
+    critique: (_turn, prompt) => { calls.push('critique'); prompts.push(prompt); return outcome() as never; },
+    settle: () => { calls.push('settle'); return outcome() as never; }, ...change });
   const run = (change: Partial<ClaimedCriticPorts> = {}, caller = context, which = request) =>
     claimedCritiqueDispatch(ports(change)).run(caller, which, signal);
   stages.length = 0;
@@ -275,6 +276,91 @@ void test('#574 claimed critic dispatch: sealed requests only, status-only readb
   assert.deepEqual(await run(), { kind: 'unavailable', reason: 'provider_unavailable' });
   outcome = () => Promise.resolve({ kind: 'failed', usage: { ...usage, outcome: 'failed' } });
   assert.deepEqual(await run(), { kind: 'invalid_input', code: 'malformed_plan_critique' });
+
+  // I6c-3 step 1, the trusted readback (tgp1b-park-clear-decision.md): the same binding, then the stored settlement only:
+  // never a prepare, an export or a critic start. A slot that never started is not read back.
+  const settle = (change: Partial<ClaimedCriticPorts> = {}, caller = context, which = request) =>
+    claimedCritiqueDispatch(ports(change)).settle(caller, attempt, which, signal);
+  const attempt = criticTurn(requestDigest).attemptId;
+  calls.length = 0;
+  stages.length = 0;
+  outcome = () => Promise.resolve(critiqued);
+  assert.deepEqual(await settle(), { kind: 'observed' });
+  assert.deepEqual([calls, stages], [['settle'], []]);
+  calls.length = 0;
+  await assert.rejects(settle({}, { ...context }), /claimed_critique_binding/u);
+  await assert.rejects(settle({ sealed: built.requestDigests.slice(1) }), /claimed_critique_request/u);
+  await assert.rejects(settle({ turn: () => criticTurn(built.requestDigests[1]!) }), /claimed_critique_binding/u);
+  await assert.rejects(claimedCritiqueDispatch(ports()).settle(context, `tgp-attempt-${'9'.repeat(64)}`, request, signal),
+    /claimed_critique_binding/u);
+  assert.deepEqual(calls, []);
+  outcome = () => Promise.resolve(undefined);
+  await assert.rejects(settle(), /claimed_critique_not_started/u);
+  for (const error of [new ClaimedTurnInProgress(1000), new DomainDenial('claimed_planning_reconciliation_required')]) {
+    outcome = () => Promise.reject(error);
+    assert.deepEqual(await settle(), { kind: 'unconfirmed' });
+  }
+  outcome = () => Promise.reject(new DomainDenial('claimed_planning_dispatch_refused'));
+  await assert.rejects(settle(), /claimed_planning_dispatch_refused/u);
+  outcome = () => Promise.resolve({ kind: 'failed', usage: observedSettlement(turn, { output: null, receipt: unavailable }) });
+  assert.deepEqual(await settle(), { kind: 'unavailable', reason: 'provider_unavailable' });
+  outcome = () => Promise.resolve({ kind: 'failed', usage: { ...usage, outcome: 'failed' } });
+  assert.deepEqual(await settle(), { kind: 'invalid_input', code: 'malformed_plan_critique' });
+  assert.deepEqual([calls.filter(call => call !== 'settle'), stages], [[], []]);
+});
+
+// I6c-3 step 1 (tgp1b-park-clear-decision.md): the worker's readback of a reconciliation park. Only that park, only a
+// sealed request named by its slot and digest; the dispatch's settle-only port (never run); the attester is asked for the
+// slot's verdict only when the stored settlement is observed, and once per readback.
+void test('#574 claimed critic readback: settle only, verdict only when observed, every outcome mapped', async () => {
+  const requests = [{ slot: 'correctness', n: 1 }, { slot: 'security', n: 2 }] as never as Parameters<ClaimedCritic['readback']>[2];
+  const [first, second] = requests;
+  const attemptId = `tgp-attempt-${'c'.repeat(64)}`;
+  const park = { stage: 'critic', code: 'claimed_planning_reconciliation_required', slot: first!.slot, requestDigest: canonicalDigest(first) };
+  const calls: string[] = [];
+  let settled: () => Promise<ClaimedCriticReply> = () => Promise.resolve({ kind: 'observed' });
+  let verdict: () => Promise<{ kind: 'attested'; entryId: string; entryDigest: string } | { kind: 'parked'; code: string }> =
+    () => Promise.resolve({ kind: 'attested', entryId: 'entry-1', entryDigest: 'e'.repeat(64) });
+  const critic = new ClaimedCritic({ ledger: { read: () => assert.fail('ledger read') },
+    attester: { schedule: () => assert.fail('schedule'), verdict: (_context, attempt, slot, digest) => {
+      calls.push(`verdict:${attempt}:${slot}:${digest}`);
+      return verdict();
+    } },
+    dispatch: { run: () => assert.fail('run'), settle: (_context, attempt, request) => {
+      calls.push(`settle:${attempt}:${request.slot}`);
+      return settled();
+    } } });
+  const readback = (asked: typeof park = park) => critic.readback(context, attemptId, requests, asked, signal);
+  // Refused before any read.
+  for (const [asked, code] of [[{ ...park, stage: 'verdict' }, 'claimed_readback_park'], [{ ...park, stage: 'schedule' }, 'claimed_readback_park'],
+    [{ ...park, code: 'claimed_critic_unavailable' }, 'claimed_readback_park'], [{ ...park, slot: second!.slot }, 'claimed_readback_request'],
+    [{ ...park, requestDigest: canonicalDigest(second) }, 'claimed_readback_request']] as const) {
+    await assert.rejects(readback(asked), new RegExp(code, 'u'), JSON.stringify(asked));
+  }
+  assert.deepEqual(calls, []);
+  // Observed and attested: resolved; the attester asked once, for this attempt, slot and digest.
+  assert.deepEqual(await readback(), { kind: 'resolved', slot: park.slot, requestDigest: park.requestDigest });
+  assert.deepEqual(calls, [`settle:${attemptId}:${park.slot}`, `verdict:${attemptId}:${park.slot}:${park.requestDigest}`]);
+  // Observed, the attester denies: parked at `verdict` with its code.
+  calls.length = 0;
+  verdict = () => Promise.resolve({ kind: 'parked', code: 'planning_paused' });
+  assert.deepEqual(await readback(), { kind: 'parked', stage: 'verdict', code: 'planning_paused', slot: park.slot, requestDigest: park.requestDigest });
+  assert.equal(calls.length, 2);
+  // Still unknown, lost/unavailable, malformed: no attester call.
+  for (const [reply, expected] of [
+    [{ kind: 'unconfirmed' }, { kind: 'parked', ...park }],
+    [{ kind: 'unavailable', reason: 'provider_unavailable' }, { kind: 'parked', ...park, code: 'claimed_critic_unavailable' }],
+    [{ kind: 'invalid_input', code: 'malformed_plan_critique' }, { kind: 'invalid_input', code: 'malformed_plan_critique' }],
+  ] as const) {
+    calls.length = 0;
+    settled = () => Promise.resolve(reply);
+    assert.deepEqual(await readback(), expected, JSON.stringify(reply));
+    assert.deepEqual(calls, [`settle:${attemptId}:${park.slot}`]);
+  }
+  // A failing attester (lost ACK, storage) propagates: no park is invented for it.
+  settled = () => Promise.resolve({ kind: 'observed' });
+  verdict = () => Promise.reject(new Error('claimed_attester_unavailable'));
+  await assert.rejects(readback(), /claimed_attester_unavailable/u);
 });
 
 // tgp1b-i3a-decisions.md 3, 5: one deterministic publish envelope per attempt and candidate; bound once at revision - 1

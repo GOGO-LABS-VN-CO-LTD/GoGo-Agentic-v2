@@ -23,6 +23,9 @@ export type ClaimedCriticReply = { kind: 'observed' } | { kind: 'unavailable'; r
   | { kind: 'invalid_input'; code: string } | { kind: 'unconfirmed' };
 export type ClaimedCriticDispatch = Readonly<{
   run(context: TenantContext, request: CritiqueRequest, signal: AbortSignal): Promise<ClaimedCriticReply>;
+  // The trusted readback of a slot that already started (tgp1b-park-clear-decision.md): its settlement from storage only.
+  // It never prepares, exports or starts: zero new starts. The slot's turn must belong to `attemptId`.
+  settle(context: TenantContext, attemptId: string, request: CritiqueRequest, signal: AbortSignal): Promise<ClaimedCriticReply>;
 }>;
 
 // TGP-P1b I3b (#574, tgp1b-i3a-decisions.md ruling 5), I6c-2 (0133, tgp1b-obskey-decision.md option 3): one critic slot of
@@ -42,20 +45,42 @@ export type ClaimedCriticPorts = Readonly<{
   prepare(turn: ClaimedTurn, signal: AbortSignal): Promise<ClaimedPrepareOutcome>;
   // runClaimedCritic on this turn's start and store, with the supervisor's dispatch port.
   critique(turn: ClaimedTurn, prompt: string, signal: AbortSignal): Promise<ClaimedCriticOutcome>;
+  // This turn's store settleCritic, completed on the pinned critic route (completeCritic); undefined if it never started.
+  settle(turn: ClaimedTurn, signal: AbortSignal): Promise<ClaimedCriticOutcome | undefined>;
 }>;
 
+const unconfirmed = (error: unknown) => error instanceof ClaimedTurnInProgress
+  || error instanceof DomainDenial && error.message === 'claimed_planning_reconciliation_required';
+
 export function claimedCritiqueDispatch(ports: ClaimedCriticPorts): ClaimedCriticDispatch {
+  const bind = (context: TenantContext, request: CritiqueRequest) => {
+    if (context !== ports.worker) return deny('claimed_critique_binding');
+    const requestDigest = canonicalDigest(request);
+    if (!ports.sealed.includes(requestDigest)) return deny('claimed_critique_request');
+    const turn = ports.turn(requestDigest);
+    if (turn.role !== 'challenger' || turn.requestDigest !== requestDigest || turn.slot !== criticSlot(requestDigest)
+        || turn.invocation.route !== 'claude_cli' || !request.freshSession || !request.readOnly
+        || canonicalDigest(modelIdentity(request.route)) !== canonicalDigest(turn.invocation.requested)) {
+      return deny('claimed_critique_binding');
+    }
+    return turn;
+  };
   return {
-    async run(context, request, signal) {
-      if (context !== ports.worker) return deny('claimed_critique_binding');
-      const requestDigest = canonicalDigest(request);
-      if (!ports.sealed.includes(requestDigest)) return deny('claimed_critique_request');
-      const turn = ports.turn(requestDigest);
-      if (turn.role !== 'challenger' || turn.requestDigest !== requestDigest || turn.slot !== criticSlot(requestDigest)
-          || turn.invocation.route !== 'claude_cli' || !request.freshSession || !request.readOnly
-          || canonicalDigest(modelIdentity(request.route)) !== canonicalDigest(turn.invocation.requested)) {
-        return deny('claimed_critique_binding');
+    async settle(context, attemptId, request, signal) {
+      const turn = bind(context, request);
+      if (turn.attemptId !== attemptId) return deny('claimed_critique_binding');
+      let settled: ClaimedCriticOutcome | undefined;
+      try {
+        settled = await ports.settle(turn, signal);
+      } catch (error) {
+        if (unconfirmed(error)) return { kind: 'unconfirmed' };
+        throw error;
       }
+      signal.throwIfAborted();
+      return claimedCriticStatus(turn, settled ?? deny('claimed_critique_not_started'));
+    },
+    async run(context, request, signal) {
+      const turn = bind(context, request);
       const ordered = [turn.input, ...turn.evidence];
       const refs = (items: readonly { ref: unknown }[]) => new Set(items.map(item => canonicalDigest(item.ref)));
       const supplied = refs(ordered);
@@ -70,8 +95,7 @@ export function claimedCritiqueDispatch(ports: ClaimedCriticPorts): ClaimedCriti
       try {
         critique = await ports.critique(turn, prompt, signal);
       } catch (error) {
-        if (error instanceof ClaimedTurnInProgress
-            || error instanceof DomainDenial && error.message === 'claimed_planning_reconciliation_required') return { kind: 'unconfirmed' };
+        if (unconfirmed(error)) return { kind: 'unconfirmed' };
         throw error;
       }
       signal.throwIfAborted();
@@ -147,7 +171,34 @@ export class ClaimedCritic {
     }
     return { kind: 'reviewed' as const, ...critiqueState(plan, await ledger.read(context, plan)) };
   }
+
+  // tgp1b-park-clear-decision.md: the one automatic recovery of a claimed park. A slot parked `critic` /
+  // `claimed_planning_reconciliation_required` is read back on the same attempt and invocation, from storage only (zero
+  // new starts, no later slot): still unknown keeps the park; a lost or unavailable result parks
+  // `claimed_critic_unavailable` (terminal); malformed output is `invalid_input`; a matching observed settlement asks the
+  // attester for the slot's verdict once (attested resolves the slot, a denial parks at stage `verdict`). Any other park, or
+  // a park whose slot and request digest are not one of the attempt's sealed requests, is refused before any read.
+  async readback(context: TenantContext, attemptId: string, requests: readonly CritiqueRequest[], park: ClaimedSlotPark,
+    signal: AbortSignal) {
+    if (park.stage !== 'critic' || park.code !== 'claimed_planning_reconciliation_required') return deny('claimed_readback_park');
+    const request = requests.find(item => item.slot === park.slot && canonicalDigest(item) === park.requestDigest)
+      ?? deny('claimed_readback_request');
+    const { slot, requestDigest } = park;
+    const parked = (stage: 'critic' | 'verdict', code: string) => ({ kind: 'parked' as const, stage, code, slot, requestDigest });
+    signal.throwIfAborted();
+    const result = await this.ports.dispatch.settle(context, attemptId, request, signal);
+    signal.throwIfAborted();
+    if (result.kind === 'unconfirmed') return parked('critic', 'claimed_planning_reconciliation_required');
+    if (result.kind === 'unavailable') return parked('critic', 'claimed_critic_unavailable');
+    if (result.kind === 'invalid_input') return result;
+    const verdict = await this.ports.attester.verdict(context, attemptId, request.slot, requestDigest);
+    if (verdict.kind === 'parked') return parked('verdict', verdict.code);
+    return { kind: 'resolved' as const, slot, requestDigest };
+  }
 }
+
+// A park that names a critic slot (claimed-planning.ts ClaimedPark, stages `critic` and `verdict`).
+export type ClaimedSlotPark = Readonly<{ stage: string; code: string; slot: string; requestDigest: string }>;
 
 // The one publish envelope of a claimed candidate (tgp1b-i3a-decisions.md 3, 5): every identifier derives from the attempt
 // and the candidate digest, so a restart or a publisher that lost the ACK rebuilds the identical command, binds the same

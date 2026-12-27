@@ -11,10 +11,11 @@ import { PRE_TURN_AUTH_EXIT } from '../../src/launcher/pins.ts';
 import type { DenialJournal } from '../../src/persistence/journal.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import { ClaimedReconciler } from '../../src/persistence/telegram-planning-trusted.ts';
 import type { CliSpawn } from '../../src/persistence/telegram-planning-trusted.ts';
 import { claimedPublishCommand } from '../../src/reasoning/claimed-critique.ts';
-import { claimedMayProceed, recordClaimedCritique } from '../../src/temporal/workflows/claimed-planning.ts';
-import { claimedCritiqueReplySchema } from '../../src/temporal/workflows/schema.ts';
+import { claimedMayProceed, claimedReadbackAsk, readbackClaimedPark, recordClaimedCritique } from '../../src/temporal/workflows/claimed-planning.ts';
+import { claimedCritiqueReplySchema, claimedReadbackReplySchema } from '../../src/temporal/workflows/schema.ts';
 import type { ClaimedPlanning } from '../../src/temporal/workflows/claimed-planning.ts';
 import type { ClaimedAttempt } from './fixtures/claimed-attempt.ts';
 import { claimedCriticHarness } from './fixtures/claimed-attempt.ts';
@@ -38,7 +39,12 @@ const unreportedRun: CliSpawn = () => Promise.resolve(JSON.parse('{"receipt":{},
 // duplicate wake (two more re-runs) answer the same park, start no second CLI session, and leave the rows as they were.
 // Before Goal 601's first review, the Owner's direct-input authorization is revoked: the attester denies the schedule, so
 // the review parks at stage `schedule` with no slot or digest (tgp1b-park-clear-decision.md), zero rows, zero dispatch.
-// NOT here: the Goal workflow scheduling the activity under `patched('telegram-claimed-planning-v1')` (I6c-3).
+// I6c-3 step 1 (tgp1b-park-clear-decision.md), on Goal 602's reconciliation park: the trusted readback refuses any other
+// park, slot, digest or attempt before reading, and a slot that never started is not started by it; while the start's lease runs, and after it ends but before the reconciler
+// closes the session, the readback answers the same park (a reconciler tick alone never advances the slot); once the
+// reconciler closed the session as lost, the readback parks `claimed_critic_unavailable` (terminal) with zero new starts
+// and zero verdicts, and the guarded transition asks no further readback.
+// NOT here: the Goal workflow scheduling the activity under `patched('telegram-claimed-planning-v1')` (I6c-3 step 3).
 export async function telegramClaimedParkCases(t: TestContext, db: ParkDb) {
   const { attempt } = await twoGoalLane(db, 'pg-tgp-park');
   await parkCase(t, db, await attempt(601), unavailableRun, 'claimed_critic_unavailable', true);
@@ -118,4 +124,69 @@ async function parkCase(t: TestContext, db: ParkDb, claimed: ClaimedAttempt, run
   const { command, requestHash } = claimedPublishCommand(claimed.claimRef, ready.candidate);
   assert.deepEqual(await ready.turns.bindPublish(claimed.claimRef, { commandId: command.commandId, requestHash,
     expectedRevision: command.expectedRevision }), { kind: 'parked', code: 'critique_unattested' }, code);
+  if (code === 'claimed_planning_reconciliation_required') await readbackRows(db, claimed, ready, compose, sessions, rows, parkedRows, durable);
+}
+
+async function readbackRows(db: ParkDb, claimed: ClaimedAttempt, ready: Awaited<ReturnType<typeof handedOff>>,
+  compose: Awaited<ReturnType<typeof claimedCriticHarness>>['compose'], sessions: readonly string[],
+  rows: () => Promise<Record<string, number>>, parkedRows: Record<string, number>, durable: ClaimedPlanning) {
+  const attemptId = claimed.claimRef.attemptId;
+  const scope = scopeKey(claimed.goal.scope);
+  const ask = claimedReadbackAsk(durable);
+  assert.ok(ask && durable.park?.stage === 'critic');
+  const park = durable.park;
+  const readback = (asked = park, attempt = attemptId) => compose(ready.requestDigests, ready.challenger).claimed
+    .readback(claimed.worker, attempt, ready.requests, asked, signal);
+  const unchanged = async (label: string) => {
+    assert.deepEqual(await rows(), parkedRows, label);
+    assert.equal(sessions.length, 1, label);
+  };
+  // Refused before any read: another park, slot, digest or attempt.
+  await assert.rejects(readback({ ...park, stage: 'verdict' }), /claimed_readback_park/u);
+  await assert.rejects(readback({ ...park, code: 'claimed_critic_unavailable' }), /claimed_readback_park/u);
+  await assert.rejects(readback({ ...park, slot: ready.requests[1]!.slot }), /claimed_readback_request/u);
+  await assert.rejects(readback({ ...park, requestDigest: ready.requestDigests[1]! }), /claimed_readback_request/u);
+  await assert.rejects(readback(park, `tgp-attempt-${'9'.repeat(64)}`), /claimed_critique_binding/u);
+  // The next sealed slot never started: its readback reads nothing to settle and starts nothing.
+  const next = { ...park, slot: ready.requests[1]!.slot, requestDigest: ready.requestDigests[1]! };
+  await assert.rejects(readback(next), /claimed_critique_not_started/u);
+  await unchanged('refused readbacks');
+  // Pending: the lease still runs. The same park, twice (restart, duplicate wake); the durable state does not move.
+  for (let wake = 0; wake < 2; wake++) {
+    const pending = claimedReadbackReplySchema.parse(await readback());
+    assert.deepEqual(pending, { kind: 'parked', ...park });
+    assert.equal(readbackClaimedPark(durable, ask, pending), durable);
+  }
+  await unchanged('pending readback');
+  // The lease ends. Before the reconciler closes the session: still the same park.
+  const turnId = z.object({ turn_id: z.string() }).parse((await withConnection(db.admin, sql => sql.query(
+    'SELECT turn_id FROM v2.telegram_planning_turns WHERE scope_id = $1 AND attempt_id = $2 AND slot = $3',
+    [scope, attemptId, `critique-${park.requestDigest}`]))).rows[0]).turn_id;
+  assert.equal(await withConnection(db.admin, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL session_replication_role = replica');
+    return (await sql.query(`UPDATE v2.telegram_planning_starts SET lease_expires_at = clock_timestamp()
+      WHERE scope_id = $1 AND turn_id = $2`, [scope, turnId])).rowCount;
+  })), 1);
+  assert.deepEqual(await readback(), { kind: 'parked', ...park });
+  await unchanged('expired, unreconciled');
+  // The reconciler closes the session from the supervisor's recorded end. That alone moves nothing in the durable state.
+  const reconciler = new ClaimedReconciler(db.admin, claimed.binding.environmentId);
+  const queued = (await reconciler.queue(claimed.goal.scope)).filter(row => row.turnId === turnId);
+  assert.equal(queued.length, 1, JSON.stringify(queued));
+  const [row] = queued;
+  assert.ok(row?.route === 'claude_cli');
+  assert.equal(await reconciler.closeCliSession(claimed.goal.scope, row), 'reconciled');
+  assert.equal(claimedReadbackAsk(durable)?.slot, park.slot);
+  // Lost: the readback settles it (lost_response) and parks `claimed_critic_unavailable`: no new start, no verdict.
+  const lost = claimedReadbackReplySchema.parse(await readback());
+  assert.deepEqual(lost, { kind: 'parked', stage: 'critic', code: 'claimed_critic_unavailable', slot: park.slot, requestDigest: park.requestDigest });
+  const after = readbackClaimedPark(durable, ask, lost);
+  assert.deepEqual(after.park, { stage: 'critic', code: 'claimed_critic_unavailable', slot: park.slot, requestDigest: park.requestDigest });
+  assert.equal(claimedReadbackAsk(after), null);
+  assert.equal(claimedMayProceed(after), false);
+  // A replayed readback (the stale ask) answers the same; the guarded state ignores it.
+  const replay = claimedReadbackReplySchema.parse(await readback());
+  assert.deepEqual(replay, lost);
+  assert.equal(readbackClaimedPark(after, ask, replay), after);
+  await unchanged('lost readback');
 }

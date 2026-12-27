@@ -9,7 +9,7 @@ DECLARE
     'v2_registry_route_writer', 'v2_registry_credential_writer', 'v2_brain_receipt_definer',
     'v2_brain_issuance_definer', 'v2_brain_inventory_definer', 'v2_brain_inventory_verifier',
     'v2_brain_broker', 'v2_brain_ingress', 'v2_planner_adapter', 'v2_planner_verifier', 'v2_planner_supervisor',
-    'v2_artifact_key_registrar'
+    'v2_artifact_key_registrar', 'v2_critique_writer'
   ];
   verifiers constant jsonb := current_setting('g5.bootstrap_verifiers')::jsonb;
   login_roles constant jsonb := '{
@@ -24,7 +24,10 @@ DECLARE
         ('g5_planner_supervisor', 'v2_planner_supervisor'),
         -- The artifact key commissioning login (tgp1b-brainkey-decision.md): registers keyring versions, NOINHERIT.
         ('g5_key_registrar', 'v2_artifact_key_registrar')) AS planner(login, membership)
-      WHERE verifiers ? login OR EXISTS (SELECT FROM pg_roles WHERE rolname = login)), '{}'::jsonb);
+      WHERE verifiers ? login OR EXISTS (SELECT FROM pg_roles WHERE rolname = login)), '{}'::jsonb)
+    -- The Telegram critique attester (tgp1b-i6a-decisions.md ruling 4): NOINHERIT, assumes v2_app, then the narrow writer.
+    || CASE WHEN verifiers ? 'g5_critique_attester' OR EXISTS (SELECT FROM pg_roles WHERE rolname = 'g5_critique_attester')
+      THEN '{"g5_critique_attester":["v2_app","v2_critique_writer"]}'::jsonb ELSE '{}'::jsonb END;
   owner_grants constant text[] := ARRAY[
     'v2_brain_receipt_definer', 'v2_brain_issuance_definer', 'v2_brain_inventory_definer',
     'v2_policy', 'v2_recovery', 'v2_registry_controller', 'v2_credential_provisioner', 'v2_registry_audit'
@@ -43,7 +46,7 @@ BEGIN
   END IF;
   FOR role_name IN SELECT unnest(names) LOOP
     login_required := login_roles ? role_name;
-    inherit_required := role_name NOT IN ('g5_migrate', 'g5_provision', 'g5_control', 'g5_key_registrar');
+    inherit_required := role_name NOT IN ('g5_migrate', 'g5_provision', 'g5_control', 'g5_key_registrar', 'g5_critique_attester');
     SELECT * INTO existing FROM pg_roles WHERE rolname = role_name;
     IF NOT FOUND THEN
       fresh := array_append(fresh, role_name);
@@ -93,7 +96,7 @@ BEGIN
       END IF;
       SELECT ARRAY(SELECT quote_ident(name) FROM jsonb_array_elements_text(login_roles->role_name) AS name) INTO expected;
       EXECUTE format('CREATE ROLE %I LOGIN %s%s PASSWORD %L', role_name,
-        CASE WHEN role_name IN ('g5_migrate','g5_provision','g5_control','g5_key_registrar') THEN 'NOINHERIT' ELSE 'INHERIT' END,
+        CASE WHEN role_name IN ('g5_migrate','g5_provision','g5_control','g5_key_registrar','g5_critique_attester') THEN 'NOINHERIT' ELSE 'INHERIT' END,
         CASE WHEN cardinality(expected) > 0 THEN ' IN ROLE ' || array_to_string(expected, ',') ELSE '' END,
         verifiers->>role_name);
     END IF;
@@ -108,7 +111,7 @@ BEGIN
   ELSE
     -- A login commissioned after migration (doctor, planner services) is admitted here once, at creation; the custodian
     -- keeps every existing login's admission (tgp1b-step3-review F-07).
-    FOREACH role_name IN ARRAY ARRAY['g5_doctor','g5_planner_verifier','g5_planner_adapter','g5_planner_supervisor','g5_key_registrar'] LOOP
+    FOREACH role_name IN ARRAY ARRAY['g5_doctor','g5_planner_verifier','g5_planner_adapter','g5_planner_supervisor','g5_key_registrar','g5_critique_attester'] LOOP
       IF role_name = ANY(fresh) THEN
         EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), role_name);
       END IF;

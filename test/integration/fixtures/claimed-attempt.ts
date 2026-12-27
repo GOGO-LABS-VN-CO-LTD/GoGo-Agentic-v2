@@ -135,9 +135,11 @@ export async function assembleClaimedAttempt(attempt: ClaimedAttempt, store: Pic
 // bound session and the pinned model. `compose` builds a fresh worker composition each call (a restart): the claimed
 // dispatch over the sealed request digests and PlanCritic attesting through PostgresCritiqueLedger with `attestor`.
 // Test qualification: `attestor` is a fixture writer; the production critique-writer login is an I6 composition item.
-export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, facts, directory, attestor }: {
+export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, facts, directory, attestor, writer }: {
   turns: TelegramPlanningTurns; facts: NonNullable<Awaited<ReturnType<TelegramPlanningTurns['facts']>>>; directory: string;
-  attestor: ConstructorParameters<typeof PostgresCritiqueLedger>[1] }) {
+  attestor: ConstructorParameters<typeof PostgresCritiqueLedger>[1];
+  // The attested write's role (I6, 0131): the Telegram attester's narrow writer; default the pilot's v2_runtime_admin.
+  writer?: ConstructorParameters<typeof PostgresCritiqueLedger>[2] }) {
   const { admin, workerBroker, worker, binding, claims, receipt } = attempt;
   const { planning, policy } = claimedAttemptPorts(attempt);
   const criticTurn = (requestDigest: string) => buildClaimedTurn({ receipt, claims, facts, slot: criticSlot(requestDigest), requestDigest,
@@ -157,7 +159,7 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
   const criticStore = (turn: ClaimedTurn) => new ClaimedPlanningStore(workerBroker.transactions, worker, turn,
     new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',
     new ClaimedReceiptVerifier(admin, binding.environmentId, () => Promise.resolve({ kind: 'missing' })));
-  const ledger = new PostgresCritiqueLedger(workerBroker.transactions, attestor);
+  const ledger = new PostgresCritiqueLedger(workerBroker.transactions, attestor, writer);
   const compose = (sealed: readonly string[], challenger: Pick<ContextCollector, 'use'>,
     beforePrepare: (turn: ClaimedTurn) => Promise<void> = () => Promise.resolve()) => {
     const dispatch = claimedCritiqueDispatch({ worker, sealed, reader: challenger, turn: criticTurn,
@@ -168,7 +170,7 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
       queueAndNotify: () => assert.fail('a claimed critic slot is never queued here') });
     return { dispatch, critic: new PlanCritic(ledger, challenger, dispatch, () => Promise.reject(new Error('finding_closure_unused'))) };
   };
-  return { sessions, criticTurn, compose };
+  return { sessions, criticTurn, compose, ledger };
 }
 
 // The worker's Commands as the reasoning worker composes it: the attempt's publish grant for `plan.publish` and the claimed

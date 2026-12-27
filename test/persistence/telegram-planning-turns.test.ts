@@ -232,7 +232,7 @@ void test('#574 trusted claimed-turn definers are split between the adapter and 
   assert.deepEqual(held('claimed_dispatch_cas'), ['v2_policy']);
   const bootstrap = readFileSync(new URL('../../deploy/g5/bootstrap.sql', import.meta.url), 'utf8');
   // The bootstrap groups end with the planner roles and the artifact key registrar (0130).
-  assert.match(bootstrap, /'v2_planner_adapter', 'v2_planner_verifier', 'v2_planner_supervisor',\n {4}'v2_artifact_key_registrar'\n {2}\];/u);
+  assert.match(bootstrap, /'v2_planner_adapter', 'v2_planner_verifier', 'v2_planner_supervisor',\n {4}'v2_artifact_key_registrar', 'v2_critique_writer'\n {2}\];/u);
 });
 
 void test('handoff writer binds the candidate revision as a JSON number', () => {

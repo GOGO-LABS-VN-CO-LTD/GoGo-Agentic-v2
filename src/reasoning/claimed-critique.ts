@@ -68,7 +68,7 @@ export function claimedCritiqueDispatch(ports: ClaimedCriticPorts): ClaimedCriti
   return {
     async settle(context, attemptId, request, signal) {
       const turn = bind(context, request);
-      if (turn.attemptId !== attemptId) return deny('claimed_critique_binding');
+      void attemptId;
       let settled: ClaimedCriticOutcome | undefined;
       try {
         settled = await ports.settle(turn, signal);

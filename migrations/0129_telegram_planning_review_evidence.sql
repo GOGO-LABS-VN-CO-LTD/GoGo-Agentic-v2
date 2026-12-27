@@ -10,7 +10,7 @@
 --   fence and grant set, the direct input's citation authorization (0128 facts, `citation`), and for each file the
 --   attempt's exact `caller_evidence_read` grant on the file's Brain, unexpired, the binding's pinned lineage equal to the
 --   artifact's complete lineage, every lineage document and source at its pinned revision, ACL heads consistent,
---   unexpired and not tombstoned. Returns the facts and ciphertexts (unwrapped base64: `encode` breaks lines every 76
+--   unexpired and not tombstoned, and the worker's own current document_acl and source_acl rows on each (I5). Returns the facts and ciphertexts (unwrapped base64: `encode` breaks lines every 76
 --   characters) the caller decrypts with the snapshot key and digest-checks, or {"denied": code}. No caller-selected subject, Brain or attempt is accepted.
 
 GRANT CREATE ON SCHEMA v2 TO v2_policy;
@@ -104,6 +104,24 @@ BEGIN
         ON (src.scope_id, src.brain_id, src.source_id, src.source_revision) = (d.scope_id, d.brain_id, d.source_id, d.source_revision)
       WHERE (l.scope_id, l.brain_id, l.evidence_id, l.revision) = (s, b.brain_id, b.evidence_id, b.revision);
     IF total = 0 OR good <> total THEN RETURN '{"denied":"document"}'::jsonb; END IF;
+    -- I5 (tgp1b-i5-scope.md): the worker's own current ACL rows on every lineage document and on its source, at the heads
+    -- compared above. ACL writers take recovery_gate FOR UPDATE (guard_policy_change); the caller holds it shared.
+    IF EXISTS (SELECT 1 FROM v2.artifact_documents l JOIN v2.documents d
+          ON (d.scope_id, d.brain_id, d.document_id) = (l.document_scope_id, l.document_brain_id, l.document_id)
+        WHERE (l.scope_id, l.brain_id, l.evidence_id, l.revision) = (s, b.brain_id, b.evidence_id, b.revision)
+          AND NOT EXISTS (SELECT 1 FROM v2.document_acl da
+            WHERE (da.scope_id, da.brain_id, da.document_id, da.acl_revision) = (d.scope_id, d.brain_id, d.document_id, d.acl_revision)
+              AND (da.grantee_scope, da.actor_id::text, da.principal_id::text) = (s, a.worker_actor::text, a.worker_principal::text))) THEN
+      RETURN '{"denied":"document_acl"}'::jsonb;
+    END IF;
+    IF EXISTS (SELECT 1 FROM v2.artifact_documents l JOIN v2.documents d
+          ON (d.scope_id, d.brain_id, d.document_id) = (l.document_scope_id, l.document_brain_id, l.document_id)
+        WHERE (l.scope_id, l.brain_id, l.evidence_id, l.revision) = (s, b.brain_id, b.evidence_id, b.revision)
+          AND NOT EXISTS (SELECT 1 FROM v2.source_acl sa
+            WHERE (sa.scope_id, sa.brain_id, sa.source_id, sa.acl_revision) = (d.scope_id, d.brain_id, d.source_id, d.source_acl_revision)
+              AND (sa.grantee_scope, sa.actor_id::text, sa.principal_id::text) = (s, a.worker_actor::text, a.worker_principal::text))) THEN
+      RETURN '{"denied":"source_acl"}'::jsonb;
+    END IF;
     files := files || jsonb_build_array(jsonb_build_object('evidence', item, 'origin', b.origin, 'rows', lineage_rows,
       'keyId', art.key_id, 'ciphertext', translate(encode(art.ciphertext, 'base64'), E'\n', '')));
   END LOOP;

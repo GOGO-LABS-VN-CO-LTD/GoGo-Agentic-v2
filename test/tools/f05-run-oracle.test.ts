@@ -32,7 +32,8 @@ case "$1 $2" in
     if [[ $4 == *RepoDigests* ]]; then grep -Fxq "$ref" "$F05_STUB_LOCAL" || exit 1; digest "$ref"; exit 0; fi
     echo linux/amd64 ;;
   'image tag') ;;
-  'context inspect') echo "\${F05_STUB_ENDPOINT:-unix:///var/run/docker.sock}" ;;
+  'context inspect') [[ -z \${F05_STUB_CONTEXT_FAIL:-} ]] || { echo 'context not found' >&2; exit 1; }
+    echo "\${F05_STUB_ENDPOINT:-unix:///var/run/docker.sock}" ;;
   'context show') echo "\${F05_STUB_CONTEXT:-default}" ;;
   'buildx inspect') printf 'Name:          %s\\nDriver:        %s\\n' "$3" "\${F05_STUB_DRIVER:-docker}" ;;
   'buildx build')
@@ -408,4 +409,73 @@ void test('#576 every directory a COPY --chmod writes into stays traversable by 
     assert.ok(dockerfile.includes(`print('${marker}')`), marker);
     assert.ok(oracle.includes(`grep -Fq '${marker}' "$log"`), marker);
   }
+});
+
+// #576 delta review F-04..F-06: redaction covers every spelling of the bearer separator, withholds free-form output when
+// a redaction value cannot be read, and diagnose never exits nonzero.
+function diagnoseWithLogs(t: TestContext, lines: string[], prepare: (run: string) => void = () => undefined, env: Record<string, string> = {}) {
+  const { work, oracleWith, runDir } = fixture(t);
+  const run = runDir();
+  writeFileSync(join(run, 'ports.env'), '');
+  const logs = join(work, 'services.txt');
+  writeFileSync(logs, lines.join('\n') + '\n');
+  prepare(run);
+  return { run, ...oracleWith({ F05_STUB_SERVICE_LOGS: logs, ...env }, 'diagnose', run) };
+}
+
+void test('#576 F-04 bearer credentials are redacted for any scheme case and any whitespace separator', t => {
+  const tokens = ['tok-upper-two-spaces', 'tok-tab', 'tok-lower', 'tok-mixed-many'];
+  const result = diagnoseWithLogs(t, [`gate | Authorization: BEARER  ${tokens[0]}`, `gate | Authorization: Bearer\t${tokens[1]}`,
+    `gate | authorization: bearer ${tokens[2]}`, `gate | x: bEaReR \t  ${tokens[3]} trailing`]);
+  assert.equal(result.status, 0, result.output);
+  for (const token of tokens) assert.ok(!result.output.includes(token), token);
+  // The stub serves the same log for both tails (gate 100, front 20): four lines, twice.
+  assert.equal(result.output.match(/Bearer <redacted>/g)?.length, 8, result.output);
+  assert.doesNotMatch(result.output, /BEARER|bEaReR|bearer/);
+  assert.match(result.output, /Bearer <redacted> trailing/);
+});
+
+for (const [name, prepare] of [
+  ['an unreadable secret file', (run: string) => chmodSync(join(run, 'secrets/pg-admin-password'), 0o000)],
+  ['a removed secret file', (run: string) => rmSync(join(run, 'secrets/gate-dsn'))],
+  ['a stack.env without the JWT secret', (run: string) => writeFileSync(join(run, 'stack.env'), `F05_RUN_ID=${runId}\n`)],
+] as const) {
+  void test(`#576 F-05 ${name} withholds every free-form line instead of publishing unredacted logs`, t => {
+    const result = diagnoseWithLogs(t, ['gate | startup failed: password admin-secret', 'gate | dsn gate-secret', 'gate | jwt jwt-secret'], prepare);
+    assert.equal(result.status, 0, result.output);
+    for (const secret of ['admin-secret', 'gate-secret', 'jwt-secret', 'startup failed']) assert.ok(!result.output.includes(secret), secret);
+    assert.match(result.output, /^F05 diag: <output suppressed: a redaction value is unavailable>$/m);
+  });
+}
+
+void test('#576 F-05 dump_logs on teardown withholds logs the same way', t => {
+  const { work, oracleWith, runDir } = fixture(t);
+  const run = runDir();
+  writeFileSync(join(run, 'ports.env'), '');
+  const logs = join(work, 'services.txt');
+  writeFileSync(logs, 'gate | password admin-secret\n');
+  chmodSync(join(run, 'secrets/pg-admin-password'), 0o000);
+  const result = oracleWith({ F05_STUB_SERVICE_LOGS: logs }, 'down', run);
+  assert.equal(result.status, 0, result.output);
+  assert.ok(!result.output.includes('admin-secret'));
+  assert.match(result.output, /^F05 log: <output suppressed: a redaction value is unavailable>$/m);
+});
+
+void test('#576 F-06 diagnose exits 0 with one status line for a removed run directory', t => {
+  const removed = diagnoseWithLogs(t, [], run => rmSync(run, { recursive: true, force: true }));
+  assert.equal(removed.status, 0, removed.output);
+  assert.match(removed.output, /^F05 diag: run directory unavailable$/m);
+  assert.ok(!removed.calls.some(call => call.startsWith('docker compose ')), removed.calls.join('\n'));
+});
+
+void test('#576 F-06 diagnose exits 0 with one status line for a failed context lookup, and still refuses a remote endpoint', t => {
+  const lookup = diagnoseWithLogs(t, [], undefined, { DOCKER_CONTEXT: 'other', F05_STUB_CONTEXT_FAIL: '1' });
+  assert.equal(lookup.status, 0, lookup.output);
+  assert.match(lookup.output, /^F05 diag: Docker endpoint unavailable or refused; no engine query made$/m);
+  assert.deepEqual(lookup.calls.filter(call => !call.startsWith('docker context ')), [], lookup.calls.join('\n'));
+  // The endpoint check still holds: a remote endpoint is refused, not queried.
+  const remote = diagnoseWithLogs(t, [], undefined, { DOCKER_HOST: 'tcp://203.0.113.9:2376' });
+  assert.equal(remote.status, 0, remote.output);
+  assert.match(remote.output, /^F05 diag: Docker endpoint unavailable or refused/m);
+  assert.deepEqual(remote.calls, [], remote.calls.join('\n'));
 });

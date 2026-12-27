@@ -51,7 +51,9 @@ pin_docker_endpoint() {
   export DOCKER_HOST="$expected"
 }
 case "$command" in
-  build|pull|create|up|down|diagnose) pin_docker_endpoint ;;
+  build|pull|create|up|down) pin_docker_endpoint ;;
+  # diagnose is best effort (#576 F-06): a refused or unresolvable endpoint is reported, never used, and exits 0.
+  diagnose) pin_docker_endpoint || { echo 'F05 diag: Docker endpoint unavailable or refused; no engine query made'; exit 0; } ;;
 esac
 # Every digest-pinned image the stack uses: the two build bases (Dockerfile FROM) and the third-party services.
 pinned_images() {
@@ -149,16 +151,23 @@ compose() { # run-dir, compose args...
     --env-file "$run/stack.env" --env-file "$run/ports.env" "$@"
 }
 # Every per-run secret value (secrets mount, stack.env JWT secret, gate DSN password) and anything bearer- or
-# JWT-shaped replaced: a filter over stdin for whatever leaves the run directory.
+# JWT-shaped replaced: a filter over stdin for whatever leaves the run directory. If any of the three values cannot be
+# read, nothing free-form leaves (#576 F-05): stdin is drained and one marker line replaces it.
 redact() {
-  local run=$1 expressions=() value
-  for value in "$(cat "$run/secrets/pg-admin-password" 2>/dev/null)" "$(sed -n 's/^BRAIN_JWT_SECRET=//p' "$run/stack.env")" \
-    "$(sed -n 's#^postgres://[^:]*:\([^@]*\)@.*#\1#p' "$run/secrets/gate-dsn" 2>/dev/null)"; do
-    [[ -n "$value" ]] && expressions+=(-e "s#${value}#<redacted>#g")
-  done
-  expressions+=(-e 's#[Bb]earer [A-Za-z0-9._~+/=-]*#Bearer <redacted>#g'
-    -e 's#eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*#<jwt-redacted>#g')
-  sed "${expressions[@]}"
+  local run=$1 pg jwt dsn
+  pg=$(cat "$run/secrets/pg-admin-password" 2>/dev/null) || pg=
+  jwt=$(sed -n 's/^BRAIN_JWT_SECRET=//p' "$run/stack.env" 2>/dev/null) || jwt=
+  dsn=$(sed -n 's#^postgres://[^:]*:\([^@]*\)@.*#\1#p' "$run/secrets/gate-dsn" 2>/dev/null) || dsn=
+  if [[ -z "$pg" || -z "$jwt" || -z "$dsn" ]]; then
+    cat > /dev/null
+    echo '<output suppressed: a redaction value is unavailable>'
+    return 0
+  fi
+  # Any case of the scheme and any whitespace run before the credential (#576 F-04); the credential is every
+  # non-space byte that follows.
+  sed -e "s#${pg}#<redacted>#g" -e "s#${jwt}#<redacted>#g" -e "s#${dsn}#<redacted>#g" \
+    -e 's#[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]][[:space:]]*[^[:space:]]*#Bearer <redacted>#g' \
+    -e 's#eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*#<jwt-redacted>#g'
 }
 # Service logs and the front's attempt lines on stderr, after the TAP stream ended, redacted.
 dump_logs() {
@@ -174,7 +183,7 @@ dump_logs() {
 # the suite carries this in its failure. State of every service (exited containers included), the gate's and the
 # front's exit facts, and a short log tail; redacted, at most 160 lines of 300 bytes. Best effort: always exits 0.
 if [[ "$command" == diagnose && -n "$out" ]]; then
-  run=$(cd "$out" && pwd)
+  run=$(cd "$out" 2>/dev/null && pwd) || { echo 'F05 diag: run directory unavailable'; exit 0; }
   {
     echo "--- engine ---"
     docker info --format 'ncpu={{.NCPU}} mem_total={{.MemTotal}} rootless={{range .SecurityOptions}}{{.}} {{end}}' 2>&1 || true

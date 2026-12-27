@@ -308,8 +308,17 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.deepEqual((await state()).rows, gate.rows);
   assert.deepEqual(await readFile(config.custody.witness), witness);
   assert.equal((await stat(log)).ino, inode);
+  // 21 group roles: the 20 G5 groups plus v2_artifact_key_registrar (0130, tgp1b-brainkey-decision.md). Migration 0130
+  // grants to it, so bootstrap creates it on every host; on a blank commission it has no member (its commissioning
+  // login g5_key_registrar exists only once a verifier is supplied) and holds only USAGE on v2 and SELECT, INSERT on
+  // v2.brain_keys, so the G5 pilot's runtime, writer and doctor gain nothing from it.
   assert.equal((await inspect(`SELECT count(*)::int AS n FROM pg_roles
-    WHERE left(rolname,3)='v2_' AND NOT rolcanlogin`)).rows[0]?.n, 20);
+    WHERE left(rolname,3)='v2_' AND NOT rolcanlogin`)).rows[0]?.n, 21);
+  assert.deepEqual((await inspect(`SELECT count(*)::int AS n FROM pg_auth_members
+    WHERE roleid='v2_artifact_key_registrar'::regrole`)).rows, [{ n: 0 }]);
+  assert.deepEqual((await inspect(`SELECT table_name, privilege_type FROM information_schema.role_table_grants
+    WHERE grantee='v2_artifact_key_registrar' ORDER BY 1, 2`)).rows,
+  [{ table_name: 'brain_keys', privilege_type: 'INSERT' }, { table_name: 'brain_keys', privilege_type: 'SELECT' }]);
   assert.equal((await inspect(`SELECT count(*)::int AS n FROM pg_auth_members
     WHERE member='v2_owner'::regrole`)).rows[0]?.n, 8);
   assert.deepEqual((await inspect(`SELECT r.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.roleid

@@ -28,8 +28,9 @@ export type BrainKeyDatabase = {
   registrar: ConnectionPool; writer: ConnectionPool;
   // Upgrades the historical database (built through 0129) to the release head.
   upgrade: () => Promise<void>;
-  // A legacy (single initial key) Brain write after the upgrade, and a read of a Brain artifact seeded before it.
-  legacy: { write: () => Promise<{ scope: string; brainId: string; keyId: string }>; read: () => Promise<Uint8Array> };
+  // A legacy (single initial key) Brain write after the upgrade, and a read of a Brain artifact seeded before it;
+  // `empty` inserts, before the upgrade, a Brain in another scope that never stores an artifact.
+  legacy: { empty: () => Promise<void>; write: () => Promise<{ scope: string; brainId: string; keyId: string }>; read: () => Promise<Uint8Array> };
 };
 
 // TGP-P1b I6 (#574, tgp1b-brainkey-decision.md, option A; migration 0130) on real roles. RED 1: on the parent schema
@@ -92,6 +93,7 @@ export async function telegramBrainKeyCase(t: TestContext, db: BrainKeyDatabase)
   await assert.rejects(attempt(602, custody('telegram-snapshot-v2')), state('23503'));
   assert.deepEqual([await filesOf(second.goalId), await pinsOf(second.goalId),
     await count(`SELECT count(*)::int AS n FROM v2.artifacts WHERE key_id = 'telegram-snapshot-v2'`)], [[], 0, 0]);
+  await db.legacy.empty();
   const before = await rows(tuple, 'SELECT scope_id, brain_id, key_id FROM v2.brains ORDER BY key_id');
   assert.ok(new Set(before.map(row => row.scope_id)).size >= 3, JSON.stringify(before));
   assert.ok(await count(`SELECT count(*)::int AS n FROM v2.brains b

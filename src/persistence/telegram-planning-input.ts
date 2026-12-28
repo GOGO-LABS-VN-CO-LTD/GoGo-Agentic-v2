@@ -52,7 +52,7 @@ export async function readClaimedDirectInput(sql: Sql, worker: TenantContext, bi
   }
   const raw: unknown = (await sql.query('SELECT v2.telegram_planning_direct_input($1,$2,$3,$4) AS facts',
     [id.parse(claim.attemptId), id.parse(claim.planId), id.parse(claim.grantId), z.enum(directInputUses).parse(use)])).rows[0]?.facts;
-  if (raw == null) return deny('claimed_direct_input_denied');
+  if (raw == null) throw new Error('claimed_direct_input_denied');
   return { ...directInputCollected(DirectInputFacts.parse(raw), worker, binding, now) };
 }
 

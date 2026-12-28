@@ -79,11 +79,14 @@ export function claimedPlannerDraft(attempt: Pick<ClaimedAttempt, 'claims' | 'tu
 }
 
 // Start, adapter dispatch (one POST), sealed observation, bound request ID, independent readback, settlement, authorship.
-export async function settleClaimedSynthesis(attempt: ClaimedAttempt) {
+// `afterStart` (I6c-3 step 4): runs once the start committed, before the dispatch, with the stores' observation key.
+export async function settleClaimedSynthesis(attempt: ClaimedAttempt, afterStart?: (observationKey: Buffer) => Promise<void>) {
   const { admin, workerBroker, worker, binding, turn, turnDigest } = attempt;
   const { planning, policy } = claimedAttemptPorts(attempt);
+  const observationKey = randomBytes(32);
   const started = await startClaimedPlanningTurn({ broker: workerBroker.transactions, policy, context: worker, planning, turn, turnDigest,
     route: productionPlannerRoute, leaseMs: CLAIMED_SYNTHESIS_LEASE_MS, signal: new AbortController().signal });
+  await afterStart?.(observationKey);
   const requestId = 'gen-' + turn.turnId.slice(-16);
   const receipt = { raw: { source: 'provider', eventId: requestId, sourceVersion: 'openrouter-chat-v1', usage: { input_tokens: 10, output_tokens: 5 } },
     served: turn.invocation.requested, servedSource: 'provider_reported', providerRequestId: requestId } as const;
@@ -93,7 +96,6 @@ export async function settleClaimedSynthesis(attempt: ClaimedAttempt) {
   const outcome = await new ClaimedPlannerDispatch(admin, binding.environmentId, planner).dispatch(turn, started.leaseId, claimedPromptOf(turn));
   assert.equal(outcome.kind, 'answered');
   const readback: ProviderRequestReadback = id => Promise.resolve(id === requestId ? { kind: 'terminal', receipt, billedUsd: 0.05 } : { kind: 'missing' });
-  const observationKey = randomBytes(32);
   const store = new ClaimedPlanningStore(workerBroker.transactions, worker, turn, new ArtifactEncryption(() => Promise.resolve(observationKey)),
     'claimed-observation-key', new ClaimedReceiptVerifier(admin, binding.environmentId, readback));
   await store.observe({ output, receipt, billedUsd: 0.05 });

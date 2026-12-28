@@ -14,7 +14,8 @@ import { claimTelegramPlanning } from '../../src/persistence/telegram-planning-c
 import { TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import { claimedPublishCommand, publishClaimedCandidate } from '../../src/reasoning/claimed-critique.ts';
-import { claimedCritiqueStep, claimedPublishStep, claimedSeal, rebuildClaimedAttempt, verifySealed } from '../../src/reasoning/claimed-step.ts';
+import { claimedCritiqueStep, claimedPublishStep, claimedSeal, claimedSynthesisReadback, claimedSynthesize, rebuildClaimedAttempt, verifySealed }
+  from '../../src/reasoning/claimed-step.ts';
 import { claimedSealedSchema } from '../../src/temporal/workflows/schema.ts';
 import type { ClaimedStepPorts } from '../../src/reasoning/claimed-step.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
@@ -70,7 +71,24 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
 
   // Synthesis, then (I6c-3 step 2, the production module claimed-step.ts) the seal: the candidate and its four requests
   // rebuilt from durable facts and the handoff recorded; a fresh worker rebuilds the same values.
-  const { observationKey } = await settleClaimedSynthesis(attempt);
+  // I6c-3 step 4 (tgp1b-step3-gaps-decision.md 5): the production synthesis step run again while the start's lease is live
+  // (a timed-out activity, a restart): the live lease is typed before any refusal mapping, unsettled with the exact
+  // invocation and its remaining lease, and nothing is started or dispatched (the fixture's dispatch port fails the test).
+  const invocation = { ...claimRef, turnId: prepared.turn.turnId, invocationId: prepared.turn.invocation.invocationId };
+  const starts = async () => Number((await one('SELECT count(*)::int AS n FROM v2.telegram_planning_starts WHERE scope_id = $1',
+    [scope]))?.n);
+  const { observationKey } = await settleClaimedSynthesis(attempt, async key => {
+    assert.equal(await starts(), 1);
+    const again = await claimedSynthesize(claimedStepFixture(attempt, key), attempt.create);
+    assert.ok(again.kind === 'unsettled' && again.state === 'in_progress', JSON.stringify(again));
+    assert.ok(again.retryAfterMs > 0 && again.retryAfterMs <= 180_000, String(again.retryAfterMs));
+    assert.deepEqual(again.synthesis, invocation);
+    assert.equal(await starts(), 1);
+  });
+  // The late verified output, read back pre-seal: the attempt advances (the authorship already holds), and still one start.
+  assert.deepEqual(await claimedSynthesisReadback(claimedStepFixture(attempt, observationKey), invocation),
+    { kind: 'synthesized', attemptId: claimRef.attemptId });
+  assert.equal(await starts(), 1);
   const sealing = await claimedSeal(claimedStepFixture(attempt, observationKey), attempt.create);
   assert.equal(sealing.kind, 'sealed', JSON.stringify(sealing));
   if (sealing.kind !== 'sealed') throw new Error('unreachable');

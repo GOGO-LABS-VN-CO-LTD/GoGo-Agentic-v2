@@ -499,7 +499,7 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
     await assert.rejects(store.settle(), denied('claimed_planning_reconciliation_required'));
   }
   assert.deepEqual(await ledger(), both);
-  // Dispatched and observed, its readback not agreeing yet: the synthesis readback holds it for reconciliation (unsettled,
+  // Dispatched and observed, its provider readback not agreeing yet: the synthesis readback holds it for reconciliation (unsettled,
   // the same invocation), never a terminal park; nothing is started.
   assert.deepEqual(await readBack(winner, store), { kind: 'unsettled', state: 'reconciliation', synthesis: invocationOf(winner) });
   assert.deepEqual(await ledger(), both);
@@ -531,7 +531,7 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   for (let read = 0; read < 2; read++) {
     assert.deepEqual(await readBack(winner, store), { kind: 'synthesized', attemptId: winner.claimRef.attemptId });
   }
-  const wrongInvocation = { ...invocationOf(winner), invocationId: second.turn.invocation.invocationId };
+  const wrongInvocation = { ...invocationOf(winner), invocationId: loser.turn.invocation.invocationId };
   assert.deepEqual(await readBack(winner, store, wrongInvocation), { kind: 'unsettled', state: 'reconciliation', synthesis: invocationOf(winner) });
   assert.deepEqual(await ledger(), winnerSettled);
 

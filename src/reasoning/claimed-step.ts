@@ -223,7 +223,7 @@ async function synthesisReadback(ports: ClaimedSynthesisReadbackPorts, synthesis
     throw error;
   }
   // Nothing ever started for this turn: no output can arrive, and the readback starts nothing.
-  if (!settled || settled.usage.outcome !== 'succeeded' || settled.output === null) return { kind: 'parked', code: 'claimed_synthesis_failed' };
+  if (!settled || settled.usage.outcome !== 'succeeded' || settled.output === null) return { kind: 'unsettled', state: 'reconciliation', synthesis };
   // The same authorship as the synthesis's own seal (claimed-planning.ts seal): idempotent, refused on another author.
   await store.author(canonicalDigest(settled.output), settled, productionPlannerRoute);
   return { kind: 'synthesized', attemptId: synthesis.attemptId };

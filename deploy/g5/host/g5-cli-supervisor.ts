@@ -24,6 +24,9 @@ export async function startCliSupervisor(input: Readonly<{ pin: PlannerAdapterPi
   // 0133: the critic observation sealer over the attester's pinned public key (tgp1b-sealbox-decision.md (a)).
   sealers: readonly CritiqueObservationSealer[]; report: (event: CliSupervisorEvent) => void }>) {
   if (input.scopes.length === 0) throw new Error('claimed_cli_supervisor_scopes_required');
+  // I6d slice 3: no sealer (no admitted codec or no commissioned public key) keeps the service down before recovery or
+  // listening: a critic session must never be spent on a run it cannot seal.
+  if (input.sealers.length === 0) throw new Error('claimed_cli_supervisor_sealer_required');
   const dispatch = new ClaimedCliDispatch(input.pool, input.environmentId, input.launcherManifestId, input.spawn,
     await fileCliJournal(input.journalDirectory), input.sealers, undefined, input.report);
   await dispatch.recover(input.scopes);

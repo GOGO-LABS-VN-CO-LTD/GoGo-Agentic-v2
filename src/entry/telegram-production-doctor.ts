@@ -248,7 +248,8 @@ export async function doctorTelegramProduction(host: TelegramProductionDoctorHos
     await check(() => Promise.resolve().then(() => requireTelegramClaimedBundle(deployment.reasoning)), 'telegram_production_claimed_bundle');
     if (!await keyCustodyHeld(config, host.keyCustody).catch(() => false)) refuse('telegram_production_key_custody');
     // I6d slice 2: both worker IPC client pins (provider adapter, receipt verifier) proven from custody before polling.
-    await check(async () => { await readClaimedIpcPin(config, 'planner'); await readClaimedIpcPin(config, 'verifier'); },
+    await check(async () => { await readClaimedIpcPin(config, 'planner'); await readClaimedIpcPin(config, 'verifier');
+      await readClaimedIpcPin(config, 'supervisor'); },
       'telegram_production_claimed_ipc');
     const workers = new PrincipalBroker(pool, journal, policyDeployment, control.verifyWorker);
     const worker = await check(async () => {

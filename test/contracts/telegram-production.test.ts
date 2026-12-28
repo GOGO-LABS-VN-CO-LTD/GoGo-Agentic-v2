@@ -374,7 +374,7 @@ void test('#574 I6d host key custody probe reads metadata and access only', asyn
 // that the worker could read the GitHub App key or the issuer key. Metadata and access facts only.
 // I6d slice 2 review F-02: the adapter and verifier pins name distinct peers and distinct sockets; each collision alone is
 // refused by the config (and so by the doctor before polling).
-void test('#574 I6d config refuses a shared planner/verifier peer URI, and separately a shared socket', () => {
+void test('#574 I6d config refuses a shared planner/verifier/supervisor peer URI, and separately a shared socket', () => {
   const ipc = writeClaimedIpcPins(custody);
   const issues = (claimedIpc: unknown) => {
     const parsed = TelegramProductionConfigSchema.safeParse({ ...configInput(), claimedIpc });
@@ -383,6 +383,12 @@ void test('#574 I6d config refuses a shared planner/verifier peer URI, and separ
   assert.deepEqual(issues(ipc), []);
   assert.deepEqual(issues({ ...ipc, verifier: { ...ipc.verifier, peerUri: ipc.planner.peerUri } }), ['telegram_production_claimed_ipc_peer']);
   assert.deepEqual(issues({ ...ipc, verifier: { ...ipc.verifier, socket: ipc.planner.socket } }), ['telegram_production_claimed_ipc_socket']);
+  // I6d slice 3: the launcher supervisor's pin shares neither peer nor socket with the adapter or the verifier.
+  for (const other of [ipc.planner, ipc.verifier]) {
+    assert.deepEqual(issues({ ...ipc, supervisor: { ...ipc.supervisor, peerUri: other.peerUri } }), ['telegram_production_claimed_ipc_peer']);
+    assert.deepEqual(issues({ ...ipc, supervisor: { ...ipc.supervisor, socket: other.socket } }), ['telegram_production_claimed_ipc_socket']);
+  }
+  assert.ok(issues({ ...ipc, supervisor: undefined }).length > 0);
   assert.throws(() => parseTelegramProductionConfig({ ...configInput(), claimedIpc: { ...ipc, verifier: { ...ipc.verifier,
     peerUri: ipc.planner.peerUri } } }), { message: 'telegram_production_config' });
 });
@@ -406,7 +412,9 @@ void test('#574 I6d doctor refuses a partial claimed bundle and a private key th
   const ipc = writeClaimedIpcPins(custody);
   for (const [label, claimedIpc] of [['missing', undefined],
     ['other CA', { ...ipc, planner: { ...ipc.planner, caFingerprint: caFingerprintOf(attesterOtherCa) } }],
-    ['CA as leaf', { ...ipc, verifier: { ...ipc.verifier, certFile: ipc.verifier.caFile } }]] as const) {
+    ['CA as leaf', { ...ipc, verifier: { ...ipc.verifier, certFile: ipc.verifier.caFile } }],
+    // Slice 3: the supervisor's pin is proven the same way.
+    ['supervisor other CA', { ...ipc, supervisor: { ...ipc.supervisor, caFingerprint: caFingerprintOf(attesterOtherCa) } }]] as const) {
     const input = { ...configInput(), claimedIpc } as Record<string, unknown>;
     if (claimedIpc === undefined) delete input.claimedIpc;
     await assert.rejects(doctorTelegramProduction(fakeHost(input), installed()), (error: unknown) => error instanceof Error

@@ -19,6 +19,10 @@ import { lost } from '../../src/reasoning/receipt.ts';
 import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import { gogo } from '../contracts/fixtures.ts';
 import { critiqueObservationTestRing, testCritiqueObservationOpener, testCritiqueObservationSealer } from '../fixtures/critique-observation-double.ts';
+import { testCritiqueObservationKey, testSealedBoxCodec } from '../fixtures/sealed-box-test-codec.ts';
+import { critiqueObservationPublicKey, sealedBoxCritiqueObservationOpener, sealedBoxCritiqueObservationSealer }
+  from '../../src/planning/critique-observation-box.ts';
+import type { TelegramProductionConfig } from '../../src/entry/telegram-production-config.ts';
 import { fakeOpenRouter } from '../fixtures/fake-openrouter.ts';
 import { brokerFixtureCertificates } from '../integration/broker-ipc-fixture.ts';
 import { planningTestClaims, planningTestKey, planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
@@ -777,3 +781,91 @@ void test('#574 journal rejects unsafe permissions, a foreign owner and a direct
   t.mock.method(process as NodeJS.Process & { geteuid(): number }, 'geteuid', () => otherUid);
   await assert.rejects(fileCliJournal(directory), /claimed_cli_journal_directory_invalid/u);
 });
+
+// I6d slice 3 (tgp1b-i6d-design.md row 3): the launcher supervisor's service entry over its own socket, reached by the
+// worker's registered `criticDispatch` (built from the config's supervisor pin), with the real file journal, the
+// sealed-box sealer (TEST DOUBLE codec: libsodium waits on #591) and recovery before listening.
+async function supervisorService(t: { after: (fn: () => unknown) => void }) {
+  const { realpathSync, mkdirSync, chmodSync, writeFileSync } = await import('node:fs');
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'cli-service-')));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const certs = brokerFixtureCertificates(directory);
+  const custody = join(directory, 'custody');
+  mkdirSync(custody, { mode: 0o700 });
+  chmodSync(custody, 0o700);
+  for (const [name, bytes] of [['ca.crt', certs.trust.ca], ['worker.crt', certs.worker.cert], ['worker.key', certs.worker.key]] as const) {
+    writeFileSync(join(custody, name), bytes, { mode: 0o600 });
+  }
+  const socket = join(directory, 'supervisor.sock');
+  const config = { forbiddenRoots: [join(directory, 'share')], claimedIpc: { supervisor: { caFile: join(custody, 'ca.crt'),
+    caFingerprint: certs.trust.caFingerprint, certFile: join(custody, 'worker.crt'), keyFile: join(custody, 'worker.key'),
+    peerUri: adapterUri, socket } } } as unknown as TelegramProductionConfig;
+  return { certs, socket, config, exits: join(directory, 'exits'), pin: { ...certs.trust, ...certs.broker, workerUri, path: socket } };
+}
+const observationKey = testCritiqueObservationKey('critique-observation-v1', environmentId, claims.scope);
+const boxSealer = () => sealedBoxCritiqueObservationSealer(testSealedBoxCodec, critiqueObservationPublicKey(observationKey));
+
+void test('#574 I6d supervisor service: the worker critic port gets status and IDs; only the attester opener reads the run', { timeout: 20_000 }, async t => {
+  const { startCliSupervisor, fileCliJournal } = await import('../../deploy/g5/host/g5-cli-supervisor.ts');
+  const { telegramCriticDispatchAdapter, telegramProductionAdapters } = await import('../../src/entry/telegram-production-claimed-ports.ts')
+    .then(async ports => ({ ...ports, ...await import('../../src/entry/telegram-production-deployment.mts') }));
+  const critic = criticTurn();
+  const service = await supervisorService(t);
+  const db: CliDb = { launched: false, fail: new Set(), calls: [] };
+  const base = { pin: service.pin, pool: cliDbPool(critic, db), environmentId, launcherManifestId: critic.tool.manifestId,
+    spawn: spawnFor(critic), journalDirectory: service.exits, scopes: [gogo], report: () => undefined };
+  // No sealer: the service stays down before recovery or listening.
+  await assert.rejects(startCliSupervisor({ ...base, sealers: [] }), /claimed_cli_supervisor_sealer_required/u);
+  const server = await startCliSupervisor({ ...base, sealers: [boxSealer()] });
+  t.after(() => server.close());
+  assert.equal(telegramProductionAdapters.criticDispatch, telegramCriticDispatchAdapter);
+  const dispatch = await telegramCriticDispatchAdapter(service.config);
+  const answer = await dispatch(critic, leaseId, 'Critique this plan', AbortSignal.timeout(10_000));
+  assert.ok(answer.kind === 'observed' && answer.turnId === critic.turnId, JSON.stringify(answer));
+  assert.deepEqual(Object.keys(answer).sort(), ['kind', 'sessionId', 'turnId']);
+  assert.deepEqual(await (await fileCliJournal(service.exits)).list(), []);
+  const opener = sealedBoxCritiqueObservationOpener(testSealedBoxCodec, { environment: environmentId, scope: claims.scope, keys: [observationKey] });
+  const opened = await opener.open(JSON.parse(db.receipt!.sealed!), { environment: environmentId, scope: claims.scope, attemptId: critic.attemptId,
+    turnId: critic.turnId, slot: critic.slot, requestDigest: critic.requestDigest!, invocationId: critic.invocation.invocationId,
+    sessionId: answer.sessionId });
+  assert.deepEqual(opened.observation.output, { findings: [] });
+});
+
+// Crash after the exit record is journaled (the 0133 write never ran), or after that write committed (the end did not):
+// the restarted service replays the journaled envelope byte for byte before it listens, and the worker's retry over the
+// socket is refused by the compare-and-set: one CLI session, one committed envelope.
+for (const [label, crashAt] of [['the journal write', 'record_telegram_planning_cli_observation'],
+  ['the DB commit', 'record_telegram_planning_session_end']] as const) {
+  void test(`#574 I6d supervisor service: a crash after ${label}, restart and retry give one session and one envelope`, { timeout: 20_000 }, async t => {
+    const { ClaimedCliDispatch } = await import('../../src/persistence/telegram-planning-trusted.ts');
+    const { startCliSupervisor, fileCliJournal } = await import('../../deploy/g5/host/g5-cli-supervisor.ts');
+    const { telegramCriticDispatchAdapter } = await import('../../src/entry/telegram-production-claimed-ports.ts');
+    const critic = criticTurn();
+    const service = await supervisorService(t);
+    const db: CliDb = { launched: false, fail: new Set([crashAt]), calls: [] };
+    const sessions: string[] = [];
+    const spawn = ({ sessionId }: { sessionId: string }) => {
+      sessions.push(sessionId);
+      return Promise.resolve({ receipt: sessionReceipt(critic, sessionId), output: { findings: [] } });
+    };
+    const journal = await fileCliJournal(service.exits);
+    await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, db), environmentId, critic.tool.manifestId, spawn, journal, [boxSealer()],
+      () => uuid(1)).dispatch(critic, leaseId, 'Critique this plan'), /_db_down/u);
+    const [journaled] = await journal.list() as [{ observed: { envelope: unknown } }];
+    assert.ok(journaled?.observed);
+    assert.equal(db.receipt === undefined, crashAt === 'record_telegram_planning_cli_observation');
+    const events: string[] = [];
+    // The restart's sealer fails if called: the replay never reseals.
+    const server = await startCliSupervisor({ pin: service.pin, pool: cliDbPool(critic, db), environmentId,
+      launcherManifestId: critic.tool.manifestId, spawn, journalDirectory: service.exits, scopes: [gogo],
+      sealers: [{ ...boxSealer(), seal: () => assert.fail('resealed') }], report: event => events.push(event.code) });
+    t.after(() => server.close());
+    assert.deepEqual(events, ['claimed_cli_session_recovered']);
+    assert.equal(db.receipt?.sealed, JSON.stringify(journaled.observed.envelope));
+    assert.deepEqual([db.receipt?.session, db.proof?.session], [uuid(1), uuid(1)]);
+    assert.deepEqual(await journal.list(), []);
+    const retry = await (await telegramCriticDispatchAdapter(service.config))(critic, leaseId, 'Critique this plan', AbortSignal.timeout(10_000));
+    assert.deepEqual(retry, { kind: 'refused' });
+    assert.deepEqual([sessions, db.bound, db.calls.filter(call => call === 'record_telegram_planning_cli_launch').length], [[uuid(1)], uuid(1), 1]);
+  });
+}

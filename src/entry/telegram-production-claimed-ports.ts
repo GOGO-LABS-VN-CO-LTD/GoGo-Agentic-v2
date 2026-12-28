@@ -30,7 +30,7 @@ export function validateClaimedIpcPin(pin: ClaimedIpcPin, now = Date.now()) {
   } catch { throw new Error(telegramClaimedIpcCode); }
 }
 
-export async function readClaimedIpcPin(config: TelegramProductionConfig, which: 'planner' | 'verifier'): Promise<ClaimedIpcPin> {
+export async function readClaimedIpcPin(config: TelegramProductionConfig, which: 'planner' | 'verifier' | 'supervisor'): Promise<ClaimedIpcPin> {
   const files = config.claimedIpc?.[which];
   if (!files) throw new Error(telegramClaimedIpcCode);
   let pin: ClaimedIpcPin;
@@ -45,6 +45,13 @@ export async function readClaimedIpcPin(config: TelegramProductionConfig, which:
 
 export async function telegramPlannerDispatchAdapter(config: TelegramProductionConfig): Promise<ClaimedDispatch> {
   const { peerUri, ...pin } = await readClaimedIpcPin(config, 'planner');
+  return createPlannerDispatchClient({ ...pin, adapterUri: peerUri });
+}
+
+// I6d slice 3: the critic slot's dispatch to the launcher supervisor, on the planner wire with the supervisor's own pin.
+// The supervisor answers status and IDs only (`observed`, `refused`, `parked`); the critic step refuses any review.
+export async function telegramCriticDispatchAdapter(config: TelegramProductionConfig): Promise<ClaimedDispatch> {
+  const { peerUri, ...pin } = await readClaimedIpcPin(config, 'supervisor');
   return createPlannerDispatchClient({ ...pin, adapterUri: peerUri });
 }
 

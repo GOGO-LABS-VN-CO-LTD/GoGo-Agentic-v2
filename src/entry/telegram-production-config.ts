@@ -75,16 +75,21 @@ export const TelegramProductionConfigSchema = z.strictObject({
   // UID). Neither lives under this profile's custody root; the doctor requires both before the workers start and proves
   // the worker cannot read them (metadata and access checks only, never the bytes).
   keyCustody: z.strictObject({ githubApp: keyHolder, issuer: keyHolder }).optional(),
-  // I6d slice 2: the worker's pins to the provider adapter (`plannerDispatch`) and the receipt verifier (`receipts`).
-  claimedIpc: z.strictObject({ planner: ipcClientPin, verifier: ipcClientPin }).optional(),
+  // I6d slice 2: the worker's pins to the provider adapter (`plannerDispatch`) and the receipt verifier (`receipts`);
+  // slice 3: to the launcher supervisor (`criticDispatch`), on its own socket under its own identity.
+  claimedIpc: z.strictObject({ planner: ipcClientPin, verifier: ipcClientPin, supervisor: ipcClientPin }).optional(),
 }).superRefine((config, issue) => {
-  // I6d slice 2 F-02: the adapter and the verifier are distinct peers on distinct sockets. A shared URI would let the
-  // planner identity pass the verifier's peer check; a shared socket cannot carry two listeners.
-  if (config.claimedIpc && config.claimedIpc.planner.peerUri === config.claimedIpc.verifier.peerUri) {
-    issue.addIssue({ code: 'custom', message: 'telegram_production_claimed_ipc_peer' });
-  }
-  if (config.claimedIpc && config.claimedIpc.planner.socket === config.claimedIpc.verifier.socket) {
-    issue.addIssue({ code: 'custom', message: 'telegram_production_claimed_ipc_socket' });
+  // I6d slice 2 F-02 (slice 3: with the supervisor): the adapter, the verifier and the supervisor are distinct peers on
+  // distinct sockets. A shared URI would let one service's identity pass another's peer check; a shared socket cannot
+  // carry two listeners.
+  if (config.claimedIpc) {
+    const pins = [config.claimedIpc.planner, config.claimedIpc.verifier, config.claimedIpc.supervisor];
+    if (new Set(pins.map(pin => pin.peerUri)).size !== pins.length) {
+      issue.addIssue({ code: 'custom', message: 'telegram_production_claimed_ipc_peer' });
+    }
+    if (new Set(pins.map(pin => pin.socket)).size !== pins.length) {
+      issue.addIssue({ code: 'custom', message: 'telegram_production_claimed_ipc_socket' });
+    }
   }
   if (config.database.login === g5PilotReserved.appLogin) issue.addIssue({ code: 'custom', message: 'telegram_production_isolation' });
   if (g5PilotReserved.namespaces.includes(config.temporal.namespace)) {
@@ -111,8 +116,8 @@ export const TelegramProductionConfigSchema = z.strictObject({
 // other custody path.
 type PinFiles = { caFile: string; certFile: string; keyFile: string };
 export function telegramProductionProviderKeys(config: { planning?: { planner: { keyFile: string } } | undefined;
-  claimedIpc?: { planner: PinFiles; verifier: PinFiles } | undefined }) {
-  const pins = config.claimedIpc ? [config.claimedIpc.planner, config.claimedIpc.verifier] : [];
+  claimedIpc?: { planner: PinFiles; verifier: PinFiles; supervisor: PinFiles } | undefined }) {
+  const pins = config.claimedIpc ? [config.claimedIpc.planner, config.claimedIpc.verifier, config.claimedIpc.supervisor] : [];
   return [...config.planning ? [config.planning.planner.keyFile] : [], ...pins.flatMap(pin => [pin.caFile, pin.certFile, pin.keyFile])];
 }
 

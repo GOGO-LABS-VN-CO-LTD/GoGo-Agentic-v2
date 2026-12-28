@@ -19,6 +19,7 @@ import { directIntakeProvisioner } from '../context/direct-intake.ts';
 import { createReasoningGoalWorker } from './reasoning-worker-runtime.ts';
 import { telegramOnce } from './telegram.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
+import type { TelegramProductionDoctorHost } from './telegram-production-doctor.ts';
 import { doctorTelegramProduction, openTelegramProductionHost, telegramProductionDoctorCodes } from './telegram-production-doctor.ts';
 import { telegramProductionDeployment } from './telegram-production-config.ts';
 import type { TelegramProductionDeployment, TelegramProductionHost } from './telegram-production-config.ts';
@@ -144,7 +145,7 @@ export async function relayTelegramProduction(lane: Pick<TelegramProductionLane,
   }
 }
 
-async function serve(host: TelegramProductionHost, deployment: TelegramProductionDeployment, report: (line: object) => void) {
+async function serve(host: TelegramProductionDoctorHost, deployment: TelegramProductionDeployment, report: (line: object) => void) {
   report(await doctorTelegramProduction(host, deployment));
   const connection = await NativeConnection.connect({ address: host.config.temporal.address });
   try {
@@ -176,7 +177,7 @@ const publicCodes = new Set<string>([...telegramProductionDoctorCodes, 'telegram
 
 export async function runTelegramProductionCli(argv: readonly string[], write: (line: string) => void = line => process.stdout.write(line + '\n')) {
   const [command, ...rest] = argv;
-  let host: TelegramProductionHost | undefined;
+  let host: TelegramProductionDoctorHost | undefined;
   try {
     if ((command !== 'doctor' && command !== 'serve') || rest.length) throw new Error('telegram_production_required');
     const deployment = telegramProductionDeployment();

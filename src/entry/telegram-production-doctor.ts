@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { access, lstat, readFile, realpath } from 'node:fs/promises';
+import { access, lstat, realpath } from 'node:fs/promises';
 import type { TelegramAddress } from '../contracts/identity.ts';
 import { Client, Connection } from '@temporalio/client';
 import { z } from 'zod';
@@ -69,9 +69,11 @@ export const hostKeyCustody: KeyCustodyProbe = Object.freeze({
   readable: (file: string) => access(file, constants.R_OK).then(() => true, () => false),
 });
 
+export type TelegramProductionDoctorHost = TelegramProductionHost & { readGrants(): Promise<Buffer> };
+
 // Opens the host from its files. The gate is not read here: the doctor runs while the Owner keeps it closed.
 export async function openTelegramProductionHost(input: unknown, release: string, https: TelegramHttps,
-  connect: (address: string) => Connection = address => Connection.lazy({ address, connectTimeout: '2 seconds' })): Promise<TelegramProductionHost> {
+  connect: (address: string) => Connection = address => Connection.lazy({ address, connectTimeout: '2 seconds' })): Promise<TelegramProductionDoctorHost> {
   const config = parseTelegramProductionConfig(input);
   const forbidden = [release, ...config.forbiddenRoots];
   const bot = Object.freeze(ManagedTelegramBotSchema.parse(config.bot));
@@ -103,9 +105,10 @@ export async function openTelegramProductionHost(input: unknown, release: string
     }
   };
   // Re-read on every lookup under the same custody checks as the other files.
-  const grant = provisionedGrant(config, () => readHostCredential(config.grantsFile, forbidden, 'telegram_host_custody'));
+  const readGrants = () => readHostCredential(config.grantsFile, forbidden, 'telegram_production_grants');
+  const grant = provisionedGrant(config, readGrants);
   return { config, route: telegramProductionRoute(config), bot, pool, journal, transport: credentials.transport,
-    verifyBot: credentials.verifyBot, gate, grant, client, pollOperator: telegramPollOperator(config, scopeKey(config.scope)),
+    verifyBot: credentials.verifyBot, gate, readGrants, grant, client, pollOperator: telegramPollOperator(config, scopeKey(config.scope)),
     keyCustody: hostKeyCustody, close: async () => { await Promise.allSettled([pool.end(), connection.close()]); } };
 }
 
@@ -165,7 +168,7 @@ const namespaceRow = z.object({ namespaceInfo: z.object({ name: z.string() }) })
 // TGP-P1 (#574) design §6 step 3: every mismatch keeps the service down. Read-only: nothing here writes.
 // The commissioned config is the deployment manifest: its database, login, namespace, custody root and pins are
 // checked against what the host actually reaches. `deployment` adds the worker identity, planning and Brain ports.
-export async function doctorTelegramProduction(host: TelegramProductionHost,
+export async function doctorTelegramProduction(host: TelegramProductionDoctorHost,
   deployment?: Pick<TelegramProductionDeployment, 'control' | 'brain' | 'reasoning'>) {
   const { config, route, bot, pool, journal } = host;
   if (!await custodyIsolated(config).catch(() => false)) refuse('telegram_production_isolation');
@@ -204,14 +207,23 @@ export async function doctorTelegramProduction(host: TelegramProductionHost,
   // as the Owner would use it, so an expired, revoked or reissued reference keeps the service down before polling.
   // The per-use gate check stays: a grant can still expire or be revoked after startup. A missing file provisions none.
   await check(async () => {
-    const bytes = await readFile(config.grantsFile).catch((error: unknown) => {
+    // Only an absent entry provisions nothing. An existing link or a failed custody read must refuse.
+    const entry = await lstat(config.grantsFile).catch((error: unknown) => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw error;
     });
-    const provisioned = bytes === undefined ? [] : TelegramProductionGrantsSchema.parse(JSON.parse(bytes.toString('utf8'))).grants;
+    if (!entry) return;
+    const bytes = await host.readGrants();
+    let provisioned: z.infer<typeof TelegramProductionGrantsSchema>['grants'];
+    try { provisioned = TelegramProductionGrantsSchema.parse(JSON.parse(bytes.toString('utf8'))).grants; }
+    finally { bytes.fill(0); }
     if (!provisioned.length) return;
     await owners.transactions.run(ownerContext, { purpose: 'owner-review', action: 'read' }, async sql => {
+      const seen = new Set<string>();
       for (const { goalId, operation, grant } of provisioned) {
+        const key = JSON.stringify([goalId, operation]);
+        if (seen.has(key)) throw new Error('grant');
+        seen.add(key);
         const { rows } = await sql.query('SELECT body FROM v2.policy_caller_grants($1,$2,$3,$4,$5,$6,$7)',
           [scopeKey(config.scope), grant.grantId, grant.revision, grant.revokeEpoch, 'goal', goalId, operation]);
         const leaf = rows.length ? grantRow.safeParse(rows[0]) : undefined;

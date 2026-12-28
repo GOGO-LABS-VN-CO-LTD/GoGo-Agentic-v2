@@ -26,7 +26,7 @@ const configLimit = 1 << 20;
 // The config file: a regular file (never followed through a link) owned by root or this service's UID, which nobody
 // else can write, at most 1 MiB. `uid` is injectable for tests only.
 export async function readManagedTelegramConfig(file: URL | string, uid: number | undefined = process.getuid?.()) {
-  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW).catch((error: unknown) => {
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: unknown) => {
     throw new Error((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'telegram_production_config_required'
       : 'telegram_production_installation_untrusted');
   });
@@ -35,7 +35,16 @@ export async function readManagedTelegramConfig(file: URL | string, uid: number 
     if (!info.isFile() || (info.mode & 0o022) !== 0 || (info.uid !== 0 && info.uid !== uid) || info.size > configLimit) {
       throw new Error('telegram_production_installation_untrusted');
     }
-    const text = (await handle.readFile()).toString('utf8');
+    // Reserve one extra byte to detect growth past the limit, including after a short read.
+    const bytes = Buffer.allocUnsafe(configLimit + 1);
+    let length = 0;
+    while (length <= configLimit) {
+      const { bytesRead } = await handle.read(bytes, length, bytes.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length > configLimit) throw new Error('telegram_production_installation_untrusted');
+    const text = bytes.toString('utf8', 0, length);
     let input: unknown;
     try { input = JSON.parse(text); } catch { throw new Error('telegram_production_config'); }
     return parseTelegramProductionConfig(input);

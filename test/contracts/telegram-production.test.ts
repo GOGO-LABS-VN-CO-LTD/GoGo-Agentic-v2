@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { closeSync, constants, mkdtempSync, openSync, realpathSync } from 'node:fs';
+import { appendFile, chmod, mkdir, mkdtemp, open, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -17,13 +18,15 @@ import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts';
 import { createTelegramProductionWorkers, runTelegramProductionCli, telegramProductionLanes, telegramProductionOnceConfig } from '../../src/entry/telegram-production.ts';
 import { provisionedGrant, TelegramProductionConfigSchema, telegramProductionRoute } from '../../src/entry/telegram-production-config.ts';
-import type { KeyCustodyProbe, TelegramProductionConfig, TelegramProductionDeployment, TelegramProductionHost } from '../../src/entry/telegram-production-config.ts';
+import type { KeyCustodyProbe, TelegramProductionConfig, TelegramProductionDeployment } from '../../src/entry/telegram-production-config.ts';
+import { readHostCredential } from '../../src/entry/g5-host-files.ts';
 import { heldKeyCustody, keyCustodyTestConfig } from '../fixtures/key-custody.ts';
 import { attesterOtherCa, attesterTestPin, caFingerprintOf } from '../fixtures/attester-pin.ts';
-import { loadManagedTelegramProduction, telegramProductionManagedPorts } from '../../src/entry/telegram-production-managed.ts';
+import { loadManagedTelegramProduction, readManagedTelegramConfig, telegramProductionManagedPorts } from '../../src/entry/telegram-production-managed.ts';
 import type { TelegramProductionAdapters } from '../../src/entry/telegram-production-managed.ts';
 import { telegramProductionAdapters } from '../../src/entry/telegram-production-deployment.mts';
 import { installTelegramProduction } from '../../src/entry/telegram-production-installation.ts';
+import type { TelegramProductionDoctorHost } from '../../src/entry/telegram-production-doctor.ts';
 import { doctorTelegramProduction, hostKeyCustody, openTelegramProductionHost, parseTelegramProductionConfig } from '../../src/entry/telegram-production-doctor.ts';
 import { telegramProductionDisabled } from '../../src/entry/telegram-production-lane.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
@@ -131,7 +134,7 @@ function fakePool(config: TelegramProductionConfig, facts: Facts = {}): Connecti
 // `pinServed` (default on): a config without a manifest pin pins the digest of the manifest the fake serves, so each
 // manifest case tests its own check. Off, the config keeps whatever pin (or none) it was given.
 function fakeHost(input: unknown, facts: Facts & { journal?: boolean; bot?: boolean; temporal?: boolean | string; keyCustody?: KeyCustodyProbe;
-  pinServed?: boolean } = {}): TelegramProductionHost {
+  pinServed?: boolean } = {}): TelegramProductionDoctorHost {
   const parsed = TelegramProductionConfigSchema.parse(input);
   const served = facts.pinServed === false || parsed.pins.planningManifestDigest ? null : (facts.manifest ?? manifestFor)(parsed);
   const config = served ? { ...parsed, pins: { ...parsed.pins, planningManifestDigest: sha256(telegramPlanningManifestBytes(served.claims)) } } : parsed;
@@ -144,6 +147,7 @@ function fakeHost(input: unknown, facts: Facts & { journal?: boolean; bot?: bool
     transport: () => assert.fail('the doctor sends nothing'),
     verifyBot: () => facts.bot === false ? Promise.reject(new Error('telegram_bot_identity')) : Promise.resolve(),
     gate: () => Promise.reject(new Error('telegram_gate_closed')), grant: () => Promise.resolve(undefined), client,
+    readGrants: () => readHostCredential(config.grantsFile, config.forbiddenRoots, 'telegram_production_grants'),
     pollOperator: { externalId: 'telegram-poll-production', sessionId: 'telegram-poll-production' },
     keyCustody: facts.keyCustody ?? heldKeyCustody(), close: () => Promise.resolve() };
 }
@@ -188,7 +192,7 @@ void test('#574 I6d doctor refuses an expired, revoked or reissued provisioned g
   t.after(() => rm(root, { recursive: true, force: true }));
   const grant = { grantId: 'status-grant-1', revision: 1, revokeEpoch: 1 };
   await writeFile(join(root, 'grants.json'), JSON.stringify({ version: 1, grants: [{ goalId: 'goal-1',
-    operation: 'telegram.command.goal-status', grant }] }));
+    operation: 'telegram.command.goal-status', grant }] }), { mode: 0o600 });
   callerGrants.length = 0;
   assert.equal((await doctorTelegramProduction(fakeHost(configInput(root)), installed())).status, 'ready');
   assert.deepEqual(callerGrants, [[scopeKey(gogo), 'status-grant-1', 1, 1, 'goal', 'goal-1', 'telegram.command.goal-status']]);
@@ -206,6 +210,60 @@ void test('#574 I6d doctor refuses an expired, revoked or reissued provisioned g
   // A provisioning file that is not the strict schema refuses; a missing one provisions nothing.
   await writeFile(join(root, 'grants.json'), JSON.stringify({ version: 1, grants: [{ goalId: 'goal-1', grant }] }));
   await assert.rejects(doctorTelegramProduction(fakeHost(configInput(root)), installed()), { message: 'telegram_production_grants' });
+});
+
+const liveEntry = { goalId: 'goal-1', operation: 'telegram.command.goal-status',
+  grant: { grantId: 'status-grant-1', revision: 1, revokeEpoch: 1 } };
+
+void test('#574 F-05 doctor refuses a live grant in a 0644 file', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'tg-grants-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'grants.json');
+  await writeFile(file, JSON.stringify({ version: 1, grants: [liveEntry] }), { mode: 0o600 });
+  const host = fakeHost(configInput(root));
+  assert.equal((await doctorTelegramProduction(host, installed())).status, 'ready');
+  await chmod(file, 0o644);
+  await assert.rejects(doctorTelegramProduction(host, installed()), { message: 'telegram_production_grants' });
+});
+
+void test('#574 F-06 doctor refuses duplicate live grants for the same Goal and operation', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'tg-grants-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'grants.json'), JSON.stringify({ version: 1, grants: [liveEntry, liveEntry] }), { mode: 0o600 });
+  await assert.rejects(doctorTelegramProduction(fakeHost(configInput(root)), installed()), { message: 'telegram_production_grants' });
+});
+
+void test('#574 F-04 managed config refuses a FIFO before a writer arrives', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'tg-config-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const fifo = join(root, 'config');
+  execFileSync('mkfifo', [fifo]);
+  let writerOpened = false;
+  const rescue = setTimeout(() => {
+    closeSync(openSync(fifo, constants.O_RDWR | constants.O_NONBLOCK));
+    writerOpened = true;
+  }, 1000);
+  try {
+    await assert.rejects(readManagedTelegramConfig(fifo), { message: 'telegram_production_installation_untrusted' });
+    assert.equal(writerOpened, false);
+  } finally { clearTimeout(rescue); }
+});
+
+void test('#574 F-04 managed config refuses growth beyond 1 MiB after stat', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'tg-config-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'config');
+  const config = JSON.stringify(configInput());
+  await writeFile(file, config + ' '.repeat((1 << 20) - Buffer.byteLength(config)), { mode: 0o600 });
+  assert.deepEqual(await readManagedTelegramConfig(file), parseTelegramProductionConfig(configInput()));
+  const handle = await open(file);
+  t.after(() => handle.close());
+  const snapshot = await handle.stat();
+  t.mock.method(Object.getPrototypeOf(handle) as typeof handle, 'stat', async () => {
+    await appendFile(file, ' ');
+    return snapshot;
+  });
+  await assert.rejects(readManagedTelegramConfig(file), { message: 'telegram_production_installation_untrusted' });
 });
 
 // I6d slice 1 F-04: the managed loader reads the commissioned config beside the release module, refuses a file it

@@ -1021,6 +1021,48 @@ reader, recovery gate đóng hoặc Goal không ở trạng thái renew được
 `BLOCKED <lý do>` và exit 1. B5, ledger và
 kill switch vẫn do kit kiểm riêng.
 
+Resume sau gia hạn (#587): checkpoint CP2 đã ghi trước khi grant hết hạn vẫn
+resume được sau khi gia hạn lại cả ba grant. **Không chạy lại
+`resume-checkpoint`**: checkpoint mới hơn làm tuple CP2 không còn resume được.
+Gọi `resume-claim` với đúng tuple CP2 (checkpoint digest, generation) và một
+command ID cố định cho lượt resume. Mất ACK hoặc restart thì gọi lại với **đúng
+command ID đó** để nhận lại receipt đã commit; command ID khác trả
+`BLOCKED command_id_conflict` và không claim. Mỗi predecessor vẫn chỉ có tối đa
+một succession (ràng buộc của migration 0069 không đổi); điểm mới là replay thành
+công phải dùng đúng command ID của succession đó. Áp dụng cho cả `--legacy-proof`:
+verifier #544 kiểm CP2 bằng cùng phép chứng minh renewal, trong lúc writer absence
+đang giữ khoá dòng Goal. Product chỉ chấp nhận Goal head
+đã đổi khi chứng minh được mọi bước từ cutoff tới head là renewal của cùng scope,
+Goal, logical RUN, generation, plan, approval và request revision, nằm trên chuỗi
+predecessor→successor của root renewal; nếu thiếu bằng chứng thì
+`stale_checkpoint`.
+
+Trước `resume-claim`, kit gọi `resume-probe` với cùng đối số
+(`resume-probe <config> <goalId> <planDigest> <scopeEpoch> <predecessorRequestId>
+<checkpointDigest> <expectedGeneration> <commandId>`). Lệnh chỉ đọc bằng login
+worker, trong snapshot `REPEATABLE READ READ ONLY`, gate kiểm không khoá bằng
+`v2.binding('dispatch')`, không khoá turn hay Goal, không ghi, không gọi Temporal
+hay model. Stdout là một dòng JSON canonical:
+`probe: "resume-classification"`, `goalId`, `planId`, `taskId`, `planDigest`,
+`scopeEpoch`, `predecessorRequestId`, `checkpointDigest`, `expectedGeneration`,
+`commandId`, `status`, `reasons`, `checkpoint` (`exact` | `renewed` | `null`),
+`renewalSteps`, `successor` (`{requestId, commandId, leaseEpoch?}` | `null`),
+`renewals` (`[{kind, root, tip, expiresAt, live}]`), `observedAt`, `release`.
+`status`:
+- `committed`: đã có receipt khớp đủ tuple và command ID; gọi lại `resume-claim`
+  để nhận receipt đó.
+- `needs_renew`: CP2 vẫn chứng minh được nhưng còn tip hết hạn
+  (`renewal_expired:<kind>`); gia hạn các kind đó rồi probe lại.
+- `ready`: CP2 chứng minh được và cả ba tip còn hạn; được gọi `resume-claim`.
+  `ready` không thay kiểm tra trong `resume-claim`.
+- `drift` (exit 1): không resume tuple này. Lý do: `predecessor_claim` (thiếu
+  predecessor hoặc predecessor thuộc Goal khác với `<goalId>` của lệnh),
+  `terminal`, `goal_head_binding`, `receipt_binding` (receipt khác command ID hoặc
+  tuple), `recovery_generation`, `plan_binding`, `checkpoint` (head không chứng minh
+  được là CP2 cộng renewal), `renewal_chain:<kind>` (chuỗi bị thu hồi hoặc gãy).
+Lỗi xác thực, recovery gate đóng hoặc Goal không đọc được trả `BLOCKED <lý do>`
+và exit 1.
+
 Lưu receipt theo từng command ID. Khi `renew` thành công, projection đã xử lý
 event và có thể chạy ngay `renew` cho grant kế tiếp. Nếu nhận
 `BLOCKED renewal_projection_pending`, chạy lại `renew` với đúng file proof đã

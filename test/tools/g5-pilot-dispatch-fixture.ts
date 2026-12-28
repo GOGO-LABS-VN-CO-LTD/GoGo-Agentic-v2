@@ -212,6 +212,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const noGoal = setup === 'empty' || setup === 'missing-acceptance' || setup === 'prepare';
   let goals = noGoal ? 0 : 1;
   let saved: Record<string, unknown> | undefined;
+  // #587 F-05: real claims of other Goals in the same scope, keyed by request ID.
+  const foreignClaims = new Map<string, Record<string, unknown>>();
   const abandoned: Record<string, unknown>[] = [];
   const successions: Record<string, unknown>[] = [];
   const goalPath = { scope: path.scope, goalId: path.goalId };
@@ -405,7 +407,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return [{ reconciled: true }];
         }
         if (statement.includes('AS pre_lease')) {
-          const claim = [saved, ...abandoned].find(claim => claim?.request_id === parameters?.[1]);
+          const claim = (parameters?.[0] === scopeKey(gogo) ? foreignClaims.get(String(parameters[1])) : undefined)
+            ?? [saved, ...abandoned].find(claim => claim?.request_id === parameters?.[1]);
           return claim ? [{ ...claim, pre_lease: claim.disposition === 'active' && claim.unexpired === true && !lease,
             expired: claim.unexpired === false }] : [];
         }
@@ -546,7 +549,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const journal = new FileDenialJournal(root, 'unused', Buffer.alloc(32));
   t.mock.method(journal, 'head', () => Promise.resolve(head));
   const transactions = new ConnectionBroker(pool, { head: () => Promise.resolve(head) });
-  t.mock.method(transactions, 'run', async (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) => {
+  const transactionRequests: unknown[] = [];
+  t.mock.method(transactions, 'run', async (_context: unknown, request: unknown, work: (sql: Sql) => Promise<unknown>) => {
+    transactionRequests.push(request);
     const prior = saved;
     try {
       const result = await work(sql);
@@ -707,7 +712,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       authorizationFenced = false;
     };
   }
-  async function cliSetup() {
+  async function cliSetup(withAttempt = false) {
       const files = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime', config.environmentId);
       const claims = { channel: 'cli', subject: owner, externalId: config.identities.owner.externalId,
         scope: gogo, environmentId: config.environmentId, policyDigest: deployment.policyDigest,
@@ -721,6 +726,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       }));
       const { database, custody, inventory } = files.config;
       const file = await files.file('dispatch-config.json', JSON.stringify({ ...deployment, database, custody, inventory,
+        ...(withAttempt && { dispatch: { ...dispatch, attempt } }),
         identities: { owner: { ...deployment.identities.owner, proofFile },
           worker: { ...deployment.identities.worker, proofFile: workerProof, publicKeyFile: files.config.identities.worker.publicKeyFile } } }));
       await new FileDenialJournal(custody.directory, custody.witness, await readFile(custody.keyFile)).initialize();
@@ -740,7 +746,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
             const rows = statement.includes(' AS app_only') ? [{ app_only: true }]
               : statement.includes('registry_incarnation') ? [{ is_open: true, sequence: genesis.sequence, hash: genesis.hash,
                 pending: false, restore_required: false, proof: randomUUID(), incarnation: '1' }]
-              : statement.includes('v2.lock_open_gate(') || statement.includes("v2.binding('command')") ? [{ ready: true }]
+              : statement.includes('v2.lock_open_gate(') || statement.includes("v2.binding('command')")
+                || statement.includes("v2.binding('dispatch')") ? [{ ready: true }]
               : statement.startsWith('SET TRANSACTION SNAPSHOT ') ? []
               : statement.includes('v2.resolve_principal(') || statement.includes('v2.policy_facts()') ? [member]
               : /^(?:BEGIN|COMMIT|ROLLBACK|SET LOCAL ROLE|SELECT set_config)/u.test(statement) ? [] : undefined;
@@ -786,6 +793,29 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         stderr.mock.restore();
         process.exitCode = exitCode;
         restore();
+      }
+    },
+    // #587 F-05: a real claim of another Goal (same scope, plan digest and epoch) under its own request ID.
+    seedForeignClaim(requestId: string, goalId: string) {
+      assert.ok(saved, 'claim first');
+      foreignClaims.set(requestId, { ...saved, goal_id: goalId, request_id: requestId });
+    },
+    // #587: any dispatch verb through the CLI entry, the real brokers and the pg driver: stdout, stderr, exit code.
+    async cliRun(args: string[]) {
+      const { file, files } = await cliSetup(true);
+      const out: string[] = [];
+      const err: string[] = [];
+      const exitCode = process.exitCode;
+      const stdout = t.mock.method(process.stdout, 'write', (chunk: unknown) => { out.push(String(chunk)); return true; });
+      const stderr = t.mock.method(process.stderr, 'write', (chunk: unknown) => { err.push(String(chunk)); return true; });
+      try {
+        process.exitCode = undefined;
+        await pilotMain([args[0]!, file, ...args.slice(1)], files.testPinPath);
+        return { exitCode: process.exitCode ?? 0, stdout: out.join(''), stderr: err.join('') };
+      } finally {
+        stdout.mock.restore();
+        stderr.mock.restore();
+        process.exitCode = exitCode;
       }
     },
     sqlLog: () => [...sqlLog],
@@ -861,6 +891,13 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     claim: (requestId = 'pilot-dispatch-attempt') =>
       runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch), requestId]),
     resume: (checkpointDigest: string) => attemptFor('pilot-dispatch-attempt', 'resume-claim', checkpointDigest, '0', 'resume-command'),
+    // #587: the read-only resume classification, same arguments as resume-claim. Records the worker's broker requests.
+    probeResume(checkpointDigest: string, commandId = 'resume-command') {
+      sqlLog.length = 0;
+      transactionRequests.length = 0;
+      return attemptFor('pilot-dispatch-attempt', 'resume-probe', checkpointDigest, '0', commandId);
+    },
+    transactionRequests: () => [...transactionRequests],
     persistResumeCheckpoint: () => (committedCheckpoint = checkpoint()).digest,
     async initializeJournal() {
       const directory = mkdtempSync(join(root, 'journal-'));

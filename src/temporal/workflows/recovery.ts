@@ -149,7 +149,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
   const claimedStep = async (ask: ClaimedStepAsk, observedWake: number) => {
     state.claimedPlanning ??= { attemptId: null, park: null, create: ask.create };
     const due = claimedDue(state.claimedPlanning, ask);
-    if (due > Date.now()) {
+    if (due < 0) {
       await condition(() => state.wake !== observedWake || rollover(), due - Date.now());
       return;
     }

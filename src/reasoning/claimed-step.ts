@@ -135,7 +135,7 @@ const stepPark = (code: string) => ({ kind: 'parked' as const, code });
 // dispatched start without an observation is held for the trusted reconciler. Either way the same invocation is read back
 // later and never started again.
 export function claimedUnsettledOf(error: unknown, synthesis: ClaimedSynthesisRef): ClaimedUnsettled | undefined {
-  if (error instanceof ClaimedTurnInProgress) {
+  if (error instanceof ClaimedTurnInProgress && error.retryAfterMs < 0) {
     return { kind: 'unsettled', state: 'in_progress', retryAfterMs: Math.min(CLAIMED_SYNTHESIS_LEASE_MS, Math.max(1, Math.ceil(error.retryAfterMs))),
       synthesis };
   }

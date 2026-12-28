@@ -206,7 +206,6 @@ async function synthesisReadback(ports: ClaimedSynthesisReadbackPorts, synthesis
   signal: AbortSignal): Promise<ClaimedSynthesized> {
   const claim: PlanningClaimRef = { attemptId: synthesis.attemptId, planId: synthesis.planId, grantId: synthesis.grantId,
     grantSetDigest: synthesis.grantSetDigest };
-  await ports.planning.verify(claim, signal);
   const turn = await ports.turns.read(claim, 'synthesis');
   if (!turn) return { kind: 'parked', code: 'claimed_synthesis_failed' };
   const stored = synthesisRef(claim, turn);

@@ -12,6 +12,7 @@ import type { ClaimedRebuilt, ClaimedStepDeployment, ClaimedStepPorts } from '..
 import type { ClaimedSealed } from '../../src/temporal/workflows/claimed-planning.ts';
 import { claimedSealedSchema } from '../../src/temporal/workflows/schema.ts';
 import { authenticate } from '../contracts/fixtures.ts';
+import { attesterTestPin } from '../fixtures/attester-pin.ts';
 
 const context = authenticate('worker');
 const product = { version: 1, kind: 'organization', organizationId: 'org-1', workspaceId: 'ws-1', productId: 'product-1' } as const;
@@ -250,11 +251,13 @@ void test('#574 I6d claimed Brain turn: stored refs only, `none` proceeds, a fai
     await assert.rejects(claimedBrainTurn(gate(outcome), goal, turn, signal),
       (error: unknown) => error instanceof DomainDenial && claimedRefusal(error) === 'claimed_brain_evidence', outcome.kind);
   }
-  // The claimed step ports have no default gate.
+  // The claimed step ports have no default gate: the same complete bundle composes with a gate and refuses without one.
   const steps = { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn } }, receipts: { verify: fn },
-    plannerDispatch: fn, criticDispatch: fn, attester: { attesterUri: 'urn:gogo:attester', cert: 'cert', key: 'key' } } as never;
-  assert.throws(() => claimedStepPorts({ broker: { transactions: {} } as never, worker: context, binding: () => ({}) as never,
-    evidence: {} as never, commands: { execute: fn as never }, steps, brain: undefined as never }), { message: 'claimed_step_port_required:brain' });
+    plannerDispatch: fn, criticDispatch: fn, attester: attesterTestPin } as never;
+  const compose = (brain: unknown) => claimedStepPorts({ broker: { transactions: {} } as never, worker: context, binding: () => ({}) as never,
+    evidence: {} as never, commands: { execute: fn as never }, steps, brain: brain as never });
+  assert.equal(typeof compose(gate({ kind: 'none' }).brain).brain, 'function');
+  assert.throws(() => compose(undefined), { message: 'claimed_step_port_required:brain' });
 });
 
 // I6d slice 5: the worker composes its claimed step ports with the reasoning Activity's own gate (the production root's

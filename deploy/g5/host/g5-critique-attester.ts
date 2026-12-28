@@ -141,7 +141,7 @@ export async function startCritiqueAttester(input: Readonly<{ pin: CritiqueAttes
   observationKeys: readonly CritiqueObservationKey[]; codec?: SealedBoxCodec | undefined }>) {
   if (input.observationKeys.length === 0) throw new Error('claimed_attester_opener_required');
   const opener = sealedBoxCritiqueObservationOpener(input.codec, { environment: input.deployment.environmentId, scope: input.scope,
-    keys: input.observationKeys });
+    keys: [] });
   const binding = input.binding();
   if (binding.environmentId !== input.deployment.environmentId || !sameScope(binding.scope, input.scope)) {
     throw new Error('claimed_attester_binding');

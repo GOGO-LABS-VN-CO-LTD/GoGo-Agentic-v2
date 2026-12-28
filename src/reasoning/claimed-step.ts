@@ -198,7 +198,6 @@ async function synthesize(ports: ClaimedStepPorts, create: PlanningClaimInput, s
   if (claim.kind === 'parked') return claim;
   const ready = await prepared(ports, claim, signal);
   if (ready.kind === 'parked') return ready;
-  await claimedBrainTurn(ports, claim.goal, ready.turn, signal);
   let outcome: Awaited<ReturnType<typeof runClaimedSynthesis>>;
   try {
     outcome = await runClaimedSynthesis({ broker: ports.broker.transactions, policy: policyOf(ports), context: ports.worker,

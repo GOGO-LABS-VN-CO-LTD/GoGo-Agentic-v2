@@ -15,6 +15,7 @@
 #        run-oracle.sh pki <run-dir>         fresh per-run PKI, admission key, secrets and stack.env (refuses reuse)
 #        run-oracle.sh up <run-dir> <images.env> <models-dir> | create <run-dir> <images.env> <models-dir> | down <run-dir>
 #        run-oracle.sh run <build-dir> <models-dir>   build, models, pki, up, both suites (one TAP stream), down
+#        run-oracle.sh diagnose <run-dir>    bounded, redacted service state and log tail on stdout (suite failure path)
 # Connected preparation only (#580; never in the offline guest, which carries both from the protected image build):
 #        run-oracle.sh fetch-models <models-dir>   download the pinned weights into a new <models-dir>
 #        run-oracle.sh pull                        pull every digest-pinned image of the Dockerfile and compose.yml
@@ -24,7 +25,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 command=${1:-}
 out=${2:-}
-usage="usage: $0 build <out-dir> | models <models-dir> | pki <run-dir> | up|create <run-dir> <images.env> <models-dir> | down <run-dir> | run <build-dir> <models-dir> | fetch-models <models-dir> | pull"
+usage="usage: $0 build <out-dir> | models <models-dir> | pki <run-dir> | up|create <run-dir> <images.env> <models-dir> | down <run-dir> | diagnose <run-dir> | run <build-dir> <models-dir> | fetch-models <models-dir> | pull"
 if [[ "$command" == models && -n "$out" ]]; then
   [[ -d "$out" ]] || { echo "F05 models: $out does not exist; fetching is the explicit connected step fetch-models" >&2; exit 1; }
   exec python3 -I -B "$here/fetch_models.py" verify "$here/models.json" "$out"
@@ -51,6 +52,8 @@ pin_docker_endpoint() {
 }
 case "$command" in
   build|pull|create|up|down) pin_docker_endpoint ;;
+  # diagnose is best effort (#576 F-06): a refused or unresolvable endpoint is reported, never used, and exits 0.
+  diagnose) pin_docker_endpoint || { echo 'F05 diag: Docker endpoint unavailable or refused; no engine query made'; exit 0; } ;;
 esac
 # Every digest-pinned image the stack uses: the two build bases (Dockerfile FROM) and the third-party services.
 pinned_images() {
@@ -147,23 +150,62 @@ compose() { # run-dir, compose args...
   F05_RUN_DIR="$run" docker compose --project-name "gogo-f05-$project" --project-directory "$here" -f "$here/compose.yml" \
     --env-file "$run/stack.env" --env-file "$run/ports.env" "$@"
 }
-# Service logs and the front's attempt lines on stderr, after the TAP stream ended, with every per-run secret value
-# (secrets mount, stack.env JWT secret, gate DSN password) and anything bearer- or JWT-shaped replaced.
+# Every per-run secret value (secrets mount, stack.env JWT secret, gate DSN password) and anything bearer- or
+# JWT-shaped replaced: a filter over stdin for whatever leaves the run directory. If any of the three values cannot be
+# read, nothing free-form leaves (#576 F-05): stdin is drained and one marker line replaces it.
+redact() {
+  local run=$1 pg jwt dsn
+  pg=$(cat "$run/secrets/pg-admin-password" 2>/dev/null) || pg=
+  jwt=$(sed -n 's/^BRAIN_JWT_SECRET=//p' "$run/stack.env" 2>/dev/null) || jwt=
+  dsn=$(sed -n 's#^postgres://[^:]*:\([^@]*\)@.*#\1#p' "$run/secrets/gate-dsn" 2>/dev/null) || dsn=
+  if [[ -z "$pg" || -z "$jwt" || -z "$dsn" ]]; then
+    cat > /dev/null
+    echo '<output suppressed: a redaction value is unavailable>'
+    return 0
+  fi
+  # Any case of the scheme and any whitespace run before the credential (#576 F-04); the credential is every
+  # non-space byte that follows.
+  sed -e "s#${pg}#<redacted>#g" -e "s#${jwt}#<redacted>#g" -e "s#${dsn}#<redacted>#g" \
+    -e 's#[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]][[:space:]]*[^[:space:]]*#Bearer <redacted>#g' \
+    -e 's#eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*#<jwt-redacted>#g'
+}
+# Service logs and the front's attempt lines on stderr, after the TAP stream ended, redacted.
 dump_logs() {
-  local run=$1 expressions=() value
-  for value in "$(cat "$run/secrets/pg-admin-password")" "$(sed -n 's/^BRAIN_JWT_SECRET=//p' "$run/stack.env")" \
-    "$(sed -n 's#^postgres://[^:]*:\([^@]*\)@.*#\1#p' "$run/secrets/gate-dsn")"; do
-    [[ -n "$value" ]] && expressions+=(-e "s#${value}#<redacted>#g")
-  done
-  expressions+=(-e 's#[Bb]earer [A-Za-z0-9._~+/=-]*#Bearer <redacted>#g'
-    -e 's#eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*#<jwt-redacted>#g')
+  local run=$1
   compose "$run" logs --no-color --timestamps front cognee-gate collector > "$run/services.log" 2>&1 || true
   { echo "F05 log: --- front, cognee-gate, collector (last 400 lines, redacted) ---"
-    tail -n 400 "$run/services.log" | sed "${expressions[@]}" | sed 's/^/F05 log: /'
+    tail -n 400 "$run/services.log" | redact "$run" | sed 's/^/F05 log: /'
     echo "F05 log: --- front attempts ---"
-    sed "${expressions[@]}" "$run/front/attempts.log" 2>/dev/null | sed 's/^/F05 log: /' || true
+    redact "$run" < "$run/front/attempts.log" 2>/dev/null | sed 's/^/F05 log: /' || true
   } >&2
 }
+# The suite's own view of a stack that never became ready (#576): the offline guest relays only the TAP stream, so
+# the suite carries this in its failure. State of every service (exited containers included), the gate's and the
+# front's exit facts, and a short log tail; redacted, at most 160 lines of 300 bytes. Best effort: always exits 0.
+if [[ "$command" == diagnose && -n "$out" ]]; then
+  run=$(cd "$out" 2>/dev/null && pwd) || { echo 'F05 diag: run directory unavailable'; exit 0; }
+  {
+    echo "--- engine ---"
+    docker info --format 'ncpu={{.NCPU}} mem_total={{.MemTotal}} rootless={{range .SecurityOptions}}{{.}} {{end}}' 2>&1 || true
+    echo "--- compose ps --all ---"
+    compose "$run" ps --all --format '{{.Service}} state={{.State}} status={{.Status}} ports={{.Ports}}' 2>&1 || true
+    for service in cognee-gate front; do
+      id=$(compose "$run" ps --all --quiet "$service" 2>/dev/null | head -n 1) || id=
+      if [[ -n "$id" ]]; then
+        docker inspect --format "$service status={{.State.Status}} exit={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} restarts={{.RestartCount}} started={{.State.StartedAt}} finished={{.State.FinishedAt}} error={{.State.Error}}" "$id" 2>&1 || true
+        # A running but silent service: busy (slow start) or idle (hung), and how close to its memory limit.
+        docker stats --no-stream --format "$service cpu={{.CPUPerc}} mem={{.MemUsage}} mem_pct={{.MemPerc}} pids={{.PIDs}}" "$id" 2>&1 || true
+      else
+        echo "$service: no container"
+      fi
+    done
+    echo "--- cognee-gate logs (tail 100) ---"
+    compose "$run" logs --no-color --timestamps --tail 100 cognee-gate 2>&1 || true
+    echo "--- front logs (tail 20) ---"
+    compose "$run" logs --no-color --timestamps --tail 20 front 2>&1 || true
+  } | redact "$run" | tr -d '\000-\010\013-\037\177' | cut -c1-300 | head -n 160 | sed 's/^/F05 diag: /' || true
+  exit 0
+fi
 if [[ ( "$command" == up || "$command" == create ) && -n "$out" && -n "${3:-}" && -n "${4:-}" ]]; then
   run=$(cd "$out" && pwd)
   [[ -f "$run/stack.env" && ! -e "$run/ports.env" ]] || { echo "F05 $command: needs a fresh pki run dir" >&2; exit 1; }
@@ -245,8 +287,9 @@ if [[ "$command" == run && -n "$out" && -n "${3:-}" ]]; then
   trap teardown EXIT
   "$0" up "$run" "$build/images.env" "$3" >&2
   cd "$repo"
-  V2_PG_IT=1 V2_COGNEE_IT=1 F05_RUN_DIR="$run" F05_BUILD_DIR="$build" node --import tsx --test --test-reporter=tap \
-    --test-concurrency=1 test/integration/brain-receiver-ledger.test.ts test/integration/brain-f05-cognee.test.ts
+  # One top-level suite: the 0111 ledger cases are direct cases of the F-05 suite (brain-receiver-ledger.ts).
+  V2_COGNEE_IT=1 F05_RUN_DIR="$run" F05_BUILD_DIR="$build" node --import tsx --test --test-reporter=tap \
+    --test-concurrency=1 test/integration/brain-f05-cognee.test.ts
   exit 0
 fi
 [[ "$command" == build && -n "$out" ]] || { echo "$usage" >&2; exit 2; }
@@ -281,6 +324,9 @@ grep -Fq 'F05 entrypoints: patched ok' "$log"
 grep -Fq 'F05 entrypoints: imports ok' "$log"
 grep -Fq 'F05 routes: ok' "$log"
 grep -Fq 'F05 recorder: correlation ok' "$log"
+grep -Fq 'F05 gate: E evidence and bearer binding ok' "$log"
+grep -Fq 'F05 runtime user: gate imports ok' "$log"
+grep -Fq 'F05 runtime user: collector readable ok' "$log"
 
 {
   printf 'run_id=%s\n' "$run_id"

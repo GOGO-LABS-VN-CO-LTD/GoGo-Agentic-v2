@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { activateCognee } from '../../src/brain/adapters/cognee.ts';
+import { activateCognee, openSealedSearch } from '../../src/brain/adapters/cognee.ts';
+import { sealResult, searchBodyBytes } from '../../src/brain/receiver-wire.ts';
 import type { BrainAdapter } from '../../src/brain/adapter.ts';
 import { RetrieveReplySchema } from '../../src/brain/adapter.ts';
 import { createActivityBrainCalls } from '../../src/brain/gateway.ts';
@@ -234,4 +235,30 @@ void test('Cognee REST request construction and failure mapping at the HTTP boun
   assert.equal((await run()).kind, 'denied');
   assert.equal((await activateCognee({ ...config, openApiDigest: '0'.repeat(64) }, () => undefined,
     Date.now() + 3_000, signal, authority.verifySearchAuthorization)).kind, 'unsupported');
+});
+
+void test('B1 adapter uses a receiver result only with an intact timely E receipt bound to its request', () => {
+  const body = searchBodyBytes({ datasetIds: [datasetId], searchType: 'CHUNKS', queryText: 'seeded marker', topK: 1 });
+  const result = Buffer.from('[{"dataset_id":"' + datasetId + '","search_result":[]}]');
+  const deadline = 1_900_000_000_000;
+  const receipt = { version: 1 as const, dispatchId: '9b1a8d0e-4b8f-4d2a-8e0c-6a5f1d2e3c4b',
+    reservationId: 'f3a0c1d2-1111-4222-8333-944455556666', spendSequence: 1, requestDigest: sha256(body),
+    resultDigest: sha256(result), outcome: 'timely' as const, searchMode: 'CHUNKS' as const,
+    executedUpper: deadline - 5, deadline };
+  const expected = { body, mode: 'CHUNKS', deadline, maxResponseBytes: 4_096 };
+  const sealed = sealResult(receipt, result);
+  const opened = openSealedSearch(sealed, expected);
+  assert.ok(typeof opened !== 'string');
+  sealed.fill(0);
+  assert.deepEqual(opened.value, JSON.parse(result.toString('utf8')), 'the parsed result owns its bytes');
+  assert.deepEqual(opened.body, result);
+  // Discard: unsealed body, other request bytes, other mode, a result that differs from its digest,
+  // a receipt deadline later than the caller's, or an oversized result.
+  assert.equal(openSealedSearch(result, expected), 'unavailable');
+  const other = searchBodyBytes({ datasetIds: [datasetId], searchType: 'CHUNKS', queryText: 'other', topK: 1 });
+  assert.equal(openSealedSearch(sealResult(receipt, result), { ...expected, body: other }), 'unavailable');
+  assert.equal(openSealedSearch(sealResult(receipt, result), { ...expected, mode: 'CHUNKS_LEXICAL' }), 'unavailable');
+  assert.equal(openSealedSearch(sealResult(receipt, Buffer.from('[]')), expected), 'unavailable');
+  assert.equal(openSealedSearch(sealResult(receipt, result), { ...expected, deadline: deadline - 1 }), 'timeout');
+  assert.equal(openSealedSearch(sealResult(receipt, result), { ...expected, maxResponseBytes: 8 }), 'invalid');
 });

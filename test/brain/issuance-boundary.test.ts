@@ -40,7 +40,7 @@ function ingressFixture(prepare: (origin: string) => Promise<PreparedBrainForwar
   });
   const dispatchPool = pool(sql => sql.includes('pg_current_xact_id') ? result({ xid: '20', db: 'fixture', login: 'ingress', role: 'ingress', capacity: 8 })
     : sql.includes('pg_try_advisory_xact_lock') ? result({ reserved: true })
-    : sql.includes('lock_brain_forward') ? result({ expires_at: expiresAt, remaining_us: String((expiresAt.getTime() - Date.now()) * 1_000) })
+    : sql.includes('lock_brain_forward') ? result({ expires_at: expiresAt, incarnation: '1', remaining_us: String((expiresAt.getTime() - Date.now()) * 1_000) })
       : sql.startsWith('PREPARE TRANSACTION') ? Promise.resolve({ rows: [], rowCount: null, command: 'PREPARE' }) : result());
   const dispatch = createPreparedDispatch({
     pool: dispatchPool, maxInFlight: 1, scope: { deployId: randomUUID(), runId: randomUUID(), instanceId: randomUUID(),
@@ -107,7 +107,7 @@ void test('D2b-2 records K0 and K1 on the injected guard clock', async () => {
   let sample: DispatchClockSample | undefined;
   const forward = ingressFixture(() => Promise.resolve({
     close() {},
-    handoff(_bearer, _body, _signal, _deadline, clock) {
+    handoff(_frame, _signal, _deadline, clock) {
       sample = clock;
       return Promise.resolve({ response: Promise.resolve(new Response(null, { status: 204 })) });
     },
@@ -124,7 +124,7 @@ void test('F-04 send waits past the DB effective deadline and stays at zero', as
   const expiresAt = new Date(Date.now() + 200);
   const forward = ingressFixture(() => Promise.resolve({
     close() {},
-    async handoff(_bearer, _body, signal, deadline) {
+    async handoff(_frame, signal, deadline) {
       queued++;
       passedDeadline = deadline;
       // Simulate waiting for the write boundary. The transport checks both fences at that boundary.

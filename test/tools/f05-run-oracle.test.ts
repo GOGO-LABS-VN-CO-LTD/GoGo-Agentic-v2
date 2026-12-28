@@ -32,18 +32,28 @@ case "$1 $2" in
     if [[ $4 == *RepoDigests* ]]; then grep -Fxq "$ref" "$F05_STUB_LOCAL" || exit 1; digest "$ref"; exit 0; fi
     echo linux/amd64 ;;
   'image tag') ;;
-  'context inspect') echo "\${F05_STUB_ENDPOINT:-unix:///var/run/docker.sock}" ;;
+  'context inspect') [[ -z \${F05_STUB_CONTEXT_FAIL:-} ]] || { echo 'context not found' >&2; exit 1; }
+    echo "\${F05_STUB_ENDPOINT:-unix:///var/run/docker.sock}" ;;
   'context show') echo "\${F05_STUB_CONTEXT:-default}" ;;
   'buildx inspect') printf 'Name:          %s\\nDriver:        %s\\n' "$3" "\${F05_STUB_DRIVER:-docker}" ;;
   'buildx build')
     while (( $# )); do if [[ $1 == --iidfile ]]; then printf 'sha256:%064d\\n' 1 > "$2"; fi; shift; done
     printf '%s\\n' 'F05 entrypoints: pristine ok' 'F05 entrypoints: patched ok' 'F05 entrypoints: imports ok' \\
-      'F05 routes: ok' 'F05 recorder: correlation ok' ;;
+      'F05 routes: ok' 'F05 recorder: correlation ok' 'F05 gate: E evidence and bearer binding ok' \\
+      'F05 runtime user: gate imports ok' 'F05 runtime user: collector readable ok' ;;
   'compose '*)
-    if [[ " $* " == *' down '* && \${F05_STUB_DOWN_FAIL:-} == 1 ]]; then echo 'Error: network in use' >&2; exit 1; fi ;;
+    if [[ " $* " == *' down '* && \${F05_STUB_DOWN_FAIL:-} == 1 ]]; then echo 'Error: network in use' >&2; exit 1; fi
+    if [[ -n \${F05_STUB_SERVICE_LOGS:-} ]]; then
+      if [[ " $* " == *' ps --all --quiet '* ]]; then echo "cid-\${!#}"
+      elif [[ " $* " == *' ps --all '* ]]; then printf '%s\\n' 'cognee-gate state=exited status=Exited (137) ports=' 'front state=running status=Up ports=127.0.0.1:40000->8443/tcp'
+      elif [[ " $* " == *' logs '* ]]; then cat "$F05_STUB_SERVICE_LOGS"; fi
+    fi ;;
   *)
     case "$1" in
       pull) ref=\${!#}; printf '%s\\n' "$ref" >> "$F05_STUB_LOCAL" ;;
+      info) echo 'ncpu=2 mem_total=6000000000 rootless=name=rootless' ;;
+      inspect) printf '%s status=exited exit=137 oom_killed=true\\n' "\${!#}" ;;
+      stats) printf '%s cpu=0.00%% mem=5.9GiB / 6GiB mem_pct=98.50%% pids=40\\n' "\${!#}" ;;
       *) exit 9 ;;
     esac ;;
 esac
@@ -303,4 +313,175 @@ void test('#580 run keeps the build directory and run root outside the checkout'
 void test('#580 the F-05 Dockerfile names no remote frontend', () => {
   const dockerfile = readFileSync(join(root, 'deploy/cognee/f05/Dockerfile'), 'utf8');
   assert.doesNotMatch(dockerfile, /^\s*#\s*syntax\s*=/im);
+});
+
+void test('#576 diagnose prints service state and log tails, redacted, prefixed and bounded, on the pinned project', t => {
+  const { work, oracleWith, runDir } = fixture(t);
+  const run = runDir();
+  writeFileSync(join(run, 'ports.env'), '');
+  const logs = join(work, 'services.txt');
+  const secretLines = ['gate | password admin-secret in a DSN', 'gate | jwt-secret leaked', 'gate | dsn gate-secret',
+    'gate | Authorization: Bearer abc.def-ghi', 'gate | token eyJhbGciOi.eyJzdWIi.c2lnbmF0dXJl',
+    'gate | \u001b[31mcolour\u001b[0m ' + 'y'.repeat(1000)];
+  writeFileSync(logs, [...secretLines, ...Array.from({ length: 500 }, (_, i) => `gate | line ${i}`)].join('\n') + '\n');
+  const result = oracleWith({ F05_STUB_SERVICE_LOGS: logs }, 'diagnose', run);
+  assert.equal(result.status, 0, result.output);
+  const lines = result.output.split('\n').filter(Boolean);
+  assert.ok(lines.every(line => line.startsWith('F05 diag: ')), result.output);
+  assert.ok(lines.length <= 160, String(lines.length));
+  assert.ok(lines.every(line => line.length <= 'F05 diag: '.length + 300));
+  for (const secret of ['admin-secret', 'jwt-secret', 'gate-secret', 'abc.def-ghi', 'eyJhbGciOi', '\u001b']) {
+    assert.ok(!result.output.includes(secret), secret);
+  }
+  assert.match(result.output, /<redacted>/);
+  assert.match(result.output, /Bearer <redacted>/);
+  assert.match(result.output, /<jwt-redacted>/);
+  assert.match(result.output, /^F05 diag: ncpu=2 mem_total=6000000000 /m);
+  assert.match(result.output, /^F05 diag: cognee-gate state=exited status=Exited \(137\) ports=$/m);
+  assert.match(result.output, /^F05 diag: cid-cognee-gate status=exited exit=137 oom_killed=true$/m);
+  assert.match(result.output, /^F05 diag: cid-cognee-gate cpu=0\.00% mem=5\.9GiB \/ 6GiB mem_pct=98\.50% pids=40$/m);
+  assert.ok(result.calls.includes('docker stats --no-stream --format cognee-gate cpu={{.CPUPerc}} mem={{.MemUsage}} mem_pct={{.MemPerc}} pids={{.PIDs}} cid-cognee-gate'),
+    result.calls.join('\n'));
+  const compose = result.calls.filter(call => call.startsWith('docker compose '));
+  assert.ok(compose.length > 0 && compose.every(call => call.startsWith(`docker compose --project-name ${project} `)), compose.join('\n'));
+  assert.ok(compose.some(call => call.endsWith(' logs --no-color --timestamps --tail 100 cognee-gate')));
+  assert.ok(compose.some(call => call.endsWith(' logs --no-color --timestamps --tail 20 front')));
+  assert.ok(!result.calls.some(call => / (pull|up|down|rm|kill|stop|restart)( |$)/.test(call.replace(/^docker compose --project-name \S+ /, ''))),
+    result.calls.join('\n'));
+});
+
+void test('#576 diagnose is best effort: a failing engine still exits 0 with what it saw', t => {
+  const { oracleWith, runDir } = fixture(t);
+  const run = runDir();
+  writeFileSync(join(run, 'ports.env'), '');
+  const result = oracleWith({}, 'diagnose', run);
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /^F05 diag: --- compose ps --all ---$/m);
+  assert.match(result.output, /^F05 diag: cognee-gate: no container$/m);
+});
+
+// #576: BuildKit 0.21+ (moby/buildkit#5943) gives a directory that COPY --chmod writes into the copied files' mode. The
+// admission guest's Docker 29 does; GitHub-hosted Docker 28.0.4 does not. Model that per stage: every directory a COPY
+// --chmod lands in takes its mode, a RUN `chmod <mode> <dir>...` sets it, and the stage's runtime USER must be able to
+// traverse every such directory. Each stage also proves it as that user, and the build requires both proofs.
+function copyChmodDirectories(dockerfile: string) {
+  const stages: { name: string; user: string; modes: Map<string, number>; userChecked: boolean }[] = [];
+  const logical = dockerfile.replace(/\\\n/g, ' ').split('\n');
+  for (const line of logical) {
+    const from = /^FROM \S+ AS (\S+)$/.exec(line);
+    if (from) { stages.push({ name: from[1]!, user: 'root', modes: new Map(), userChecked: false }); continue; }
+    const stage = stages.at(-1);
+    if (!stage) continue;
+    const copy = /^COPY (.*)$/.exec(line);
+    if (copy) {
+      const words = copy[1]!.trim().split(/\s+/);
+      const chmod = words.find(word => word.startsWith('--chmod='));
+      const dest = words.at(-1)!;
+      if (chmod) stage.modes.set(dest.endsWith('/') ? dest.slice(0, -1) : dest.slice(0, dest.lastIndexOf('/')), Number.parseInt(chmod.slice(8), 8));
+      continue;
+    }
+    const user = /^USER (\S+)$/.exec(line);
+    if (user) { stage.user = user[1]!; continue; }
+    if (/^RUN /.test(line)) {
+      for (const match of line.matchAll(/chmod (0[0-7]{3}) ((?:\/\S+ ?)+)/g)) {
+        for (const dir of match[2]!.trim().split(' ')) if (stage.modes.has(dir.replace(/;$/, ''))) stage.modes.set(dir.replace(/;$/, ''), Number.parseInt(match[1]!, 8));
+      }
+      if (stage.user !== 'root' && /F05 runtime user: /.test(line)) stage.userChecked = true;
+    }
+  }
+  return stages;
+}
+
+void test('#576 every directory a COPY --chmod writes into stays traversable by the stage\'s runtime user, and the build proves it', () => {
+  const dockerfile = readFileSync(join(root, 'deploy/cognee/f05/Dockerfile'), 'utf8');
+  const stages = copyChmodDirectories(dockerfile);
+  assert.deepEqual(stages.map(stage => stage.name), ['gate', 'collector']);
+  for (const stage of stages) {
+    assert.notEqual(stage.user, 'root', stage.name);
+    assert.ok(stage.modes.size > 0, stage.name);
+    for (const [dir, mode] of stage.modes) {
+      assert.equal(mode & 0o005, 0o005, `${stage.name}: ${dir} ends ${mode.toString(8)} for ${stage.user} under BuildKit 0.21+`);
+    }
+    assert.ok(stage.userChecked, `${stage.name}: no RUN as ${stage.user} proves runtime access`);
+  }
+  const oracle = readFileSync(join(root, 'deploy/cognee/f05/run-oracle.sh'), 'utf8');
+  for (const marker of ['F05 runtime user: gate imports ok', 'F05 runtime user: collector readable ok']) {
+    assert.ok(dockerfile.includes(`print('${marker}')`), marker);
+    assert.ok(oracle.includes(`grep -Fq '${marker}' "$log"`), marker);
+  }
+});
+
+// #576 delta review F-04..F-06: redaction covers every spelling of the bearer separator, withholds free-form output when
+// a redaction value cannot be read, and diagnose never exits nonzero.
+function diagnoseWithLogs(t: TestContext, lines: string[], prepare: (run: string) => void = () => undefined, env: Record<string, string> = {}) {
+  const { work, oracleWith, runDir } = fixture(t);
+  const run = runDir();
+  writeFileSync(join(run, 'ports.env'), '');
+  const logs = join(work, 'services.txt');
+  writeFileSync(logs, lines.join('\n') + '\n');
+  prepare(run);
+  return { run, ...oracleWith({ F05_STUB_SERVICE_LOGS: logs, ...env }, 'diagnose', run) };
+}
+
+void test('#576 F-04 bearer credentials are redacted for any scheme case and any whitespace separator', t => {
+  const tokens = ['tok-upper-two-spaces', 'tok-tab', 'tok-lower', 'tok-mixed-many'];
+  const result = diagnoseWithLogs(t, [`gate | Authorization: BEARER  ${tokens[0]}`, `gate | Authorization: Bearer\t${tokens[1]}`,
+    `gate | authorization: bearer ${tokens[2]}`, `gate | x: bEaReR \t  ${tokens[3]} trailing`]);
+  assert.equal(result.status, 0, result.output);
+  for (const token of tokens) assert.ok(!result.output.includes(token), token);
+  // The stub serves the same log for both tails (gate 100, front 20): four lines, twice.
+  assert.equal(result.output.match(/Bearer <redacted>/g)?.length, 8, result.output);
+  assert.doesNotMatch(result.output, /BEARER|bEaReR|bearer/);
+  assert.match(result.output, /Bearer <redacted> trailing/);
+});
+
+function replacePasswordFileWithDirectory(run: string) {
+  const passwordPath = join(run, 'secrets/pg-admin-password');
+  rmSync(passwordPath);
+  mkdirSync(passwordPath);
+}
+
+for (const [name, prepare] of [
+  ['an unreadable secret file', replacePasswordFileWithDirectory],
+  ['a removed secret file', (run: string) => rmSync(join(run, 'secrets/gate-dsn'))],
+  ['a stack.env without the JWT secret', (run: string) => writeFileSync(join(run, 'stack.env'), `F05_RUN_ID=${runId}\n`)],
+] as const) {
+  void test(`#576 F-05 ${name} withholds every free-form line instead of publishing unredacted logs`, t => {
+    const result = diagnoseWithLogs(t, ['gate | startup failed: password admin-secret', 'gate | dsn gate-secret', 'gate | jwt jwt-secret'], prepare);
+    assert.equal(result.status, 0, result.output);
+    for (const secret of ['admin-secret', 'gate-secret', 'jwt-secret', 'startup failed']) assert.ok(!result.output.includes(secret), secret);
+    assert.match(result.output, /^F05 diag: <output suppressed: a redaction value is unavailable>$/m);
+  });
+}
+
+void test('#576 F-05 dump_logs on teardown withholds logs the same way', t => {
+  const { work, oracleWith, runDir } = fixture(t);
+  const run = runDir();
+  writeFileSync(join(run, 'ports.env'), '');
+  const logs = join(work, 'services.txt');
+  writeFileSync(logs, 'gate | password admin-secret\n');
+  replacePasswordFileWithDirectory(run);
+  const result = oracleWith({ F05_STUB_SERVICE_LOGS: logs }, 'down', run);
+  assert.equal(result.status, 0, result.output);
+  assert.ok(!result.output.includes('admin-secret'));
+  assert.match(result.output, /^F05 log: <output suppressed: a redaction value is unavailable>$/m);
+});
+
+void test('#576 F-06 diagnose exits 0 with one status line for a removed run directory', t => {
+  const removed = diagnoseWithLogs(t, [], run => rmSync(run, { recursive: true, force: true }));
+  assert.equal(removed.status, 0, removed.output);
+  assert.match(removed.output, /^F05 diag: run directory unavailable$/m);
+  assert.ok(!removed.calls.some(call => call.startsWith('docker compose ')), removed.calls.join('\n'));
+});
+
+void test('#576 F-06 diagnose exits 0 with one status line for a failed context lookup, and still refuses a remote endpoint', t => {
+  const lookup = diagnoseWithLogs(t, [], undefined, { DOCKER_CONTEXT: 'other', F05_STUB_CONTEXT_FAIL: '1' });
+  assert.equal(lookup.status, 0, lookup.output);
+  assert.match(lookup.output, /^F05 diag: Docker endpoint unavailable or refused; no engine query made$/m);
+  assert.deepEqual(lookup.calls.filter(call => !call.startsWith('docker context ')), [], lookup.calls.join('\n'));
+  // The endpoint check still holds: a remote endpoint is refused, not queried.
+  const remote = diagnoseWithLogs(t, [], undefined, { DOCKER_HOST: 'tcp://203.0.113.9:2376' });
+  assert.equal(remote.status, 0, remote.output);
+  assert.match(remote.output, /^F05 diag: Docker endpoint unavailable or refused/m);
+  assert.deepEqual(remote.calls, [], remote.calls.join('\n'));
 });

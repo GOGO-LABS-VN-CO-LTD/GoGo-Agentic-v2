@@ -37,6 +37,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   brain_turn_snapshots: rule(rows(['command', 'goal_read']), command),
   // D2 exposes only gated functions to v2_app. No principal has direct table access, including for audit.
   brain_first_issuance_inventory: rule(none), brain_inventory_receipts: rule(none), brain_forward_claims: rule(none), brain_jwt_issuances: rule(none),
+  brain_receiver_reservations: rule(none), brain_admission_spends: rule(none), brain_execution_receipts: rule(none),
   brain_read_receipt_bindings: rule(none), brain_read_service_logins: rule(none),
   brain_read_tickets: rule(none), brain_read_worker_logins: rule(none), brain_ticket_consumptions: rule(none),
   brain_registry_denials: rule(none), brain_registry_native_revocations: rule(none),

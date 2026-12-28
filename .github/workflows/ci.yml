@@ -376,6 +376,16 @@ jobs:
           npm install --global npm@10.9.7 >/dev/null
           test "$(npm -v)" = 10.9.7
           npm ci --no-audit --no-fund
+      # #576/#580: the connected preparation of integration-cognee (kind temporal). The oracle itself never pulls or
+      # fetches; tools/run-cognee-it.ts reads the model cache from F05_HOSTED_MODELS_DIR. A failure stops the job
+      # before TAP. A reused protected receipt runs nothing, so it prepares nothing.
+      - name: Prepare F-05 images and model cache
+        if: matrix.name == 'integration-cognee' && steps.receipt.outputs.reused != 'true'
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/f05.XXXXXXXX")
+          bash deploy/cognee/f05/run-oracle.sh pull
+          bash deploy/cognee/f05/run-oracle.sh fetch-models "$scratch/models"
+          printf 'F05_HOSTED_MODELS_DIR=%s\n' "$scratch/models" >> "$GITHUB_ENV"
       - name: PostgreSQL integration (${{ env.CANDIDATE_SHA }})
         if: matrix.kind == 'postgres' && steps.receipt.outputs.reused != 'true'
         env:
@@ -425,6 +435,11 @@ jobs:
           set -o pipefail
           npm run "$TEMPORAL_SCRIPT" 2>&1 | tee temporal-integration.log
           case "$TEMPORAL_SLOT" in
+            integration-cognee)
+              # #576 review F-01: the trusted-admission parser (one TAP summary, unique direct ordinals, policy floor).
+              node --import tsx tools/integration-one-gate.ts "$TEMPORAL_SLOT" temporal-integration.log
+              exit
+              ;;
             integration-temporal-pilot|integration-temporal-pilot-dispatch-planner|integration-temporal-pilot-transition-close|integration-temporal-pilot-critique|integration-temporal-pilot-critique-a|integration-temporal-pilot-critique-b)
               node tools/trusted-admission/temporal-pilot.ts temporal-integration.log "$TEMPORAL_MINIMUM" "$TEMPORAL_SLOT"
               exit

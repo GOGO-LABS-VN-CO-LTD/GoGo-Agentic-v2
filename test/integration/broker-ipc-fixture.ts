@@ -15,6 +15,7 @@ import { warningStatus } from './broker-ipc-status.ts';
 
 const brokerUri = 'urn:gogo:broker';
 const workerUri = 'urn:gogo:worker';
+export const f05GateIdentity = 'cognee-gate.f05.internal';
 const wrongEnvironmentUri = 'urn:gogo:other-environment';
 const wrongWorkloadUri = 'urn:gogo:other-workload';
 const wrongSan = 'urn:gogo:unprovisioned';
@@ -56,6 +57,9 @@ export function brokerFixtureCertificates(directory: string) {
     noServerUsage: issue('no-server-usage', 'URI:' + brokerUri, ''),
     wrongBrokerCa: issue('foreign-broker', 'URI:' + brokerUri, 'serverAuth', 'other-ca'),
     upstream: issue('provider', 'IP:127.0.0.1', 'serverAuth'),
+    // #576 B1 SNI: the F-05 gate's DNS identity behind the front, and a same-CA certificate for another name.
+    gate: issue('f05-gate', 'DNS:' + f05GateIdentity, 'serverAuth'),
+    otherGate: issue('f05-other-gate', 'DNS:other.f05.internal', 'serverAuth'),
     worker: worker('worker', workerUri), wrongCa: worker('foreign-worker', workerUri, 'other-ca'),
     wrongSan: worker('unknown-worker', wrongSan), multiSan: worker('multiple', workerUri + ',URI:' + wrongSan),
     noClientUsage: issue('no-client-usage', 'URI:' + workerUri, ''),

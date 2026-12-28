@@ -175,6 +175,42 @@ claim in the same transaction. The new function compares the ticket login with t
 and holds a matching roster row share lock through claim commit. The 0035 and 0036 bytes stay pinned.
 Owner and CODEOWNER sign the exact 0037 bytes, upgrade, and privilege evidence.
 
+**0111 · Receiver reservation and admission ledger (#576 B1, ADR 0006 option a).** Provision
+`v2_brain_receiver` and `v2_brain_gate` before the migration, as `NOLOGIN NOSUPERUSER NOBYPASSRLS` roles
+without other memberships (`deploy/g5/bootstrap.sql` lists them). Each deployment gets one receiver login
+and one backend-gate login, each inheriting only its role, registered in `v2.brain_read_service_logins`.
+The receiver login executes only `reserve_brain_receiver` (R) and `brain_receiver_mint_window`; the gate
+login executes only `spend_brain_admission` (A), `witness_brain_admission`, `check_brain_execution` (C)
+and `finish_brain_execution` (E receipt). Both read `read_brain_dispatch_ledger`, which never re-mints or
+re-runs. Every writer takes the 0037 order: recovery gate share lock, issuance keys, re-read of the current
+binding. The ingress gains `lock_brain_forward_v2`, which also returns the registry incarnation carried in
+the receiver frame. R stores the journal head and inventory digest it proved; A takes no proof argument and
+re-proves that stored head under the gate/keys lock, so a denial applied after R refuses A. A also takes the
+fingerprint of the bearer the gate received and refuses unless it is the JWT fingerprint of the issuance
+behind R, so a missing or different native credential burns nothing. The ledger read
+returns the deadline, token expiry, spend sequence, mode, backend operation and `executed_upper`. The
+receiver releases a 2xx body only with a timely E whose request and result digests, mode and deadline match
+and whose backend operation is the one the receiver pin binds to the mode (the gate writes E only after a
+protected read reached a worker, naming the operation it observed, or `unmatched`),
+sealed as `GBR1` + u16 length + receipt JSON + body; the Cognee adapter opens the seal and re-checks every
+binding before it parses, and the gateway reauthorizes immediately before use and reports `used`/`discarded`.
+No table stores a query, handle, bearer, token or response. The 0035–0037 bytes stay pinned. The factory stays
+`refuse-to-arm`; no deployment serves search on this ledger before B3.
+After a timely mint window the receiver mints and forwards only once the still-live ingress answers one fresh
+challenge on the dispatch's control channel (second pinned mTLS connection, ALPN `gogo-brain-control/1`, fixed-size
+hello/challenge/answer frames bound to peer, dispatch, claim and reservation; Astra case 8a). A cancelled, closed,
+dead, missing, mismatched or duplicated control channel abandons the burned R with no mint and no forward.
+
+**0112 · Revoke proof for a vanished Brain projection (#576 B1, Astra case 7).** Adds
+`v2.brain_credential_revoke_proved(brain_scope, brain, generation, credential_epoch, grant_id, grant_revision,
+grant_epoch, registry_incarnation)`: `SECURITY DEFINER`, owner `v2_policy`, `search_path = pg_catalog, v2, pg_temp`,
+`EXECUTE` for `v2_app` only, returns a boolean and no row. Subject, actor, deployment and caller scope come from the
+bound reason/read transaction settings (`v2.binding('read')`, gate open at the session watermark). It is true only
+when the registry incarnation is the minted one, exactly one applied `revoke_brain_principal_credential` denial names
+that subject and minted binding, the held credential is closed and the denial's revoked marker exists. The Brain
+authority asks it only when the active projection is empty for a call minted under a known binding; a proved revoke
+is a refusal (the provisional allow rolls back), anything else stays an outage. No table or grant changes.
+
 **D2b-2 · Prepared dispatch (CI only).** The Testcontainers PostgreSQL 17 suite starts with
 `max_prepared_transactions=8` and verifies the version, capacity, and pinned image reference.
 Claim commits on its own pool before dispatch takes the recovery gate share lock and three

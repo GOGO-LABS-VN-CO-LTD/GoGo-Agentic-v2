@@ -1,6 +1,7 @@
 import { createPrivateKey, X509Certificate } from 'node:crypto';
 import { pinnedCa, unixPath } from '../brain/broker-ipc-wire.ts';
 import type { CaPin, TlsCredentials } from '../brain/broker-ipc-wire.ts';
+import { deny } from '../contracts/scope.ts';
 import type { ClaimedDispatch, ClaimedReceiptVerification } from '../persistence/telegram-planning-trusted.ts';
 import { createPlannerDispatchClient } from '../reasoning/planner-ipc-client.ts';
 import { createReceiptVerifyClient } from '../reasoning/receipt-verify-client.ts';
@@ -49,10 +50,17 @@ export async function telegramPlannerDispatchAdapter(config: TelegramProductionC
 }
 
 // I6d slice 3: the critic slot's dispatch to the launcher supervisor, on the planner wire with the supervisor's own pin.
-// The supervisor answers status and IDs only (`observed`, `refused`, `parked`); the critic step refuses any review.
+// The supervisor answers status and IDs only (`observed`, `refused`, `parked`). An `answered` reply (a review or receipt
+// on the worker's wire) never leaves this client: it is refused with a payload-free code (review F-02), and the critic
+// step still refuses one too.
 export async function telegramCriticDispatchAdapter(config: TelegramProductionConfig): Promise<ClaimedDispatch> {
   const { peerUri, ...pin } = await readClaimedIpcPin(config, 'supervisor');
-  return createPlannerDispatchClient({ ...pin, adapterUri: peerUri });
+  const client = createPlannerDispatchClient({ ...pin, adapterUri: peerUri });
+  return async (turn, leaseId, prompt, signal) => {
+    const outcome = await client(turn, leaseId, prompt, signal);
+    if (outcome.kind === 'answered') return deny('claimed_critic_answer_refused');
+    return outcome;
+  };
 }
 
 export async function telegramReceiptsAdapter(config: TelegramProductionConfig): Promise<ClaimedReceiptVerification> {

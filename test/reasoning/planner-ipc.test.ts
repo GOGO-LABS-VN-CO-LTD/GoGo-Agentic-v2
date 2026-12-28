@@ -16,7 +16,7 @@ import { buildClaimedTurn } from '../../src/persistence/telegram-planning-turns.
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import { createPlannerDispatchClient } from '../../src/reasoning/planner-ipc-client.ts';
 import { lost } from '../../src/reasoning/receipt.ts';
-import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
+import { DomainDenial, EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import { gogo } from '../contracts/fixtures.ts';
 import { critiqueObservationTestRing, testCritiqueObservationOpener, testCritiqueObservationSealer } from '../fixtures/critique-observation-double.ts';
 import { testCritiqueObservationKey, testSealedBoxCodec } from '../fixtures/sealed-box-test-codec.ts';
@@ -371,14 +371,25 @@ void test('#574 poll releases the abort listener after each elapsed interval', a
 
 // tgp1b-3c.md Q1 at the launcher supervisor's own dispatcher, over a stateful fake database standing in for 0124: the
 // first CAS per start binds its session; the launch commits once and never after a recorded end; the receipt needs the
-// launched bound session; the end is per session (same proof replays, another conflicts).
+// launched bound session; the end is per session (same proof replays, another conflicts). Each provisioned call is one
+// transaction, as in PostgreSQL: a failure inside it (an injected failure included) rolls back every write it made
+// (Astra slice-3 review F-01), so the receipt and the end commit together or not at all.
 type CliDb = { bound?: string; launched: boolean; proof?: { proofId: string; session: string; evidence: string };
   receipt?: { session: string; envelope: string; settlement: string; sealed?: string }; fail: Set<string>; calls: string[] };
 function cliDbPool(critic: ClaimedTurn, db: CliDb) {
   const answer = (row: Record<string, unknown>) => Promise.resolve({ rows: [row], rowCount: 1 });
   const fail = (fn: string) => { if (db.fail.delete(fn)) throw new Error(`${fn}_db_down`); };
+  const state = () => ({ bound: db.bound, launched: db.launched, proof: db.proof, receipt: db.receipt });
+  let begun: ReturnType<typeof state> | undefined;
   return { end: () => Promise.resolve(), connect: () => Promise.resolve({ release: () => undefined,
     query: (statement: string, args: unknown[] = []) => {
+      if (/^BEGIN\b/u.test(statement)) { begun = state(); return Promise.resolve({ rows: [], rowCount: 0 }); }
+      if (statement === 'COMMIT') { begun = undefined; return Promise.resolve({ rows: [], rowCount: 0 }); }
+      if (statement === 'ROLLBACK') {
+        if (begun) Object.assign(db, begun);
+        begun = undefined;
+        return Promise.resolve({ rows: [], rowCount: 0 });
+      }
       for (const fn of ['dispatch_claimed_cli_turn', 'record_telegram_planning_cli_launch', 'record_telegram_planning_cli_observation',
         'record_telegram_planning_session_end', 'open_claimed_cli_sessions']) {
         if (!statement.includes(fn)) continue;
@@ -558,7 +569,8 @@ void test('#574 launcher supervisor: recovery after restart resolves only first-
   const spawnOk = ({ sessionId }: { sessionId: string }) => Promise.resolve({ receipt: sessionReceipt(critic, sessionId),
     output: { findings: [{ note: canary }] } });
   const noSpawn = () => Promise.reject(new Error('respawned'));
-  // (a) The DB fails on the end after the receipt: the exit record survives; the restart replays both, idempotently.
+  // (a) The DB fails on the end after the receipt: one transaction, so neither commits; the exit record survives and the
+  // restart replays both.
   const a: CliDb = { launched: false, fail: new Set(['record_telegram_planning_session_end']), calls: [] };
   const ja = memoryJournal();
   await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, a), environmentId, critic.tool.manifestId, spawnOk, ja.journal, sealers, () => uuid(1))
@@ -567,10 +579,10 @@ void test('#574 launcher supervisor: recovery after restart resolves only first-
   // tgp1b-slice2-rulings.md point 1: the journaled record carries the sealed envelope, never the reply.
   assert.equal(JSON.stringify([...ja.records.values()]).includes(canary), false);
   assert.equal(a.calls.includes('record_telegram_planning_cli_observation'), true);
-  const sealedBefore = a.receipt?.sealed;
-  const settledBefore = a.receipt?.settlement;
-  assert.ok(sealedBefore && settledBefore);
-  assert.equal(JSON.stringify(a.proof), undefined);
+  assert.deepEqual([a.receipt, a.proof], [undefined, undefined]);
+  const [exitRecord] = [...ja.records.values()] as [{ observed: { envelope: unknown; settlement: unknown } }];
+  const sealedBefore = JSON.stringify(exitRecord.observed.envelope);
+  const settledBefore = JSON.stringify(exitRecord.observed.settlement);
   const events: string[] = [];
   // The restart holds only a rotated key, and its sealer fails if called: the replay resends the journaled facts.
   const rotated = [{ ...testCritiqueObservationSealer(critiqueObservationTestRing({ 'critique-observation-test-v2': randomBytes(32) }),
@@ -833,11 +845,12 @@ void test('#574 I6d supervisor service: the worker critic port gets status and I
   assert.deepEqual(opened.observation.output, { findings: [] });
 });
 
-// Crash after the exit record is journaled (the 0133 write never ran), or after that write committed (the end did not):
-// the restarted service replays the journaled envelope byte for byte before it listens, and the worker's retry over the
-// socket is refused by the compare-and-set: one CLI session, one committed envelope.
+// Crash after the exit record is journaled (the 0133 transaction failed, so neither the receipt nor the end committed), or
+// after that transaction committed both and before the record was removed: the restarted service replays the journaled
+// envelope byte for byte before it listens, and the worker's retry over the socket is refused by the compare-and-set: one
+// CLI session, one launch, one committed envelope, an empty journal.
 for (const [label, crashAt] of [['the journal write', 'record_telegram_planning_cli_observation'],
-  ['the DB commit', 'record_telegram_planning_session_end']] as const) {
+  ['the DB commit', 'journal.remove']] as const) {
   void test(`#574 I6d supervisor service: a crash after ${label}, restart and retry give one session and one envelope`, { timeout: 20_000 }, async t => {
     const { ClaimedCliDispatch } = await import('../../src/persistence/telegram-planning-trusted.ts');
     const { startCliSupervisor, fileCliJournal } = await import('../../deploy/g5/host/g5-cli-supervisor.ts');
@@ -851,11 +864,20 @@ for (const [label, crashAt] of [['the journal write', 'record_telegram_planning_
       return Promise.resolve({ receipt: sessionReceipt(critic, sessionId), output: { findings: [] } });
     };
     const journal = await fileCliJournal(service.exits);
-    await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, db), environmentId, critic.tool.manifestId, spawn, journal, [boxSealer()],
+    // The process dies after #finish returned, before the exit record is removed.
+    const crashing = { ...journal, remove: async (sessionId: string) => {
+      if (db.fail.delete('journal.remove')) throw new Error('journal.remove_db_down');
+      await journal.remove(sessionId);
+    } };
+    await assert.rejects(new ClaimedCliDispatch(cliDbPool(critic, db), environmentId, critic.tool.manifestId, spawn, crashing, [boxSealer()],
       () => uuid(1)).dispatch(critic, leaseId, 'Critique this plan'), /_db_down/u);
     const [journaled] = await journal.list() as [{ observed: { envelope: unknown } }];
     assert.ok(journaled?.observed);
-    assert.equal(db.receipt === undefined, crashAt === 'record_telegram_planning_cli_observation');
+    if (crashAt === 'journal.remove') {
+      // Both writes of the one transaction committed before the crash.
+      assert.equal(db.receipt?.sealed, JSON.stringify(journaled.observed.envelope));
+      assert.equal(db.proof?.session, uuid(1));
+    } else assert.deepEqual([db.receipt, db.proof], [undefined, undefined]);
     const events: string[] = [];
     // The restart's sealer fails if called: the replay never reseals.
     const server = await startCliSupervisor({ pin: service.pin, pool: cliDbPool(critic, db), environmentId,
@@ -871,3 +893,21 @@ for (const [label, crashAt] of [['the journal write', 'record_telegram_planning_
     assert.deepEqual([sessions, db.bound, db.calls.filter(call => call === 'record_telegram_planning_cli_launch').length], [[uuid(1)], uuid(1), 1]);
   });
 }
+
+// Review F-02: a supervisor socket (pinned peer) that answers a valid planner `answered` frame never reaches the critic
+// step through the registered critic port: refused with a code that carries no proposal or receipt.
+void test('#574 I6d critic port: an answered frame from the supervisor socket is refused without its payload', { timeout: 20_000 }, async t => {
+  const { telegramCriticDispatchAdapter } = await import('../../src/entry/telegram-production-claimed-ports.ts');
+  const critic = criticTurn();
+  const service = await supervisorService(t);
+  const canary = 'tgp-canary-' + 'd'.repeat(16);
+  const answered: ClaimedDispatchOutcome = { kind: 'answered', result: { ok: true, receipt: sessionReceipt(critic, uuid(5)),
+    proposal: { findings: [{ note: canary }] }, billedMicros: 0 } };
+  const server = await listenPlannerAdapter(service.pin, { dispatch: () => Promise.resolve(answered) });
+  t.after(() => server.close());
+  const dispatch = await telegramCriticDispatchAdapter(service.config);
+  const failure = await dispatch(critic, leaseId, 'Critique this plan', AbortSignal.timeout(10_000)).then(
+    outcome => assert.fail(`returned ${outcome.kind}`), (error: unknown) => error);
+  assert.ok(failure instanceof DomainDenial && failure.message === 'claimed_critic_answer_refused', String(failure));
+  assert.equal(JSON.stringify({ ...failure, message: failure.message, stack: failure.stack }).includes(canary), false);
+});

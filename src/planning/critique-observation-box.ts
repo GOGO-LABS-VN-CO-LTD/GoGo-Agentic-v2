@@ -90,6 +90,8 @@ export function sealedBoxCritiqueObservationOpener(codec: SealedBoxCodec | undef
 // Rotation rule (attester keyring): a version may be dropped only when no outstanding envelope references it. `outstanding`
 // is the key IDs of every committed critic envelope not yet attested (its source, a keyring listing over the stored
 // envelopes, is provisioning: slice 6). A referenced version stays: refused with `critique_observation_key_retained`.
+// Ruling (slice-3 review Q1): until provisioning has a complete inventory, every historical version is retained. That
+// inventory counts outstanding 0133 envelopes and journaled supervisor exits awaiting replay, after old-key writers drain.
 export function retireCritiqueObservationKey(keys: readonly CritiqueObservationKey[], keyId: string, outstanding: readonly string[]) {
   if (outstanding.includes(keyId)) return deny('critique_observation_key_retained');
   return keys.filter(key => key.keyId !== keyId);

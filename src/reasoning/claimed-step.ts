@@ -351,7 +351,7 @@ function critic(ports: ClaimedStepPorts, rebuilt: ClaimedRebuilt) {
     route: productionCriticRoute });
   const dispatch = claimedCritiqueDispatch({ worker: ports.worker, sealed: requestDigests, reader: challenger, turn,
     prepare: (bound, stop) => ports.turns.prepare(bound, stop),
-    critique: async (bound, prompt, stop) => (await claimedBrainTurn(ports, goal, bound, stop), runClaimedCritic({ broker: ports.broker.transactions, policy: policyOf(ports), context: ports.worker,
+    critique: async (bound, prompt, stop) => (void goal, runClaimedCritic({ broker: ports.broker.transactions, policy: policyOf(ports), context: ports.worker,
       planning: ports.planning, turn: bound, turnDigest: canonicalDigest(bound), route: productionCriticRoute, leaseMs: CLAIMED_SYNTHESIS_LEASE_MS,
       signal: stop }, { start: startClaimedPlanningTurn, store: ports.critic.store(bound), dispatch: ports.critic.dispatch }, prompt)),
     settle: async bound => {

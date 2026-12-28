@@ -247,9 +247,10 @@ export async function doctorTelegramProduction(host: TelegramProductionDoctorHos
     // I6d slice 1: the claimed bundle the installation required, and the private keys the worker must not read.
     await check(() => Promise.resolve().then(() => requireTelegramClaimedBundle(deployment.reasoning)), 'telegram_production_claimed_bundle');
     if (!await keyCustodyHeld(config, host.keyCustody).catch(() => false)) refuse('telegram_production_key_custody');
-    // I6d slice 2: both worker IPC client pins (provider adapter, receipt verifier) proven from custody before polling.
+    // I6d slice 2: the worker IPC client pins (provider adapter, receipt verifier; slice 3 the supervisor, slice 4 the
+    // attester, each by its own CA fingerprint) proven from custody before polling.
     await check(async () => { await readClaimedIpcPin(config, 'planner'); await readClaimedIpcPin(config, 'verifier');
-      await readClaimedIpcPin(config, 'supervisor'); },
+      await readClaimedIpcPin(config, 'supervisor'); await readClaimedIpcPin(config, 'attester'); },
       'telegram_production_claimed_ipc');
     const workers = new PrincipalBroker(pool, journal, policyDeployment, control.verifyWorker);
     const worker = await check(async () => {

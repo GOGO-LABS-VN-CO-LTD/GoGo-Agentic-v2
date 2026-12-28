@@ -25,13 +25,14 @@ import type { CritiqueRequest } from '../../src/planning/critique.ts';
 import { createPlannerDispatchClient } from '../../src/reasoning/planner-ipc-client.ts';
 import type { ClaimedAttempt } from './fixtures/claimed-attempt.ts';
 import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
-import { listenCritiqueAttester } from '../../deploy/g5/host/g5-critique-attester.ts';
+import { listenCritiqueAttester, startCritiqueAttester } from '../../deploy/g5/host/g5-critique-attester.ts';
 import { createCritiqueAttesterClient } from '../../src/reasoning/critique-attester-client.ts';
 import { frame, frameBody, readFrame, socketCall, statusCodes } from '../../src/brain/broker-ipc-wire.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { claimedCriticHarness, claimedStepFixture } from './fixtures/claimed-attempt.ts';
 import { critiqueObservationTestRing, testCritiqueObservationOpener, testCritiqueObservationSealer } from '../fixtures/critique-observation-double.ts';
-import { fixtureBroker } from './pg-fixture.ts';
+import { fixtureBroker, fixtureDeployment } from './pg-fixture.ts';
+import { testCritiqueObservationKey, testSealedBoxCodec } from '../fixtures/sealed-box-test-codec.ts';
 import { handedOff, twoGoalLane } from './telegram-claimed-races.ts';
 import { claimedCritiqueStep } from '../../src/reasoning/claimed-step.ts';
 
@@ -201,6 +202,30 @@ export async function telegramCritiqueAttesterCase(t: TestContext, db: CaseDb) {
   assert.equal(await rawFrame(JSON.stringify({ ...keyed, verdict: { kind: 'verdict', slot: secondRequest.slot, entry: attested } })), 'denied');
   assert.equal(await rawFrame(JSON.stringify({ ...keyed, proof: { sessionId: durable.session_id } })), 'denied');
   assert.equal(await entries(), rowsBefore);
+
+  // I6d slice 4 (tgp1b-i6d-design.md row 4): the commissioned attester, `startCritiqueAttester` on the attester login. The
+  // worker is resolved on every call from its commissioned identity (the lane's `planning-worker`, telegram-planning-lane.ts)
+  // through PrincipalBroker under v2_app; the opener is the slice-3 ring behind the codec seam (test codec). The committed
+  // schedule and verdict replay as the same receipts. The worker's membership revoked between calls: the next call
+  // resolves no worker and answers `unavailable`, zero new rows; restored, the same receipt again.
+  const commissionedSocket = join(socketDirectory, 'commissioned.sock');
+  const commissioned = await startCritiqueAttester({ pin: { ...certs.trust, ...certs.broker, workerUri: 'urn:gogo:worker',
+    path: commissionedSocket }, pool: db.attester, denials: db.journal, deployment: fixtureDeployment, scope: claimed.goal.scope,
+  worker: { externalId: 'planning-worker' }, binding: () => claimed.binding, codec: testSealedBoxCodec,
+  observationKeys: [testCritiqueObservationKey('critique-observation-v1', claimed.binding.environmentId, claimed.goal.scope)] });
+  t.after(() => commissioned.close());
+  const commissionedAttester = createCritiqueAttesterClient({ ...attesterPin, path: commissionedSocket }, claimed.worker);
+  const rowsCommissioned = await entries();
+  assert.deepEqual(await commissionedAttester.schedule(claimed.worker, attemptId), await attester.schedule(claimed.worker, attemptId));
+  assert.deepEqual(await commissionedAttester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), attested);
+  const setMember = (active: boolean) => superuser('UPDATE v2.memberships SET active = $3 WHERE scope_id = $1 AND principal_id = $2',
+    [scope, claimed.worker.principal.subject.principalId, active]);
+  assert.equal(await setMember(false), 1);
+  await assert.rejects(commissionedAttester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), /claimed_attester_unavailable/u);
+  await assert.rejects(commissionedAttester.schedule(claimed.worker, attemptId), /claimed_attester_unavailable/u);
+  assert.equal(await setMember(true), 1);
+  assert.deepEqual(await commissionedAttester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), attested);
+  assert.equal(await entries(), rowsCommissioned);
 
   // tgp1b-slice2-rulings.md point 2, on this settled turn over real logins: EXECUTE stays granted to v2_app and the
   // definer admits only a session login that is a member (directly or not) of v2_critique_writer. The attester login

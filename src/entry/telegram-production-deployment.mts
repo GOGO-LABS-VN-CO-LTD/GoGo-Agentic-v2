@@ -1,4 +1,5 @@
-import { telegramCriticDispatchAdapter, telegramPlannerDispatchAdapter, telegramReceiptsAdapter } from './telegram-production-claimed-ports.ts';
+import { telegramAttesterAdapter, telegramCriticDispatchAdapter, telegramPlannerDispatchAdapter, telegramReceiptsAdapter }
+  from './telegram-production-claimed-ports.ts';
 import { loadManagedTelegramProduction } from './telegram-production-managed.ts';
 import type { TelegramProductionAdapters } from './telegram-production-managed.ts';
 import type { TelegramProductionDeployment } from './telegram-production-config.ts';
@@ -9,9 +10,10 @@ import type { TelegramProductionDeployment } from './telegram-production-config.
 // registered yet, so this release refuses with `telegram_production_port_required:<port>` before any poll or spend.
 // Whatever it returns, the installation and the doctor still apply their own checks.
 // I6d slice 2: the provider adapter and receipt verifier clients; slice 3: the launcher supervisor client (criticDispatch),
-// each from its own `claimedIpc` pin.
+// each from its own `claimedIpc` pin; slice 4: the critique attester's pin (attester).
 export const telegramProductionAdapters: TelegramProductionAdapters = Object.freeze({
-  plannerDispatch: telegramPlannerDispatchAdapter, receipts: telegramReceiptsAdapter, criticDispatch: telegramCriticDispatchAdapter });
+  plannerDispatch: telegramPlannerDispatchAdapter, receipts: telegramReceiptsAdapter, criticDispatch: telegramCriticDispatchAdapter,
+  attester: telegramAttesterAdapter });
 
 export default function load(): Promise<TelegramProductionDeployment> {
   return loadManagedTelegramProduction({ configFile: new URL('./telegram-production.config.json', import.meta.url),

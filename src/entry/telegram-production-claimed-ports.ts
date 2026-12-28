@@ -3,6 +3,7 @@ import { pinnedCa, unixPath } from '../brain/broker-ipc-wire.ts';
 import type { CaPin, TlsCredentials } from '../brain/broker-ipc-wire.ts';
 import { deny } from '../contracts/scope.ts';
 import type { ClaimedDispatch, ClaimedReceiptVerification } from '../persistence/telegram-planning-trusted.ts';
+import type { CritiqueAttesterClientPin } from '../reasoning/critique-attester-client.ts';
 import { createPlannerDispatchClient } from '../reasoning/planner-ipc-client.ts';
 import { createReceiptVerifyClient } from '../reasoning/receipt-verify-client.ts';
 import { readHostCredential } from './g5-host-files.ts';
@@ -31,7 +32,7 @@ export function validateClaimedIpcPin(pin: ClaimedIpcPin, now = Date.now()) {
   } catch { throw new Error(telegramClaimedIpcCode); }
 }
 
-export async function readClaimedIpcPin(config: TelegramProductionConfig, which: 'planner' | 'verifier' | 'supervisor'): Promise<ClaimedIpcPin> {
+export async function readClaimedIpcPin(config: TelegramProductionConfig, which: 'planner' | 'verifier' | 'supervisor' | 'attester'): Promise<ClaimedIpcPin> {
   const files = config.claimedIpc?.[which];
   if (!files) throw new Error(telegramClaimedIpcCode);
   let pin: ClaimedIpcPin;
@@ -66,4 +67,12 @@ export async function telegramCriticDispatchAdapter(config: TelegramProductionCo
 export async function telegramReceiptsAdapter(config: TelegramProductionConfig): Promise<ClaimedReceiptVerification> {
   const { peerUri, ...pin } = await readClaimedIpcPin(config, 'verifier');
   return createReceiptVerifyClient({ ...pin, verifierUri: peerUri });
+}
+
+// I6d slice 4 (tgp1b-i6d-design.md row 4): the worker's pin to the independent critique attester, from its own
+// `claimedIpc.attester` files: the attester's own CA by fingerprint, peer URI and socket. The claimed step builds the
+// client from it (`createCritiqueAttesterClient`), which sends lookup keys only.
+export async function telegramAttesterAdapter(config: TelegramProductionConfig): Promise<CritiqueAttesterClientPin> {
+  const { peerUri, ...pin } = await readClaimedIpcPin(config, 'attester');
+  return { ...pin, attesterUri: peerUri };
 }

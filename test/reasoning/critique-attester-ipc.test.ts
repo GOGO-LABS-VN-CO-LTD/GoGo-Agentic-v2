@@ -105,3 +105,75 @@ void test('#574 attester socket: commissioned worker only, keys only, fail close
   }
   assert.equal(calls.length, 2);
 });
+
+// TGP-P1b I6d slice 4 (tgp1b-i6d-design.md row 4): the commissioned attester. The worker's pin comes from its own
+// `claimedIpc.attester` files and the release registers it; the client built from it reaches the attester on that
+// socket and no other. The service refuses to start without a retained key version, without an admitted codec, or with a
+// binding for another environment or Product; once started, every call resolves the commissioned worker again on the
+// attester's own login (here the login is down: each call answers `unavailable` and nothing reaches the core).
+void test('#574 I6d attester service: own pin, registered; start guards; the worker is resolved on every call', { timeout: 20_000 }, async t => {
+  const { realpathSync, mkdirSync, chmodSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { listenCritiqueAttester, startCritiqueAttester } = await import('../../deploy/g5/host/g5-critique-attester.ts');
+  const { createCritiqueAttesterClient } = await import('../../src/reasoning/critique-attester-client.ts');
+  const { telegramAttesterAdapter } = await import('../../src/entry/telegram-production-claimed-ports.ts');
+  const { telegramProductionAdapters } = await import('../../src/entry/telegram-production-deployment.mts');
+  const { fixtureDeployment } = await import('../integration/pg-fixture.ts');
+  const { gogo } = await import('../contracts/fixtures.ts');
+  const { testCritiqueObservationKey, testSealedBoxCodec } = await import('../fixtures/sealed-box-test-codec.ts');
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'attester-service-')));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const certs = brokerFixtureCertificates(directory);
+  const custody = join(directory, 'custody');
+  mkdirSync(custody, { mode: 0o700 });
+  chmodSync(custody, 0o700);
+  for (const [name, bytes] of [['ca.crt', certs.trust.ca], ['worker.crt', certs.worker.cert], ['worker.key', certs.worker.key]] as const) {
+    writeFileSync(join(custody, name), bytes, { mode: 0o600 });
+  }
+  const socket = join(directory, 'attester.sock');
+  const config = { forbiddenRoots: [join(directory, 'share')], claimedIpc: { attester: { caFile: join(custody, 'ca.crt'),
+    caFingerprint: certs.trust.caFingerprint, certFile: join(custody, 'worker.crt'), keyFile: join(custody, 'worker.key'),
+    peerUri: attesterUri, socket } } } as unknown as Parameters<typeof telegramAttesterAdapter>[0];
+  assert.equal(telegramProductionAdapters.attester, telegramAttesterAdapter);
+  const pin = await telegramAttesterAdapter(config);
+  assert.ok(Buffer.isBuffer(pin.ca));
+  assert.deepEqual([pin.caFingerprint, pin.attesterUri, pin.path], [certs.trust.caFingerprint, attesterUri, socket]);
+  const calls: string[] = [];
+  const core = {
+    schedule: (_context: TenantContext, attempt: string) => {
+      calls.push(attempt);
+      return Promise.resolve({ kind: 'attested' as const, entryId: 'schedule', entryDigest });
+    },
+    verdict: () => Promise.reject(new Error('unused')),
+  };
+  const server = await listenCritiqueAttester({ ...certs.trust, ...certs.broker, workerUri, path: socket }, () => Promise.resolve(worker), core);
+  t.after(() => server.close().catch(() => undefined));
+  assert.deepEqual(await createCritiqueAttesterClient(pin, worker).schedule(worker, attemptId),
+    { kind: 'attested', entryId: 'schedule', entryDigest });
+  assert.deepEqual(calls, [attemptId]);
+  await server.close();
+
+  // The commissioned composition. Its login's pool counts connections and refuses each.
+  let connects = 0;
+  const pool = { connect: () => { connects += 1; return Promise.reject(new Error('login_down')); }, end: () => Promise.resolve() };
+  const denials = { head: () => Promise.reject(new Error('unused')), append: () => Promise.reject(new Error('unused')) };
+  const key = testCritiqueObservationKey('critique-observation-v1', fixtureDeployment.environmentId, gogo);
+  const binding = { environmentId: fixtureDeployment.environmentId, scope: gogo };
+  const base = { pin: { ...certs.trust, ...certs.broker, workerUri, path: socket }, pool, denials, deployment: fixtureDeployment,
+    scope: gogo, worker: { externalId: 'planning-worker' }, binding: () => binding, observationKeys: [key], codec: testSealedBoxCodec } as
+    unknown as Parameters<typeof startCritiqueAttester>[0];
+  // (A service that starts anyway is closed, so a failed assertion leaves no listener behind.)
+  const refused = (input: Parameters<typeof startCritiqueAttester>[0], code: string) => assert.rejects(
+    startCritiqueAttester(input).then(async started => { await started.close(); return started; }), { message: code });
+  await refused({ ...base, observationKeys: [] }, 'claimed_attester_opener_required');
+  await refused({ ...base, codec: undefined }, 'critique_observation_codec_unavailable');
+  await refused({ ...base, binding: () => ({ ...binding, environmentId: 'dev-other' }) } as never, 'claimed_attester_binding');
+  await refused({ ...base, binding: () => ({ ...binding, scope: { ...gogo, productId: 'other' } }) } as never, 'claimed_attester_binding');
+  assert.equal(connects, 0);
+  const started = await startCritiqueAttester(base);
+  t.after(() => started.close());
+  const client = createCritiqueAttesterClient(pin, worker);
+  await assert.rejects(client.schedule(worker, attemptId), /claimed_attester_unavailable/u);
+  await assert.rejects(client.verdict(worker, attemptId, 'qa', requestDigest), /claimed_attester_unavailable/u);
+  assert.equal(connects, 2);
+});

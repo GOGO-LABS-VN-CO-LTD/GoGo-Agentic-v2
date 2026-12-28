@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { chmod } from 'node:fs/promises';
 import type { Socket } from 'node:net';
@@ -6,12 +7,16 @@ import type { TLSSocket } from 'node:tls';
 import { frame, frameBody, pinnedCa, pinnedPeerUri, readFrame, socketCall, statusCodes, unixPath } from '../../../src/brain/broker-ipc-wire.ts';
 import type { CaPin, TlsCredentials } from '../../../src/brain/broker-ipc-wire.ts';
 import type { TenantContext } from '../../../src/contracts/identity.ts';
+import { sameScope } from '../../../src/contracts/scope.ts';
+import type { Scope } from '../../../src/contracts/scope.ts';
 import { ClaimedCritiqueAttester } from '../../../src/planning/claimed-attester.ts';
 import { PostgresCritiqueLedger } from '../../../src/planning/critique-ledger.ts';
-import type { CritiqueObservationOpener } from '../../../src/planning/critique-observation-port.ts';
+import { sealedBoxCritiqueObservationOpener } from '../../../src/planning/critique-observation-box.ts';
+import type { CritiqueObservationKey, SealedBoxCodec } from '../../../src/planning/critique-observation-box.ts';
 import type { PlanningClaimsBinding } from '../../../src/planning/telegram-planning-manifest.ts';
 import { ConnectionBroker } from '../../../src/persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority, DeploymentPolicy } from '../../../src/persistence/postgres.ts';
+import { PrincipalBroker } from '../../../src/persistence/principal-broker.ts';
 import { critiqueAttesterOpcode, CritiqueAttesterReply, CritiqueAttesterRequest, critiqueAttesterRequestCap,
   critiqueAttesterSocketPath } from '../../../src/reasoning/critique-attester-wire.ts';
 import type { CritiqueAttesterRequest as AttesterRequest } from '../../../src/reasoning/critique-attester-wire.ts';
@@ -25,6 +30,7 @@ import type { CritiqueAttesterRequest as AttesterRequest } from '../../../src/re
 // foreign field is `denied`; anything else (storage, transport) is `unavailable`, and the worker retries the same keys.
 // Owner/infra items, not set up here: the attester UID and socket directory, its certificate and the worker's client
 // certificate, the `g5_critique_attester` login and its credential, the opener keyring, the service unit (I6d).
+// I6d slice 4: the service composition below (`startCritiqueAttester`); the host items above stay Owner/infra (slice 6).
 export type CritiqueAttesterPin = CaPin & TlsCredentials & Readonly<{ workerUri: string; path?: string }>;
 type Core = Pick<ClaimedCritiqueAttester, 'schedule' | 'verdict'>;
 
@@ -97,11 +103,35 @@ export async function listenCritiqueAttester(pin: CritiqueAttesterPin, worker: (
   };
 }
 
-// The production attester: its own login's pool (assumes v2_app; the ledger switches to v2_critique_writer only for the
-// append), the resolver of the commissioned worker's verified context (I6d), the planning binding and the observation opener, then the socket.
+// I6d slice 4 (tgp1b-i6d-design.md row 4): the commissioned worker as the attester resolves it on every call. The worker
+// is named by its commissioned identity (channel `worker`, external ID); the mTLS peer check has already bound the
+// connection to that worker's certificate. Each call resolves the live membership on the attester's own login under
+// `v2_app` (PrincipalBroker: identity binding, membership, epoch, deployment policy, the denial gate), so a revoked or
+// re-epoched worker takes effect on the next call without a restart, and a context is minted only in this process.
+export type CommissionedWorker = Readonly<{ externalId: string }>;
+export function commissionedWorkerResolver(input: Readonly<{ pool: ConnectionPool; denials: DenialAuthority; deployment: DeploymentPolicy;
+  scope: Scope; worker: CommissionedWorker }>): () => Promise<TenantContext> {
+  const principals = new PrincipalBroker(input.pool, input.denials, input.deployment, () => Promise.resolve({ channel: 'worker' as const,
+    externalId: input.worker.externalId, sessionId: 'critique-attester-' + randomUUID() }));
+  return () => principals.resolve(undefined, input.scope);
+}
+
+// The production attester: its own login's pool (authorizes under v2_app; the ledger switches to v2_critique_writer only
+// for the append), the commissioned worker resolved per call, the planning binding and the observation opener over the
+// retained key versions (I6d slice 3 ring, behind the sealed-box codec seam), then the socket. It refuses to start
+// without a key version, without an admitted codec (`critique_observation_codec_unavailable`), or with a binding for
+// another environment or Product than the opener's.
 export async function startCritiqueAttester(input: Readonly<{ pin: CritiqueAttesterPin; pool: ConnectionPool; denials: DenialAuthority;
-  deployment: DeploymentPolicy; worker: () => Promise<TenantContext>; binding: () => PlanningClaimsBinding; opener: CritiqueObservationOpener }>) {
+  deployment: DeploymentPolicy; scope: Scope; worker: CommissionedWorker; binding: () => PlanningClaimsBinding;
+  observationKeys: readonly CritiqueObservationKey[]; codec?: SealedBoxCodec | undefined }>) {
+  if (input.observationKeys.length === 0) throw new Error('claimed_attester_opener_required');
+  const opener = sealedBoxCritiqueObservationOpener(input.codec, { environment: input.deployment.environmentId, scope: input.scope,
+    keys: input.observationKeys });
+  const binding = input.binding();
+  if (binding.environmentId !== input.deployment.environmentId || !sameScope(binding.scope, input.scope)) {
+    throw new Error('claimed_attester_binding');
+  }
   const broker = new ConnectionBroker(input.pool, input.denials, true, input.deployment);
-  const attester = new ClaimedCritiqueAttester(new PostgresCritiqueLedger(broker, broker, 'v2_critique_writer'), input.binding, input.opener);
-  return await listenCritiqueAttester(input.pin, input.worker, attester);
+  const attester = new ClaimedCritiqueAttester(new PostgresCritiqueLedger(broker, broker, 'v2_critique_writer'), input.binding, opener);
+  return await listenCritiqueAttester(input.pin, commissionedWorkerResolver(input), attester);
 }

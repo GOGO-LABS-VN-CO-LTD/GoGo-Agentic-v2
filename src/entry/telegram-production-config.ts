@@ -76,14 +76,16 @@ export const TelegramProductionConfigSchema = z.strictObject({
   // the worker cannot read them (metadata and access checks only, never the bytes).
   keyCustody: z.strictObject({ githubApp: keyHolder, issuer: keyHolder }).optional(),
   // I6d slice 2: the worker's pins to the provider adapter (`plannerDispatch`) and the receipt verifier (`receipts`);
-  // slice 3: to the launcher supervisor (`criticDispatch`), on its own socket under its own identity.
-  claimedIpc: z.strictObject({ planner: ipcClientPin, verifier: ipcClientPin, supervisor: ipcClientPin }).optional(),
+  // slice 3: to the launcher supervisor (`criticDispatch`), on its own socket under its own identity; slice 4: to the
+  // independent critique attester (`attester`), likewise.
+  claimedIpc: z.strictObject({ planner: ipcClientPin, verifier: ipcClientPin, supervisor: ipcClientPin, attester: ipcClientPin }).optional(),
 }).superRefine((config, issue) => {
-  // I6d slice 2 F-02 (slice 3: with the supervisor): the adapter, the verifier and the supervisor are distinct peers on
+  // I6d slice 2 F-02 (slice 3: with the supervisor; slice 4: the attester): the adapter, the verifier, the supervisor and
+  // the attester are distinct peers on
   // distinct sockets. A shared URI would let one service's identity pass another's peer check; a shared socket cannot
   // carry two listeners.
   if (config.claimedIpc) {
-    const pins = [config.claimedIpc.planner, config.claimedIpc.verifier, config.claimedIpc.supervisor];
+    const pins = claimedIpcPins(config.claimedIpc);
     if (new Set(pins.map(pin => pin.peerUri)).size !== pins.length) {
       issue.addIssue({ code: 'custom', message: 'telegram_production_claimed_ipc_peer' });
     }
@@ -115,9 +117,11 @@ export const TelegramProductionConfigSchema = z.strictObject({
 // Each provider purpose's key file, and (I6d slice 2) each IPC client pin's files: under the custody root like every
 // other custody path.
 type PinFiles = { caFile: string; certFile: string; keyFile: string };
+type ClaimedIpcFiles<T> = { planner: T; verifier: T; supervisor: T; attester: T };
+function claimedIpcPins<T>(ipc: ClaimedIpcFiles<T>) { return [ipc.planner, ipc.verifier, ipc.supervisor, ipc.attester]; }
 export function telegramProductionProviderKeys(config: { planning?: { planner: { keyFile: string } } | undefined;
-  claimedIpc?: { planner: PinFiles; verifier: PinFiles; supervisor: PinFiles } | undefined }) {
-  const pins = config.claimedIpc ? [config.claimedIpc.planner, config.claimedIpc.verifier, config.claimedIpc.supervisor] : [];
+  claimedIpc?: ClaimedIpcFiles<PinFiles> | undefined }) {
+  const pins = config.claimedIpc ? claimedIpcPins(config.claimedIpc) : [];
   return [...config.planning ? [config.planning.planner.keyFile] : [], ...pins.flatMap(pin => [pin.caFile, pin.certFile, pin.keyFile])];
 }
 

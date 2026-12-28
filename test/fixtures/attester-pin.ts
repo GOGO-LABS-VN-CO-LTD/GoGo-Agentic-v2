@@ -34,5 +34,6 @@ export function writeClaimedIpcPins(root: string) {
     keyFile: join(directory, 'worker.key') };
   return { planner: { ...files, peerUri: 'urn:gogo:broker', socket: join(directory, 'adapter.sock') },
     verifier: { ...files, peerUri: 'urn:gogo:verifier', socket: join(directory, 'verifier.sock') },
-    supervisor: { ...files, peerUri: 'urn:gogo:supervisor', socket: join(directory, 'supervisor.sock') } };
+    supervisor: { ...files, peerUri: 'urn:gogo:supervisor', socket: join(directory, 'supervisor.sock') },
+    attester: { ...files, peerUri: 'urn:gogo:attester', socket: join(directory, 'attester.sock') } };
 }

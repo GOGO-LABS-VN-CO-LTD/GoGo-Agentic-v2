@@ -267,7 +267,8 @@ export function claimedStepFixture(attempt: ClaimedAttempt, observationKey: Buff
     synthesis: { store, dispatch: () => assert.fail('the rebuild never dispatches synthesis') },
     critic: { store: harness?.criticStore ?? unused, dispatch: harness?.transport ?? unused },
     attester: harness?.attester ?? { schedule: unused, verdict: unused }, ledger: harness?.ledger ?? { read: unused },
-    // Outside a Temporal Activity: a `none` Brain stand-in. The production gate and its durable audit run through
-    // reasoningRuntime in the I6d slice 5 case (telegram-claimed-evidence-factory.ts).
+    // A `none` Brain stand-in, for cases that run outside a Temporal Activity. The I6d slice 5 assertions in
+    // telegram-publish.ts pass `brain` explicitly: the production root's createProductionBrain with the real snapshot
+    // resolver and durable audit on the worker's membership, inside a MockActivityEnvironment.
     brain: () => Promise.resolve({ kind: 'none' as const }), ...change };
 }

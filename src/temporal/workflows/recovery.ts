@@ -151,7 +151,6 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       const before = state.claimedPlanning;
       state.claimedPlanning = recordClaimedStep(before, ask, reply);
       // No progress (a readback still pending): ask again only after the poll interval, a wake or a rollover.
-      if (state.claimedPlanning === before) await condition(() => state.wake !== observedWake || rollover(), pollMs);
     } catch (error) {
       if (isCancellation(error) || root.consideredCancelled) throw error;
       log.warn('Goal claimed planning step failed', { step: ask.kind });

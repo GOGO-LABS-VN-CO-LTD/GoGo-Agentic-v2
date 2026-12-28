@@ -8,14 +8,16 @@ import { NewCallerGrantReissueClaimsSchema, callerGrantReissueBytes } from '../s
 import { DeploymentTransitionClaimsSchema, deploymentTransitionBytes, TelegramTransitionClaimsSchema } from '../src/contracts/deployment-transition.ts';
 import { PreplanGoalCloseClaimsSchema, preplanGoalCloseBytes } from '../src/contracts/preplan-goal-close.ts';
 import { PilotOwnerRecoveryClaims, pilotOwnerRecoveryBytes } from '../src/contracts/pilot-owner-recovery.ts';
-import { canonicalDigest } from '../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../src/contracts/run-renewal.ts';
 import { G5AttemptReviewSchema, verifyG5WorkerSignature, workerProofMaxTtlMs } from '../src/entry/g5-attempt-contracts.ts';
 import { digest, id, ProductSchema, SubjectSchema } from '../src/contracts/scope.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
 import { verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
 import { verificationClaims } from '../src/persistence/g5-verification.ts';
-import { g5OwnerApprovalClaims, g5OwnerRunClaims, RouteChangeClaims, routeChangeSigningBytes } from '../src/persistence/g5-owner-key.ts';
+import { g5OwnerApprovalClaims, g5OwnerRunClaims, g5OwnerSpkiDigest, RouteChangeClaims, routeChangeSigningBytes } from '../src/persistence/g5-owner-key.ts';
+import { SignedTelegramPlanningManifestSchema, TelegramPlanningClaimsSchema, telegramPlanningManifestBytes }
+  from '../src/planning/telegram-planning-manifest.ts';
 
 import { pilotGrantBytes, pilotGrantClaims, pilotGrantExpiry } from './g5-pilot-grant.ts';
 
@@ -87,15 +89,53 @@ async function signAttempt(privatePath: string, publicPath: string, inputPath: s
   await publish(outputPath, JSON.stringify(proof) + '\n');
 }
 
+// I6d slice 1 (tgp1b-i6d-design.md): the Owner signs the exact canonical commissioning payload of a production Telegram
+// route (the planning manifest claims) on the Owner machine. The tool shows what the Owner reviews (scope, repositories,
+// snapshot paths, destinations, models, budget, window, worker, grant policies), takes the typed digest of the exact
+// bytes the installer pins, and only then reads owner.key. Only the signed public artifact leaves this machine. The
+// public key must be the one the claims name (`signerKeyId`): a key commissioned for another purpose cannot sign it.
+async function signPlanningManifest(privatePath: string, publicPath: string, inputPath: string, outputPath: string) {
+  const claims = TelegramPlanningClaimsSchema.parse(JSON.parse(await readFile(inputPath, 'utf8')));
+  const pem = await readFile(publicPath, 'utf8');
+  if (!pem.startsWith('-----BEGIN PUBLIC KEY-----')) throw new Error('public_key_format');
+  const publicKey = createPublicKey(pem);
+  if (publicKey.asymmetricKeyType !== 'ed25519' || claims.signerKeyId !== g5OwnerSpkiDigest(publicKey)) throw new Error('signing_claims_or_key');
+  const notBefore = Date.parse(claims.notBefore);
+  const notAfter = Date.parse(claims.notAfter);
+  if (!(notBefore < notAfter) || notAfter <= Date.now()) throw new Error('signing_claims_or_key');
+  const bytes = telegramPlanningManifestBytes(claims);
+  const hash = sha256(bytes);
+  const review = { environmentId: claims.environmentId, scope: claims.scope, routeId: claims.routeId, revision: claims.revision,
+    window: [claims.notBefore, claims.notAfter], worker: claims.worker,
+    repositories: claims.repositories.map(({ repository, baseRef, allowedPaths, snapshotPaths }) => ({ repository, baseRef, allowedPaths, snapshotPaths })),
+    destinations: { synthesis: claims.providerGrantPolicy.launchers.synthesis.destination,
+      challenger: claims.providerGrantPolicy.launchers.challenger.destination },
+    models: claims.models, budget: claims.budget, publishGrantPolicy: claims.publishGrantPolicy,
+    providerGrantPolicy: claims.providerGrantPolicy, directInputUse: claims.directInputUse ?? null,
+    requirements: claims.requirements, signerKeyId: claims.signerKeyId };
+  process.stderr.write(JSON.stringify({ review, claims }, null, 2) + '\n');
+  const confirmation = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    if (await confirmation.question('Confirm the planning manifest digest ' + hash + '\n') !== hash) throw new Error('manifest_not_confirmed');
+  } finally { confirmation.close(); }
+  if (Date.parse(claims.notAfter) <= Date.now()) throw new Error('signing_claims_or_key');
+  const key = await readPrivateKey(privatePath);
+  const signature = sign(null, bytes, key);
+  if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
+  const signed = SignedTelegramPlanningManifestSchema.parse({ claims, signature: signature.toString('base64url') });
+  await publish(outputPath, JSON.stringify(signed) + '\n');
+}
+
 async function main(args: string[]) {
   const [command, privatePath, verificationPath, inputPath, outputPath] = args;
   if (args.length !== 5 || !command || !privatePath || !verificationPath || !inputPath || !outputPath
-    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant', 'transition-deployment', 'close-preplan-goal', 'release-stopped-claim', 'close-unadmitted-goal', 'reissue-caller-grants', 'route-change'].includes(command)) {
-    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant|transition-deployment|close-preplan-goal|release-stopped-claim|close-unadmitted-goal|reissue-caller-grants|route-change> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
+    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant', 'transition-deployment', 'close-preplan-goal', 'release-stopped-claim', 'close-unadmitted-goal', 'reissue-caller-grants', 'route-change', 'planning-manifest'].includes(command)) {
+    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant|transition-deployment|close-preplan-goal|release-stopped-claim|close-unadmitted-goal|reissue-caller-grants|route-change|planning-manifest> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
     process.exitCode = 1;
     return;
   }
   if (command === 'attempt') return signAttempt(privatePath, verificationPath, inputPath, outputPath);
+  if (command === 'planning-manifest') return signPlanningManifest(privatePath, verificationPath, inputPath, outputPath);
   const key = await readPrivateKey(privatePath);
   const input = await readFile(inputPath);
   if (command === 'inventory') {

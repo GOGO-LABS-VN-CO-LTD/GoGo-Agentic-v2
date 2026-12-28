@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { generateKeyPairSync, verify } from 'node:crypto';
+import { generateKeyPairSync, sign as signWith, verify } from 'node:crypto';
 import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,6 +21,13 @@ import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { inventoryHex, inventoryVector } from '../brain/inventory-vector.ts';
 import { pilotArtifactSigner } from '../integration/g5-pilot.ts';
 import { evidence, grant, owner, run as runPath } from '../contracts/fixtures.ts';
+import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
+import { g5OwnerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
+import { TelegramIntakeRouteSchema, telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts';
+import { SignedTelegramPlanningManifestSchema, telegramPlanningManifestBytes, verifyTelegramPlanningManifest }
+  from '../../src/planning/telegram-planning-manifest.ts';
+import { modelIdentity } from '../../src/reasoning/routes.ts';
+import { planningTestClaims } from '../fixtures/telegram-planning-manifest.ts';
 
 const now = Date.parse('2026-12-03T09:00:00Z');
 const expiry = (ttl: number) => new Date(now + ttl).toISOString();
@@ -375,4 +382,57 @@ void test('#545 Owner CLI signs canonical same-deployment caller reissue claims'
     await f.file('caller-reissue.json', JSON.stringify({ ...draft, ...invalid }));
     await denied(f.path('invalid-reissue'), signer.pem, 'reissue-caller-grants', signer.key, signer.pub, input);
   }
+});
+
+// I6d slice 1 (tgp1b-i6d-design.md): the off-host Owner signing mode for the exact canonical commissioning payload (the
+// planning manifest claims). It refuses a key commissioned for another purpose (its SPKI is not the claims' signer), an
+// expired window and an unconfirmed digest, writing nothing; the artifact it writes verifies only for its own
+// environment, route and unaltered bytes.
+void test('#574 I6d planning-manifest signer: Owner key only, confirmed digest, unaltered bytes, its own environment', async t => {
+  t.mock.method(Date, 'now', () => now);
+  const f = await fixture(t);
+  const ownerKeys = await f.keys('owner');
+  const issuer = await f.keys('issuer');
+  const environmentId = 'tg-production';
+  const route = TelegramIntakeRouteSchema.parse({ routeId: telegramIntakeRouteId(environmentId, scope, '1001', '-2001'), scope,
+    botId: '1001', chatId: '-2001', ownerUserId: '4001', repository: 'GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox', baseRef: 'main',
+    allowedPaths: ['src', 'test'] });
+  const claims = planningTestClaims({ environmentId, scope, route, signerKeyId: g5OwnerSpkiDigest(ownerKeys.publicKey) });
+  const input = await f.file('planning-claims.json', JSON.stringify(claims));
+  const output = f.path('planning-manifest.json');
+  const digest = sha256(telegramPlanningManifestBytes(claims));
+  const sign = (keys: { key: string; pub: string }, source = input, confirmation = digest) => spawnSync(process.execPath,
+    ['--import', 'tsx', '--import', clock, 'tools/g5-owner-sign.ts', 'planning-manifest', keys.key, keys.pub, source, output],
+    { input: confirmation + '\n', encoding: 'utf8' });
+  const refused = async (result: ReturnType<typeof sign>, label: string) => {
+    assert.equal(result.status, 1, label);
+    for (const line of [...ownerKeys.pem.trim().split('\n'), ...issuer.pem.trim().split('\n')]) {
+      assert.equal((result.stderr + result.stdout).includes(line), false, label);
+    }
+    await assert.rejects(stat(output), { code: 'ENOENT' }, label);
+  };
+  // Wrong signer purpose: the issuer key (or the Owner private key with the issuer's public key) cannot sign it.
+  await refused(sign(issuer), 'issuer key');
+  await refused(sign({ key: ownerKeys.key, pub: issuer.pub }), 'issuer public key');
+  await refused(sign({ key: issuer.key, pub: ownerKeys.pub }), 'issuer private key');
+  // An expired window, and an unconfirmed digest.
+  await refused(sign(ownerKeys, await f.file('expired-claims.json', JSON.stringify({ ...claims, notAfter: expiry(-1) }))), 'expired');
+  await refused(sign(ownerKeys, input, 'wrong-digest'), 'unconfirmed');
+  const result = sign(ownerKeys);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stderr.includes('"snapshotPaths"') && result.stderr.includes(digest));
+  const signed: unknown = JSON.parse(await readFile(output, 'utf8'));
+  const binding = { key: ownerKeys.publicKey, signerKeyId: g5OwnerSpkiDigest(ownerKeys.publicKey), environmentId, scope, route,
+    planner: modelIdentity(productionPlannerRoute), critic: modelIdentity(productionCriticRoute), now: new Date(now) };
+  assert.equal(verifyTelegramPlanningManifest(signed, binding).digest, digest);
+  // Altered after signing, signed by another purpose's key, or verified for another environment: refused.
+  const artifact = SignedTelegramPlanningManifestSchema.parse(signed);
+  const altered = { ...artifact, claims: { ...artifact.claims, repositories: artifact.claims.repositories.map(repo =>
+    ({ ...repo, snapshotPaths: [...repo.snapshotPaths, 'src/secret.ts'] })) } };
+  assert.throws(() => verifyTelegramPlanningManifest(altered, binding), { message: 'planning_manifest_signature' });
+  const issuerSigned = { claims: artifact.claims, signature: signWith(null, telegramPlanningManifestBytes(artifact.claims), issuer.privateKey).toString('base64url') };
+  assert.throws(() => verifyTelegramPlanningManifest(issuerSigned, binding), { message: 'planning_manifest_signature' });
+  assert.throws(() => verifyTelegramPlanningManifest(signed, { ...binding, environmentId: 'g5-pilot' }), { message: 'planning_manifest_binding' });
+  assert.throws(() => verifyTelegramPlanningManifest(signed, { ...binding, now: new Date('2100-01-01T00:00:00.000Z') }),
+    { message: 'planning_manifest_expired' });
 });

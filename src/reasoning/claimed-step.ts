@@ -180,8 +180,6 @@ async function synthesize(ports: ClaimedStepPorts, create: PlanningClaimInput, s
       planning: ports.planning, turn: ready.turn, turnDigest: ready.turnDigest, route: productionPlannerRoute, leaseMs: CLAIMED_SYNTHESIS_LEASE_MS,
       signal }, { start: startClaimedPlanningTurn, store: ports.synthesis.store(ready.turn), dispatch: ports.synthesis.dispatch }, ready.prompt);
   } catch (error) {
-    const unsettled = claimedUnsettledOf(error, synthesisRef(claim.claimRef, ready.turn));
-    if (unsettled) return unsettled;
     throw error;
   }
   if (outcome.kind !== 'sealed') return { kind: 'parked', code: 'claimed_synthesis_failed' };

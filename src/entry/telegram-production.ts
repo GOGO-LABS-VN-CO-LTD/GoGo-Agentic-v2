@@ -59,7 +59,7 @@ export function telegramProductionLanes(host: TelegramProductionHost,
     Promise.resolve({ channel: 'gogo_telegram', externalId: sender.userId, sessionId: config.senderSessionId, telegram: sender }), product);
   const policy = { gate: new PolicyGate(principals), grant };
   const ingress = new GoalIngress(principals.transactions, new Commands(principals.transactions, policy, intake, authority),
-    client, config.environmentId, policy, { planning: 'claimed' });
+    client, config.environmentId, policy);
   const gate = { gate: () => host.gate(), verifyBot: () => host.verifyBot() };
   const once: TelegramOnceConfig = {
     pool, journal, bot, deployment: policyDeployment, senderSessionId: config.senderSessionId, pollOperator: host.pollOperator,

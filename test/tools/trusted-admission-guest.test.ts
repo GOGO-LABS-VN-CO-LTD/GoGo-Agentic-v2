@@ -644,8 +644,11 @@ void test('#558 every case moved to the resume slot stays readable in decisions 
   const resume = policy.roster.find(gate => gate.slot === 'integration-postgres-b-recovery-resume');
   const recovery = policy.roster.find(gate => gate.slot === 'integration-postgres-b-recovery');
   assert.ok(resume?.kind === 'tap' && recovery?.kind === 'tap');
-  assert.equal(resume.requiredCases?.length, 6);
-  for (const name of resume.requiredCases ?? []) {
+  // #587 joined the resume slot after the cut-over: it was never reported under the recovery slot.
+  const addedAfterCutOver = ['#587 G5 resumes the CP2 tuple after three renewals'];
+  assert.equal(resume.requiredCases?.length, 7);
+  assert.ok(addedAfterCutOver.every(name => resume.requiredCases?.includes(name)));
+  for (const name of resume.requiredCases?.filter(name => !addedAfterCutOver.includes(name)) ?? []) {
     await t.test(name, () => {
       assert.ok(!recovery.requiredCases?.includes(name));
       // Pre-cut-over records name the recovery entry (before #558) or the shared registrar (stage 1).

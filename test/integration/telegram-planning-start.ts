@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
@@ -33,6 +36,10 @@ import { telegramPlanningLostRequestCases } from './telegram-planning-lost-reque
 import { bindClaimedPrompt, claimedPromptOf } from './fixtures/claimed-prompts.ts';
 import { blockedBy, holderPid, holdInTransaction, pending } from './fixtures/lock-barrier.ts';
 import { revokeTelegramPlanningDirectInput } from '../../src/persistence/telegram-planning-manifest.ts';
+import { listenReceiptVerifier } from '../../deploy/g5/host/g5-planner-verifier.ts';
+import type { ClaimedReceiptVerification } from '../../src/persistence/telegram-planning-trusted.ts';
+import { createReceiptVerifyClient } from '../../src/reasoning/receipt-verify-client.ts';
+import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
 const denied = (code: string) => (error: unknown) => error instanceof Error && error.message === code;
@@ -460,9 +467,12 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   const generations = new Map<string, Awaited<ReturnType<ProviderRequestReadback>>>();
   const readback: ProviderRequestReadback = id => Promise.resolve(generations.get(id) ?? { kind: 'missing' });
   const observationKey = randomBytes(32);
+  // I6d slice 2: the worker's verification calls, as the store made them (replayed over the verifier IPC below).
+  const verifier = new ClaimedReceiptVerifier(admin, environmentId, readback);
+  const verifications: Parameters<ClaimedReceiptVerification['verify']>[] = [];
   const store = new ClaimedPlanningStore(workerBroker.transactions, worker, winner.turn,
     new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',
-    new ClaimedReceiptVerifier(admin, environmentId, readback));
+    { verify: (...args) => { verifications.push(args); return verifier.verify(...args); } });
   // I6c-3 step 4 (tgp1b-step3-gaps-decision.md 3, 5): the pre-seal synthesis readback over the same store, on its read-only
   // ports. While the lease is live and nothing is observed: in progress, with the lease's remaining time; no start, no
   // ledger row (one physical start: the start above).
@@ -533,6 +543,28 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   assert.deepEqual(settled.usage.cost.kind === 'provider_billed' && [settled.usage.cost.amount, settled.usage.providerRequestId], ['0.05', requestId]);
   assert.deepEqual(settled.output, output);
   assert.equal(canonicalDigest((await store.settle())?.usage), canonicalDigest(settled.usage));
+  // I6d slice 2 (tgp1b-i6d-design.md row 2): the same verification over the peer-pinned verifier IPC, against the real
+  // roles. The commissioned worker's duplicate concurrent calls converge on the one stored receipt (one readback, one
+  // record call, both answered ok); another workload under the same CA is dropped before reading; nothing new is written
+  // and nothing starts again.
+  const ipcDirectory = mkdtempSync(join(tmpdir(), 'tgp-receipt-ipc-'));
+  try {
+    const certs = brokerFixtureCertificates(ipcDirectory);
+    const path = join(ipcDirectory, 'verifier.sock');
+    const listener = await listenReceiptVerifier({ ...certs.trust, ...certs.broker, workerUri: 'urn:gogo:worker', path }, verifier);
+    try {
+      const agreed = verifications.at(-1);
+      assert.ok(agreed);
+      const client = createReceiptVerifyClient({ ...certs.trust, ...certs.worker, verifierUri: 'urn:gogo:broker', path });
+      await Promise.all([client.verify(...agreed), client.verify(...agreed)]);
+      await client.verify(...agreed);
+      await assert.rejects(createReceiptVerifyClient({ ...certs.trust, ...certs.wrongWorkload, verifierUri: 'urn:gogo:broker', path })
+        .verify(...agreed), denied('claimed_planning_reconciliation_required'));
+      assert.deepEqual(await winnerWrites(), { observations: 1, receipts: 1 });
+      assert.equal(posts, 1);
+      assert.deepEqual(await ledger(), { ...both, settled: 1 });
+    } finally { await listener.close(); }
+  } finally { rmSync(ipcDirectory, { recursive: true, force: true }); }
   // Row 6: the author is sealed only for a verified served model equal to the pinned route.
   await assert.rejects(store.author(canonicalDigest(output), settled, productionCriticRoute), denied('claimed_planning_author_unavailable'));
   // Revoke after verification and settlement, immediately before entering the real author transaction.

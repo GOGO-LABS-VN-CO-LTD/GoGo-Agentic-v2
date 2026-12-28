@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { closeSync, constants, mkdtempSync, openSync, realpathSync } from 'node:fs';
+import { chmodSync, closeSync, constants, mkdtempSync, openSync, realpathSync } from 'node:fs';
 import { appendFile, chmod, mkdir, mkdtemp, open, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -21,7 +21,7 @@ import { provisionedGrant, TelegramProductionConfigSchema, telegramProductionRou
 import type { KeyCustodyProbe, TelegramProductionConfig, TelegramProductionDeployment } from '../../src/entry/telegram-production-config.ts';
 import { readHostCredential } from '../../src/entry/g5-host-files.ts';
 import { heldKeyCustody, keyCustodyTestConfig } from '../fixtures/key-custody.ts';
-import { attesterOtherCa, attesterTestPin, caFingerprintOf } from '../fixtures/attester-pin.ts';
+import { attesterOtherCa, attesterTestPin, caFingerprintOf, writeClaimedIpcPins } from '../fixtures/attester-pin.ts';
 import { loadManagedTelegramProduction, readManagedTelegramConfig, telegramProductionManagedPorts } from '../../src/entry/telegram-production-managed.ts';
 import type { TelegramProductionAdapters } from '../../src/entry/telegram-production-managed.ts';
 import { telegramProductionAdapters } from '../../src/entry/telegram-production-deployment.mts';
@@ -61,6 +61,7 @@ function configInput(root = custody, overrides: Record<string, unknown> = {}) {
     pollIntervalMs: 2000, relayIntervalMs: 2000,
     planning: { planner: { keyFile: join(root, 'planner', 'key'), capMicros: 300_000 }, privacyReviewId: 'privacy-review-1' },
     keyCustody: keyCustodyTestConfig,
+    claimedIpc: writeClaimedIpcPins(root),
     ...overrides,
   };
 }
@@ -275,8 +276,11 @@ void test('#574 I6d managed loader loads, validates and refuses missing ports be
   const file = join(root, 'telegram-production.config.json');
   const uid = process.getuid?.();
   const ready = installed();
+  const steps = (ready.reasoning as unknown as { claimedSteps: Record<string, unknown> }).claimedSteps;
   const adapters = { https: () => () => Promise.reject(new Error('no Bot API')), control: () => ready.control,
-    reasoning: () => ready.reasoning, brain: () => ready.brain } as unknown as TelegramProductionAdapters;
+    reasoning: () => ready.reasoning, brain: () => ready.brain, claimedPlanning: () => ready.reasoning.claimedPlanning,
+    observation: () => steps.observation, receipts: () => steps.receipts, plannerDispatch: () => steps.plannerDispatch,
+    criticDispatch: () => steps.criticDispatch, attester: () => steps.attester } as unknown as TelegramProductionAdapters;
   const load = (change: Partial<Record<keyof TelegramProductionAdapters, unknown>> = {}) =>
     loadManagedTelegramProduction({ configFile: file, adapters: { ...adapters, ...change } as TelegramProductionAdapters, uid });
   await assert.rejects(load(), { message: 'telegram_production_config_required' });
@@ -299,7 +303,8 @@ void test('#574 I6d managed loader loads, validates and refuses missing ports be
       { message: 'telegram_production_installation_untrusted' });
   }
   // Each missing port refuses by name; the release default registers none, so it refuses at the first.
-  assert.deepEqual(telegramProductionManagedPorts, ['https', 'control', 'reasoning', 'brain']);
+  assert.deepEqual(telegramProductionManagedPorts, ['https', 'control', 'reasoning', 'brain', 'claimedPlanning', 'observation',
+    'receipts', 'plannerDispatch', 'criticDispatch', 'attester']);
   for (const port of telegramProductionManagedPorts) {
     await assert.rejects(load({ [port]: undefined }), { message: 'telegram_production_port_required:' + port });
   }
@@ -309,11 +314,17 @@ void test('#574 I6d managed loader loads, validates and refuses missing ports be
   await assert.rejects(installTelegramProduction(() => loadManagedTelegramProduction({ configFile: file, adapters: telegramProductionAdapters, uid })),
     { message: 'telegram_production_port_required:https' });
   // A partial claimed bundle from the reasoning adapter refuses at validation.
-  await assert.rejects(load({ reasoning: () => ({ ...ready.reasoning, claimedSteps: undefined }) }), { message: 'telegram_production_claimed_bundle' });
+  await assert.rejects(load({ attester: () => ({ ...attesterTestPin, ca: undefined }) }), { message: 'telegram_production_claimed_bundle' });
+  await assert.rejects(load({ observation: () => ({ keyId: '', encryption: { seal: port } }) }), { message: 'telegram_production_claimed_bundle' });
   const deployment = await load();
   assert.deepEqual(deployment.config, parseTelegramProductionConfig(configInput()));
   assert.equal(deployment.control, ready.control);
-  assert.equal(deployment.reasoning, ready.reasoning);
+  // The reasoning deployment is composed: each claimed member is exactly what its own adapter returned.
+  assert.equal(deployment.reasoning.claimedPlanning, ready.reasoning.claimedPlanning);
+  assert.deepEqual(Object.keys(deployment.reasoning.claimedSteps ?? {}).sort(), Object.keys(steps).sort());
+  for (const [name, value] of Object.entries(steps)) {
+    assert.equal((deployment.reasoning.claimedSteps as unknown as Record<string, unknown>)[name], value, name);
+  }
   assert.equal(deployment.brain, ready.brain);
 });
 
@@ -375,6 +386,24 @@ void test('#574 I6d doctor refuses a partial claimed bundle and a private key th
     await assert.rejects(doctorTelegramProduction(fakeHost(configInput()), { ...full, reasoning } as never),
       { message: 'telegram_production_claimed_bundle' });
   }
+  // I6d slice 2: the worker's IPC pins for the planner adapter and the receipt verifier must hold before polling: a
+  // missing section, a fingerprint of another CA, the CA in place of the worker's leaf, or a key file another user may read.
+  const ipc = writeClaimedIpcPins(custody);
+  for (const [label, claimedIpc] of [['missing', undefined],
+    ['other CA', { ...ipc, planner: { ...ipc.planner, caFingerprint: caFingerprintOf(attesterOtherCa) } }],
+    ['CA as leaf', { ...ipc, verifier: { ...ipc.verifier, certFile: ipc.verifier.caFile } }]] as const) {
+    const input = { ...configInput(), claimedIpc } as Record<string, unknown>;
+    if (claimedIpc === undefined) delete input.claimedIpc;
+    await assert.rejects(doctorTelegramProduction(fakeHost(input), installed()), (error: unknown) => error instanceof Error
+      && error.message === 'telegram_production_claimed_ipc', label);
+  }
+  // (configInput() rewrites the pin files, so the config is built before the key is opened up.)
+  const groupReadable = fakeHost(configInput());
+  chmodSync(ipc.verifier.keyFile, 0o640);
+  try {
+    await assert.rejects(doctorTelegramProduction(groupReadable, installed()), (error: unknown) => error instanceof Error
+      && error.message === 'telegram_production_claimed_ipc');
+  } finally { writeClaimedIpcPins(custody); }
   const { githubApp, issuer } = keyCustodyTestConfig;
   const probes: [string, KeyCustodyProbe][] = [
     ['root worker', heldKeyCustody({ uid: 0 })],

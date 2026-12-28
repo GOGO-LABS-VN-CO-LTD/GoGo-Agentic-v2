@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { CliReceipt } from '../contracts/cli.ts';
 import { plannerRefusals } from '../entry/production-planning.ts';
-import { claudeSessionId } from '../persistence/telegram-planning-trusted.ts';
+import { ClaimedObservation, claudeSessionId } from '../persistence/telegram-planning-trusted.ts';
 import type { ClaimedDispatchOutcome } from '../persistence/telegram-planning-trusted.ts';
 import { ClaimedTurnSchema } from '../persistence/telegram-planning-turns.ts';
 import { MAX_PROMPT_BYTES } from './routes.ts';
@@ -34,3 +34,19 @@ export const PlannerDispatchReply: z.ZodType<ClaimedDispatchOutcome> = z.union([
   // A critic turn (0133): status and IDs only, never a review.
   z.strictObject({ kind: z.literal('observed'), turnId: z.string().min(1).max(256), sessionId: claudeSessionId }),
 ]);
+
+// I6d slice 2 (tgp1b-i6d-design.md row 2): the worker <-> receipt verifier wire, on the same framing with the verifier's
+// own socket, certificate and opcode. One request per connection: opcode 2 then the JSON `{ turn, envelopeDigest,
+// observation }` the worker would have passed in process. The reply is one status byte; a refusal carries one code from
+// the closed set below and nothing else: no receipt, generation or billing fact ever goes back to the worker.
+export const plannerVerifierSocketPath = '/run/gogo-planner/verifier/rpc.sock';
+export const receiptVerifyOpcode = 2;
+// The sealed observation is the planner reply the adapter returned (at most `plannerReplyCap`), plus the turn.
+export const receiptVerifyRequestCap = plannerReplyCap + 256 * 1024;
+export const receiptVerifyReplyCap = 1 + 128;
+export const receiptVerifyRefusals = ['artifact_digest_mismatch', 'claimed_planning_reconciliation_required'] as const;
+export const ReceiptVerifyRequest = z.strictObject({
+  turn: ClaimedTurnSchema,
+  envelopeDigest: z.string().regex(/^[0-9a-f]{64}$/u),
+  observation: ClaimedObservation,
+});

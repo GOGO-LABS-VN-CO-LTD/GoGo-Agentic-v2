@@ -1,12 +1,23 @@
+import { once } from 'node:events';
+import { chmod } from 'node:fs/promises';
+import type { Socket } from 'node:net';
+import { createServer } from 'node:tls';
+import type { TLSSocket } from 'node:tls';
 import { z } from 'zod';
-import { canonicalize, sha256 } from '../../../src/contracts/digests.ts';
+import { frame, frameBody, pinnedCa, pinnedPeerUri, readFrame, socketCall, statusCodes, unixPath } from '../../../src/brain/broker-ipc-wire.ts';
+import type { CaPin, TlsCredentials } from '../../../src/brain/broker-ipc-wire.ts';
+import { canonicalDigest, canonicalize, sha256 } from '../../../src/contracts/digests.ts';
+import { DomainDenial } from '../../../src/contracts/scope.ts';
 import type { Scope } from '../../../src/contracts/scope.ts';
 import { openPlannerVerifierCredentials } from '../../../src/entry/production-planning.ts';
 import { openRouterFamily } from '../../../src/planning/benchmark-corpus.ts';
 import type { ConnectionPool } from '../../../src/persistence/postgres.ts';
-import { ClaimedReconcilePoll, ClaimedReconciler, pollClaimedReconciliation } from '../../../src/persistence/telegram-planning-trusted.ts';
-import type { ClaimedHoldAlertSink, ClaimedPollEvent, ProviderCorrelationReadback, ProviderRequestReadback }
+import { ClaimedReceiptVerifier, ClaimedReconcilePoll, ClaimedReconciler, pollClaimedReconciliation }
   from '../../../src/persistence/telegram-planning-trusted.ts';
+import type { ClaimedHoldAlertSink, ClaimedPollEvent, ClaimedReceiptVerification, ProviderCorrelationReadback, ProviderRequestReadback }
+  from '../../../src/persistence/telegram-planning-trusted.ts';
+import { plannerVerifierSocketPath, ReceiptVerifyRequest, receiptVerifyOpcode, receiptVerifyRefusals, receiptVerifyRequestCap }
+  from '../../../src/reasoning/planner-ipc-wire.ts';
 import { providerReceipt } from '../../../src/reasoning/api-turn.ts';
 
 // The receipt verifier and reconciler (tgp1b-3c-review Q3, Q4, alert poll): a separate process under its own UID and DB
@@ -134,17 +145,106 @@ export function openRouterCorrelationReadback({ managementKey, readKey, plannerK
   };
 }
 
+// I6d slice 2 (tgp1b-i6d-design.md row 2): the worker's `claimedSteps.receipts` endpoint, in this process. mTLS on its
+// own Unix socket; only the commissioned worker URI under the pinned CA is served (the adapter's or any other identity
+// is dropped before a byte is read). One bounded request per connection; the readback and the record run to the end
+// even when the worker hangs up, and the reply is a status byte plus, for a refusal, one code from the closed set.
+// Identical concurrent requests (same turn, envelope, observation) share one verification: one readback, one record.
+// `ClaimedReceiptVerifier` itself compares the bound generation, the terminal receipt, the served model and the billed
+// amount; the database binds the envelope digest to the stored observation and the settlement to the stored reservation.
+export type ReceiptVerifierPin = CaPin & TlsCredentials & Readonly<{ workerUri: string; path?: string }>;
+const refusals = new Set<string>(receiptVerifyRefusals);
+
+export async function listenReceiptVerifier(pin: ReceiptVerifierPin, verifier: ClaimedReceiptVerification) {
+  const path = unixPath(pin.path ?? plannerVerifierSocketPath);
+  let ready = false;
+  const connections = new Set<Socket>();
+  const inFlight = new Map<string, Promise<void>>();
+  const server = createServer({
+    ca: pinnedCa(pin), cert: pin.cert, key: pin.key, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', requestCert: true,
+    rejectUnauthorized: true, handshakeTimeout: 5_000,
+  }, socket => {
+    if (!ready || pinnedPeerUri(socket, 'client') !== pin.workerUri) {
+      socket.destroy();
+      return;
+    }
+    void serve(socket).catch(() => socket.destroy());
+  });
+  server.maxConnections = 16;
+  server.on('connection', (socket: Socket) => {
+    connections.add(socket);
+    socket.once('close', () => connections.delete(socket));
+  });
+
+  function verifyOnce(request: z.infer<typeof ReceiptVerifyRequest>) {
+    const key = canonicalDigest(['tgp-receipt-verify-v1', request.turn.turnId, request.envelopeDigest, request.observation]);
+    const running = inFlight.get(key);
+    if (running) return running;
+    const started = Promise.resolve().then(() => verifier.verify(request.turn, request.envelopeDigest, request.observation))
+      .finally(() => inFlight.delete(key));
+    inFlight.set(key, started);
+    return started;
+  }
+
+  async function serve(socket: TLSSocket) {
+    const call = socketCall(socket);
+    const timer = setTimeout(call.stop, 5_000);
+    timer.unref();
+    const request = await readFrame(socket, call, 2, receiptVerifyRequestCap).finally(() => clearTimeout(timer));
+    let reply: Buffer;
+    try {
+      if (request[0] !== receiptVerifyOpcode) throw new DomainDenial('claimed_planning_reconciliation_required');
+      const parsed = ReceiptVerifyRequest.safeParse(JSON.parse(request.subarray(1).toString('utf8')));
+      if (!parsed.success) throw new DomainDenial('claimed_planning_reconciliation_required');
+      await verifyOnce(parsed.data);
+      reply = frame(1);
+      frameBody(reply)[0] = statusCodes.indexOf('ok');
+    } catch (error) {
+      const code = error instanceof DomainDenial && refusals.has(error.message) ? error.message : undefined;
+      reply = frame(1 + (code ? Buffer.byteLength(code) : 0));
+      frameBody(reply)[0] = statusCodes.indexOf(code ? 'denied' : 'unavailable');
+      if (code) frameBody(reply).write(code, 1, 'utf8');
+    } finally {
+      request.fill(0);
+    }
+    if (socket.destroyed) return;
+    socket.end(reply);
+  }
+
+  try {
+    server.listen({ path });
+    await once(server, 'listening');
+    await chmod(path, 0o660);
+    ready = true;
+  } catch (error) {
+    if (server.listening) server.close();
+    throw error;
+  }
+  return {
+    close: () => new Promise<void>((resolve, reject) => {
+      ready = false;
+      for (const socket of connections) socket.destroy();
+      server.close(error => error ? reject(error) : resolve());
+    }),
+  };
+}
+
 // The production reconciler: credentials from the custody-checked planning configuration, the verifier's own pool
 // (login of v2_planner_verifier), the commissioned scopes and the Owner's alert recipient. A missing recipient or
 // scope list refuses to start rather than polling silently.
+// I6d slice 2: the receipt endpoint (`receiptPin`) is served beside the poll, on the same generation readback, and closes
+// when the poll ends.
 export async function startPlannerVerifier(input: Readonly<{ pool: ConnectionPool; environmentId: string; scopes: readonly Scope[];
   providers: unknown; forbiddenKeyPaths: readonly string[]; sink?: ClaimedHoldAlertSink; intervalMs: number; signal: AbortSignal;
-  report: (event: ClaimedPollEvent) => void; fetcher?: Fetch }>) {
+  report: (event: ClaimedPollEvent) => void; fetcher?: Fetch; receiptPin: ReceiptVerifierPin }>) {
   if (!input.sink) throw new Error('telegram_planner_alert_recipient_required');
   const { managementKey, readKey, plannerKeyHash } = await openPlannerVerifierCredentials(input.providers, input.forbiddenKeyPaths);
   const generation = openRouterGenerationReadback(readKey, input.fetcher);
   const correlation = openRouterCorrelationReadback({ managementKey, readKey, plannerKeyHash, ...(input.fetcher ? { fetcher: input.fetcher } : {}) });
   const poll = new ClaimedReconcilePoll(new ClaimedReconciler(input.pool, input.environmentId), input.scopes, input.sink,
     { correlation, generation }, input.report);
-  return pollClaimedReconciliation(poll, input.intervalMs, input.signal, input.report);
+  const receipts = await listenReceiptVerifier(input.receiptPin, new ClaimedReceiptVerifier(input.pool, input.environmentId, generation));
+  try {
+    return await pollClaimedReconciliation(poll, input.intervalMs, input.signal, input.report);
+  } finally { await receipts.close(); }
 }

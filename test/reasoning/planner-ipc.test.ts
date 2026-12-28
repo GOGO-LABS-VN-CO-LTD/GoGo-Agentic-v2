@@ -349,7 +349,7 @@ void test('#574 reconciler poll: each hold alert reaches the sink once, a failed
   assert.deepEqual(sent, ['tgp-turn-2', 'tgp-turn-4', 'tgp-turn-1', 'tgp-turn-2']);
   assert.throws(() => new ClaimedReconcilePoll(reconciler, [], sink, readbacks, () => undefined), /claimed_reconciler_scopes_required/u);
   await assert.rejects(startPlannerVerifier({ pool: recordingPool().pool, environmentId, scopes: [gogo], providers: {}, forbiddenKeyPaths: [],
-    intervalMs: 1_000, signal: AbortSignal.timeout(1_000), report: () => undefined }), /telegram_planner_alert_recipient_required/u);
+    intervalMs: 1_000, signal: AbortSignal.timeout(1_000), report: () => undefined, receiptPin: {} as never }), /telegram_planner_alert_recipient_required/u);
   assert.deepEqual([usdDecimal(0.0123), usdDecimal(5), usdDecimal(100), usdDecimal(0), usdDecimal(1e-7)], ['0.0123', '5', '100', '0', '0.0000001']);
 });
 

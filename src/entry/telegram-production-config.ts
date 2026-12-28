@@ -29,6 +29,11 @@ const absolute = z.string().refine(path => isAbsolute(path) && resolve(path) ===
 const sqlName = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/u);
 // I6d slice 1: a private key the commissioned worker must never read, held by its own service UID.
 const keyHolder = z.strictObject({ file: absolute, uid: z.int().min(1).max(2_147_483_647) });
+// I6d slice 2: one worker-side IPC client pin (provider adapter or receipt verifier): the pinned CA by fingerprint, this
+// worker's client certificate and key, the peer's single URI identity and its Unix socket. The files are custody files.
+const ipcPeerUri = z.string().max(512).regex(/^[a-zA-Z][a-zA-Z0-9+.-]*:[a-zA-Z0-9:/@._%+~-]+$/u);
+const ipcClientPin = z.strictObject({ caFile: absolute, caFingerprint: digest, certFile: absolute, keyFile: absolute,
+  peerUri: ipcPeerUri, socket: absolute });
 const hostPort = z.string().regex(/^(?:127\.0\.0\.1|\[::1\]|localhost|[a-z0-9.-]{1,253}):[1-9][0-9]{0,4}$/u);
 
 // Names owned by the G5 pilot host. The production profile runs beside it and shares none of them.
@@ -70,6 +75,8 @@ export const TelegramProductionConfigSchema = z.strictObject({
   // UID). Neither lives under this profile's custody root; the doctor requires both before the workers start and proves
   // the worker cannot read them (metadata and access checks only, never the bytes).
   keyCustody: z.strictObject({ githubApp: keyHolder, issuer: keyHolder }).optional(),
+  // I6d slice 2: the worker's pins to the provider adapter (`plannerDispatch`) and the receipt verifier (`receipts`).
+  claimedIpc: z.strictObject({ planner: ipcClientPin, verifier: ipcClientPin }).optional(),
 }).superRefine((config, issue) => {
   if (config.database.login === g5PilotReserved.appLogin) issue.addIssue({ code: 'custom', message: 'telegram_production_isolation' });
   if (g5PilotReserved.namespaces.includes(config.temporal.namespace)) {
@@ -92,9 +99,13 @@ export const TelegramProductionConfigSchema = z.strictObject({
   }
 });
 
-// Each provider purpose's key file: under the custody root like every other custody path.
-export function telegramProductionProviderKeys(config: { planning?: { planner: { keyFile: string } } | undefined }) {
-  return config.planning ? [config.planning.planner.keyFile] : [];
+// Each provider purpose's key file, and (I6d slice 2) each IPC client pin's files: under the custody root like every
+// other custody path.
+type PinFiles = { caFile: string; certFile: string; keyFile: string };
+export function telegramProductionProviderKeys(config: { planning?: { planner: { keyFile: string } } | undefined;
+  claimedIpc?: { planner: PinFiles; verifier: PinFiles } | undefined }) {
+  const pins = config.claimedIpc ? [config.claimedIpc.planner, config.claimedIpc.verifier] : [];
+  return [...config.planning ? [config.planning.planner.keyFile] : [], ...pins.flatMap(pin => [pin.caFile, pin.certFile, pin.keyFile])];
 }
 
 export function within(root: string, path: string) {

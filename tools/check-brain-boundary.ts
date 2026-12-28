@@ -43,6 +43,8 @@ const brokerModules = new Map<string, ReadonlySet<string>>([
   ['src/brain/ingress-ipc-client.ts', new Set(['node:tls'])],
   // tgp1b-adapter.md: the worker's one client of the planner provider adapter (the adapter itself lives outside src/).
   ['src/reasoning/planner-ipc-client.ts', new Set(['node:tls'])],
+  // I6d slice 2: the worker's one client of the receipt verifier (the verifier lives outside src/).
+  ['src/reasoning/receipt-verify-client.ts', new Set(['node:tls'])],
   // tgp1b-i6c-design.md §1: the worker's one client of the critique attester (the attester lives outside src/).
   ['src/reasoning/critique-attester-client.ts', new Set(['node:tls'])],
   // Owner 2026-12-26: the worker's one client of the GitHub snapshot reader (the reader lives outside src/).

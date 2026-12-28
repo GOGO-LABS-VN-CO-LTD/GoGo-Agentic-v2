@@ -50,9 +50,9 @@ export function requireTelegramClaimedBundle(reasoning: unknown) {
 
 // F-04: the managed loader's own refusals are public codes (no path or text); anything else stays unavailable.
 const loaderCodes = new Set<string>(['telegram_production_config_required', 'telegram_production_installation_untrusted',
-  'telegram_production_config', 'telegram_production_isolation', 'telegram_production_claimed_bundle']);
+  'telegram_production_config', 'telegram_production_isolation', 'telegram_production_claimed_bundle', 'telegram_production_claimed_ipc']);
 export const telegramProductionLoaderRefusal = (error: unknown) => error instanceof Error
-  && (loaderCodes.has(error.message) || /^telegram_production_port_required:[a-z]+$/u.test(error.message)) ? error.message : undefined;
+  && (loaderCodes.has(error.message) || /^telegram_production_port_required:[a-zA-Z]+$/u.test(error.message)) ? error.message : undefined;
 
 export async function installTelegramProduction(load: TelegramProductionLoad) {
   let deployment: unknown;

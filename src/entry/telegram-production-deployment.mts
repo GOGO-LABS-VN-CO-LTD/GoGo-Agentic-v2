@@ -1,3 +1,4 @@
+import { telegramPlannerDispatchAdapter, telegramReceiptsAdapter } from './telegram-production-claimed-ports.ts';
 import { loadManagedTelegramProduction } from './telegram-production-managed.ts';
 import type { TelegramProductionAdapters } from './telegram-production-managed.ts';
 import type { TelegramProductionDeployment } from './telegram-production-config.ts';
@@ -7,7 +8,9 @@ import type { TelegramProductionDeployment } from './telegram-production-config.
 // from the commissioned adapters, then validates it. The adapters are the concrete ports of slices 2-5 and none is
 // registered yet, so this release refuses with `telegram_production_port_required:<port>` before any poll or spend.
 // Whatever it returns, the installation and the doctor still apply their own checks.
-export const telegramProductionAdapters: TelegramProductionAdapters = Object.freeze({});
+// I6d slice 2: the provider adapter and receipt verifier clients, from the config's `claimedIpc` pins.
+export const telegramProductionAdapters: TelegramProductionAdapters = Object.freeze({
+  plannerDispatch: telegramPlannerDispatchAdapter, receipts: telegramReceiptsAdapter });
 
 export default function load(): Promise<TelegramProductionDeployment> {
   return loadManagedTelegramProduction({ configFile: new URL('./telegram-production.config.json', import.meta.url),

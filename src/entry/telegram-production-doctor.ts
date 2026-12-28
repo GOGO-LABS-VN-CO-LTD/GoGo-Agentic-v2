@@ -25,6 +25,7 @@ import { planningWorkerPrivileges, planningWorkerPurposes } from '../planning/te
 import { productionCriticRoute, productionPlannerRoute, productionPlanningProviderCodes, requireProductionPlanningProviders } from './production-planning.ts';
 import type { KeyCustodyProbe, TelegramProductionConfig, TelegramProductionDeployment, TelegramProductionHost } from './telegram-production-config.ts';
 import { requireTelegramClaimedBundle } from './telegram-production-installation.ts';
+import { readClaimedIpcPin } from './telegram-production-claimed-ports.ts';
 
 // Each refusal names the check that failed and nothing else: no DSN, token, path or Bot API text.
 export const telegramProductionDoctorCodes = Object.freeze([
@@ -35,7 +36,7 @@ export const telegramProductionDoctorCodes = Object.freeze([
   'telegram_production_temporal', 'telegram_production_owner', 'telegram_production_worker_identity',
   'telegram_production_planning_authority', 'telegram_production_brain_unbound', ...productionPlanningProviderCodes,
   'telegram_production_worker_membership', 'telegram_production_planning_manifest',
-  'telegram_production_claimed_bundle', 'telegram_production_key_custody', 'telegram_production_grants',
+  'telegram_production_claimed_bundle', 'telegram_production_key_custody', 'telegram_production_grants', 'telegram_production_claimed_ipc',
 ] as const);
 
 const isolation = new Set(['telegram_production_isolation']);
@@ -246,6 +247,9 @@ export async function doctorTelegramProduction(host: TelegramProductionDoctorHos
     // I6d slice 1: the claimed bundle the installation required, and the private keys the worker must not read.
     await check(() => Promise.resolve().then(() => requireTelegramClaimedBundle(deployment.reasoning)), 'telegram_production_claimed_bundle');
     if (!await keyCustodyHeld(config, host.keyCustody).catch(() => false)) refuse('telegram_production_key_custody');
+    // I6d slice 2: both worker IPC client pins (provider adapter, receipt verifier) proven from custody before polling.
+    await check(async () => { await readClaimedIpcPin(config, 'planner'); await readClaimedIpcPin(config, 'verifier'); },
+      'telegram_production_claimed_ipc');
     const workers = new PrincipalBroker(pool, journal, policyDeployment, control.verifyWorker);
     const worker = await check(async () => {
       const resolved = await workers.resolve(control.workerCredential, config.scope);

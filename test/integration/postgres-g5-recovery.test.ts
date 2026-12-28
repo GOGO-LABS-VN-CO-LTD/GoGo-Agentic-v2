@@ -27,9 +27,11 @@ void test('PostgreSQL G5 recovery', async t => {
       const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
       await g5PilotAdmissionCase(child, 'same-deployment-reissue');
     });
-  await t.test('#544 G5 resumes a pre-#503 denial with Owner proof', { skip: !optedIn, timeout: 480_000 }, async child => {
+  await t.test('#544 G5 resumes a pre-#503 denial with Owner proof', { skip: !optedIn, timeout: 960_000 }, async child => {
     const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
-    await g5PilotAdmissionCase(child, 'd1-legacy');
+    await child.test('first resume from zero absence', t => g5PilotAdmissionCase(t, 'd1-legacy'));
+    // #587: the same zero-absence path on the CP2 tuple after all three grants expired and were renewed.
+    await child.test('#587 CP2 tuple after three renewals', t => g5PilotAdmissionCase(t, 'd1-legacy-renewed'));
   });
   await t.test('#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
     { skip: !optedIn, timeout: 240_000 }, async child => {

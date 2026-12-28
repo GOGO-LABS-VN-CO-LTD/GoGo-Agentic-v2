@@ -237,7 +237,8 @@ export async function claimSuccessorRace(admin: ConnectionPool, scope: string, r
   try {
     await withConnection(admin, client => transaction(client, async sql => {
       await sql.query('SELECT 1 FROM v2.scheduler_turns WHERE scope_id=$1 FOR UPDATE', [scope]);
-      contenders.push(resume('resume-a'), resume('resume-b'));
+      // #587: two concurrent resumes of the same tuple, so the same command ID.
+      contenders.push(resume('resume-a'), resume('resume-a'));
       for (const contender of contenders) void contender.catch(() => undefined);
       await blockedSessions(sql, 2, 12_000);
     }));
@@ -246,6 +247,7 @@ export async function claimSuccessorRace(admin: ConnectionPool, scope: string, r
   }
   const [winner, retry] = await Promise.all(contenders);
   assert.deepEqual(retry, winner);
+  await assert.rejects(resume('resume-b'), /command_id_conflict/u);
   return winner;
 }
 

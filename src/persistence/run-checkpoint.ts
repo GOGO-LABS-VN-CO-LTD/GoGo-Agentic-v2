@@ -443,8 +443,17 @@ export async function commitRunCheckpoint(broker: Pick<ConnectionBroker, 'run'>,
 const resumeSources = ['goal_heads', 'plan_versions', 'approvals', 'scheduler_claims',
   'request_bindings', 'request_revisions'] as const;
 
+// Called only when the Goal head is the single ref whose full digest moved. It returns true only after proving the
+// current head is the checkpointed head advanced by run renewals alone (#587); every other ref stays full-digest.
+export type GoalHeadContinuity = (current: Record<string, unknown>, original: string,
+  checkpoint: { environmentId: string; logicalRunId: string; requestRevision: number }) => Promise<boolean>;
+
+export function goalHeadDigest(row: Record<string, unknown>) {
+  return canonicalDigest(checkpointRow('goal_heads', row));
+}
+
 export async function checkClaimCheckpoint(sql: Sql, path: TaskPath, checkpointDigest: string,
-  predecessor: { requestId: string; planDigest: string; approvalId: string }) {
+  predecessor: { requestId: string; planDigest: string; approvalId: string }, continuity?: GoalHeadContinuity) {
   const goalPath = { scope: path.scope, goalId: path.goalId };
   const keys = [...goalKey(path)];
   await sql.query("SELECT set_config('v2.checkpoint_goal',$1,true)", [path.goalId]);
@@ -479,14 +488,26 @@ export async function checkClaimCheckpoint(sql: Sql, path: TaskPath, checkpointD
     && (ref.source !== 'approvals' || ref.key[0] === predecessor.approvalId)
     && (ref.source !== 'scheduler_claims' || ref.key[0] === predecessor.requestId));
   if (rows.length !== relevant.length || Math.max(1, rows.filter(row => row.source === 'request_revisions').length) !== manifest.requestRevision) return null;
-  const verified = rows.map(raw => {
+  const verified: string[] = [];
+  let head: Record<string, unknown> | undefined;
+  for (const raw of rows) {
     const source = reference.shape.source.parse(raw.source);
     const value = checkpointRow(source, raw.row);
     const key = sources[source].map(column => String(keyPart.parse(value[column])));
-    return canonicalDigest({ scope: path.scope, version: 1, source, key, digest: canonicalDigest(value),
-      provenance: canonicalDigest({ environmentId, goalPath, source, key }) });
-  });
-  if (new Set(verified).size !== rows.length || relevant.some(ref => !verified.includes(canonicalDigest(ref)))) return null;
+    if (source === 'goal_heads') head = value;
+    verified.push(canonicalDigest({ scope: path.scope, version: 1, source, key, digest: canonicalDigest(value),
+      provenance: canonicalDigest({ environmentId, goalPath, source, key }) }));
+  }
+  if (new Set(verified).size !== rows.length) return null;
+  const unmatched = relevant.filter(ref => !verified.includes(canonicalDigest(ref)));
+  if (unmatched.length) {
+    const [original] = unmatched;
+    const provenance = canonicalDigest({ environmentId, goalPath, source: 'goal_heads', key: [path.goalId] });
+    if (unmatched.length !== 1 || original?.source !== 'goal_heads' || !head || !continuity
+        || original.key.length !== 1 || original.key[0] !== path.goalId || original.provenance !== provenance
+        || !await continuity(head, original.digest, { environmentId, logicalRunId: manifest.logicalRunId,
+          requestRevision: manifest.requestRevision })) return null;
+  }
   return { logicalRunId: manifest.logicalRunId, requestRevision: manifest.requestRevision,
     reconcileRequired: manifest.refs.some(ref => executionSources.some(source => source === ref.source)) };
 }

@@ -35,10 +35,11 @@ import type { PrincipalBroker } from '../src/persistence/principal-broker.ts';
 import { ConnectionBroker, scopeKey, transaction, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import { readLegacyProofBytes } from '../src/execution/internal/legacy-publish-absence.ts';
-import { checkClaimCheckpoint, commitRunCheckpoint, readRunCheckpoint } from '../src/persistence/run-checkpoint.ts';
+import { commitRunCheckpoint, readRunCheckpoint } from '../src/persistence/run-checkpoint.ts';
 import { g5EffectiveBase, requireReplanReconciliation } from '../src/persistence/replan.ts';
 import { gogoGoal, OwnerReview } from '../src/planning/review-ingress.ts';
 import { completedTasks, isDispatchableGoalHead, readClaimSuccession, readSchedulerClaim, ResumeClaimSchema, Scheduler } from '../src/scheduler/claim.ts';
+import type { ResumeClassification } from '../src/scheduler/claim.ts';
 import { describePreplanExecution, GoalIngress, pilotPlanningFence, pilotReplanFence } from '../src/temporal/ingress.ts';
 import { opaqueWorkflowId, workflowQueues } from '../src/temporal/wire.ts';
 import { GoalOrder } from '../src/temporal/store.ts';
@@ -354,11 +355,11 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
   const replan = verb === 'replan' || verb === 'prepare-replan' || verb === 'replan-owner-evidence';
   const handover = verb === 'handover' || verb === 'status';
   const attemptVerb = ['export', 'attest', 'attest-export', 'attest-import'].includes(verb ?? '') || readback || handover;
-  const workerOnly = attemptVerb || verb === 'await-claim' || verb === 'resume-claim' || (replan && verb !== 'replan-owner-evidence');
+  const workerOnly = attemptVerb || verb === 'await-claim' || verb === 'resume-claim' || verb === 'resume-probe' || (replan && verb !== 'replan-owner-evidence');
   // For resume, this identifies the predecessor. The scheduler picks the successor.
   const claimRequestId = workerOnly && !replan ? id.parse(args[4]) : undefined;
-  // The renewal probe resolves and checks both principals in read-only snapshots, without lock_open_gate.
-  const readOnly = verb === 'renew-probe' ? { readOnly: true } as const : undefined;
+  // The renewal and resume probes resolve and check their principals in read-only snapshots, without lock_open_gate.
+  const readOnly = verb === 'renew-probe' || verb === 'resume-probe' ? { readOnly: true } as const : undefined;
   const owner = workerOnly ? undefined : await host.resolve('owner', readOnly);
   const finalize = verb === 'finalize' || verb === 'abandon';
   const quarantineVerb = verb === 'quarantines' || verb === 'quarantine-reject' || verb === 'quarantine-adopt';
@@ -1449,8 +1450,8 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
             const legacyProof = ownerProof ? {
               bytes: await permitted('publish_absence_unproven', () => Promise.resolve(readLegacyProofBytes(ownerProof))),
               checkpointDigest: request.checkpointDigest, generation: request.expectedGeneration,
-              verifyCheckpoint: () => db.run(context, dispatchRead, async sql =>
-                !!await checkClaimCheckpoint(sql, taskPath, request.checkpointDigest, claim)),
+              // #587 F-01: the same continuity-aware CP2 check as resume, read while the absence writer holds the Goal row lock.
+              verifyCheckpoint: () => scheduler.verifyResumeCheckpoint(context, request),
             } : undefined;
             return dispatchPilot(config, host, [
               'reconcile', path.goalId, request.planDigest, String(request.scopeEpoch), request.predecessorRequestId,
@@ -1484,6 +1485,33 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
         throw error;
       });
       return { ...result, admitted };
+    }
+    if (verb === 'resume-probe') {
+      // Read-only (#587), same arguments as resume-claim: the worker's own claim-successor checks, in READ ONLY snapshots
+      // with no turn or Goal lock, no write, no Temporal and no model start. `drift` exits 1.
+      const context = worker!.context;
+      const readClaim = { ...dispatchRead, readOnly: true } as const;
+      const counter = z.string().regex(/^(0|[1-9][0-9]*)$/u).transform(Number);
+      const tuple = { planDigest: digest.parse(reviewId), scopeEpoch: counter.parse(confirmation),
+        predecessorRequestId: claimRequestId!, checkpointDigest: digest.parse(args[5]), expectedGeneration: counter.parse(args[6]),
+        commandId: id.parse(args[7]) };
+      const print = (task: { planId: string | null; taskId: string | null }, classified: ResumeClassification) => {
+        const record = { probe: 'resume-classification', goalId: goalPath.goalId, ...task, ...tuple, ...classified };
+        return JSON.parse(canonicalize(1, record)) as typeof record;
+      };
+      // Bound to the command's own Goal, as resume-claim is: a missing predecessor, or one of another Goal in the
+      // same scope, is drift on this tuple, never a classification of the other Goal.
+      const predecessor = await db.run(context, readClaim, sql => readSchedulerClaim(sql, path.scope, claimRequestId!));
+      if (!predecessor || !sameGoal(predecessor.claim.path, goalPath)) {
+        const observedAt = await db.run(context, readClaim, async sql =>
+          z.date().parse((await sql.query('SELECT clock_timestamp() AS now')).rows[0]?.now).toISOString());
+        return print({ planId: null, taskId: null }, { status: 'drift', reasons: ['predecessor_claim'], checkpoint: null,
+          renewalSteps: 0, successor: null, renewals: [], observedAt });
+      }
+      const request = ResumeClaimSchema.parse({ path: { ...predecessor.claim.path, scope: goalPath.scope, goalId: goalPath.goalId },
+        ...tuple });
+      const classified = await schedulerFor(request).scheduler.classifyResume(context, request);
+      return print({ planId: request.path.planId, taskId: request.path.taskId }, classified);
     }
     if (verb === 'renew-export') {
       const [, , kind, successorId, commandId, nonce, ttlSeconds] = args;
@@ -1721,6 +1749,10 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
     return { ...claim, admitted: true };
   } catch (error) {
     if (replan && error instanceof DomainDenial) throw new PilotBlocked(error.message, { cause: error });
+    // #587: a resume with another command ID than the committed succession is refused as BLOCKED, like any other gate.
+    if (verb === 'resume-claim' && error instanceof DomainDenial && error.message === 'command_id_conflict') {
+      throw new PilotBlocked(error.message, { cause: error });
+    }
     throw error;
   } finally { await connection.close(); }
 }

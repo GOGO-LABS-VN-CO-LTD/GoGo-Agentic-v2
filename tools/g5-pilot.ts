@@ -71,7 +71,7 @@ const loginNames = {
 } as const;
 const purpose = 'g5-readiness';
 const dispatchLengths = { renew: 4, 'renew-export': 8, 'renew-probe': 3, prepare: 2, review: 3, approve: 7, 'run-card': 4, run: 7, 'await-claim': 6, revoke: 4, export: 6,
-  'resume-checkpoint': 3, 'resume-claim': 9, handover: 7, status: 6,
+  'resume-checkpoint': 3, 'resume-claim': 9, 'resume-probe': 9, handover: 7, status: 6,
   attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'adopt-readback': 6, finalize: 5, abandon: 6, quarantines: 5,
   'quarantine-reject': 8, 'quarantine-adopt': 9, 'cancel-attempt': 6, 'release-stopped-claim': 4, 'close-unadmitted-goal': 4, 'relay-notices': 2,
   'bind-telegram': 5, 'reissue-caller-grants': 4, 'issue-grant': 4, 'record-verification': 4, replan: 4, 'prepare-replan': 4, 'replan-owner-evidence': 4 };
@@ -700,13 +700,14 @@ export function pilotDispatchPools(open: (dsn: string, max: number) => Connectio
   };
 }
 
-function pilotReleaseSha(productionUser: boolean) {
+function pilotReleaseSha(productionUser: boolean, fixtureCheckout = false) {
   return check('transition_release', () => {
     const cwd = fileURLToPath(new URL('..', import.meta.url));
     const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))),
       GIT_OPTIONAL_LOCKS: '0' };
-    // TA mounts the measured checkout read-only under supervisor ownership.
-    const fixtureOptions = !productionUser
+    // TA mounts the measured checkout read-only under supervisor ownership. A fixture run (the test CLI's inventory pin)
+    // may present the runtime account and still read that checkout; the clean-tree check below stays on for it.
+    const fixtureOptions = !productionUser || fixtureCheckout
       ? ['-c', 'safe.directory=' + resolve(cwd)] : [];
     const git = (...parameters: string[]) => execFileSync('/usr/bin/git', [...fixtureOptions, ...parameters], {
       cwd, env, encoding: 'utf8', timeout: 3_000, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
@@ -1075,11 +1076,11 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string,
         const proof = await check('caller_reissue_proof', async () => JSON.parse((await readPilotSecret(args[3]!)).toString()) as unknown);
         return await reissuePilotCallerGrants(config, host, args[2]!, proof);
       }
-      if (command === 'renew-probe') {
+      if (command === 'renew-probe' || command === 'resume-probe') {
         // The probe names the release whose resolver it ran; the record stays canonical (sorted keys).
         const record = await runPilotDispatch(config, host, [command, ...args.slice(2)]);
         return z.record(z.string(), z.json()).parse(JSON.parse(canonicalize(1, { ...record,
-          release: await pilotReleaseSha(productionUser) })));
+          release: await pilotReleaseSha(productionUser, testInventoryPinPath !== undefined) })));
       }
       return await runPilotDispatch(config, host, [command, ...args.slice(2)]);
     }
@@ -1154,7 +1155,8 @@ export async function pilotMain(args: string[], testInventoryPinPath?: string, a
   try {
     const result = await runPilotCli(args, testInventoryPinPath, afterTelegramCommit);
     process.stdout.write(JSON.stringify(result) + '\n');
-    if ('status' in result && result.status === 'denied') process.exitCode = 1;
+    if ('status' in result && (result.status === 'denied'
+      || ('probe' in result && result.probe === 'resume-classification' && result.status === 'drift'))) process.exitCode = 1;
   }
   catch (error) {
     if (testInventoryPinPath && error instanceof PilotBlocked && error.message === 'preplan_close_query') {

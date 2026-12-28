@@ -163,3 +163,66 @@ void test('offline Temporal replay keeps pre-patch Goals off the claimed plannin
     });
   }
 });
+
+// I6c-3 step 3 (#574): a fresh Goal started by the production ingress with `planning: 'claimed'` pins the flag in its
+// snapshot, records the patch marker, projects and commits its create (cursor 1), then schedules the claimed step; the
+// same history without the claimed step does not replay.
+void test('offline Temporal replay schedules the claimed step for a fresh claimed Goal after its create', async () => {
+  const [{ Worker, bundleWorkflowCode, DefaultLogger }, { workflowsPath }] = await Promise.all([
+    import('@temporalio/worker'), import('../../src/temporal/worker.ts'),
+  ]);
+  const workflowBundle = await bundleWorkflowCode({ workflowsPath, logger: new DefaultLogger('ERROR') });
+  const goal = 'a'.repeat(64);
+  const lineage = '50acd9c5-395e-46d0-b82d-f729ca9356eb';
+  const taskQueue = { name: 'claimed-fresh-replay' };
+  const token = '1'.padStart(64, '0');
+  const payloads = (value: unknown) => {
+    const payload = defaultPayloadConverter.toPayload(value);
+    return { payloads: [{ metadata: { encoding: Buffer.from(payload.metadata!.encoding!).toString('base64') },
+      data: Buffer.from(payload.data ?? []).toString('base64') }] };
+  };
+  const history = (next: 'claimedPlanningStep' | 'timer') => {
+    const entries: Record<string, unknown>[] = [{ workflowExecutionStartedEventAttributes: { workflowType: { name: WORKFLOW_TYPE }, taskQueue,
+      originalExecutionRunId: lineage, firstExecutionRunId: lineage, workflowTaskTimeout: '10s',
+      input: payloads({ goal, reasoningQueue: taskQueue.name, planning: 'claimed' }) } }];
+    let completed = 0;
+    let scheduled = 0;
+    let activityId = 0;
+    const task = () => {
+      entries.push({ workflowTaskScheduledEventAttributes: { taskQueue, startToCloseTimeout: '10s' } });
+      const at = entries.length;
+      entries.push({ workflowTaskStartedEventAttributes: { scheduledEventId: String(at) } });
+      entries.push({ workflowTaskCompletedEventAttributes: { scheduledEventId: String(at), startedEventId: String(at + 1) } });
+      completed = entries.length;
+    };
+    const activity = (name: string, result?: unknown) => {
+      entries.push({ activityTaskScheduledEventAttributes: { activityId: String(++activityId), activityType: { name }, taskQueue,
+        workflowTaskCompletedEventId: String(completed), startToCloseTimeout: '10s' } });
+      scheduled = entries.length;
+      if (result === undefined) return;
+      entries.push({ activityTaskStartedEventAttributes: { scheduledEventId: String(scheduled), attempt: 1 } });
+      entries.push({ activityTaskCompletedEventAttributes: { scheduledEventId: String(scheduled), startedEventId: String(scheduled + 1),
+        result: payloads(result) } });
+      task();
+    };
+    task();
+    for (const id of ['v2-goal-history-limits', 'v2-reasoning-trigger', 'v2-workflow-retry-budget', 'v2-goal-recovery-driver',
+      'telegram-claimed-planning-v1']) {
+      entries.push({ markerRecordedEventAttributes: { markerName: 'core_patch', workflowTaskCompletedEventId: String(completed),
+        details: { 'patch-data': payloads({ id, deprecated: false }) } } });
+    }
+    activity('poll', { kind: 'event', sequence: 1, fingerprint: token, control: { kind: 'create' } });
+    activity('commit', { kind: 'ok', cursor: { sequence: 1, token } });
+    activity('poll', { kind: 'idle' });
+    if (next === 'timer') entries.push({ timerStartedEventAttributes: { timerId: '1', startToFireTimeout: '1s', workflowTaskCompletedEventId: String(completed) } });
+    else activity(next);
+    return { events: entries.map((entry, index) => {
+      const field = Object.keys(entry)[0]!;
+      const eventType = field.replace(/EventAttributes$/, '').replace(/[A-Z]/g, letter => '_' + letter.toUpperCase()).toUpperCase();
+      return { eventId: String(index + 1), eventTime: '2026-12-28T00:00:00Z', eventType: 'EVENT_TYPE_' + eventType, ...entry };
+    }) };
+  };
+  await Worker.runReplayHistory({ workflowBundle }, history('claimedPlanningStep'), 'claimed-fresh');
+  await assert.rejects(Worker.runReplayHistory({ workflowBundle }, history('timer'), 'claimed-fresh'),
+    (error: Error) => error.name === 'DeterminismViolationError');
+});

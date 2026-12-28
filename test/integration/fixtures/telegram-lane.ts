@@ -60,15 +60,18 @@ export async function telegramProductionLaneFixture(admin: ConnectionPool, app: 
   const temporal = { down: true };
   const sent: { message_thread_id: number; text: string }[] = [];
   const starts: string[] = [];
+  // The start input of each accepted signalWithStart (the production lane pins `planning: 'claimed'`).
+  const startArgs: unknown[] = [];
   const transport: TelegramBotTransport = request => {
     if (request.method === 'getUpdates') return Promise.resolve({ status: 200, body: { ok: true, result: pending } });
     sent.push(request.body as { message_thread_id: number; text: string });
     return Promise.resolve({ status: 200, body: { ok: true, result: { message_id: 900 + sent.length } } });
   };
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<unknown>) => work() },
-    workflow: { signalWithStart: (_type: unknown, options: { workflowId: string }) => {
+    workflow: { signalWithStart: (_type: unknown, options: { workflowId: string; args: unknown[] }) => {
       if (temporal.down) return Promise.reject(new Error('fixture_temporal_unavailable'));
       starts.push(options.workflowId);
+      startArgs.push(...options.args);
       return Promise.resolve();
     } } } as unknown as Client;
   // No provisioned status grant: goal-status is denied for every Goal on this lane.
@@ -89,5 +92,5 @@ export async function telegramProductionLaneFixture(admin: ConnectionPool, app: 
       (SELECT count(*)::int FROM v2.telegram_bindings WHERE binding_id ~ '^g5-telegram-intake-goal-') AS bindings,
       (SELECT json_agg(h.goal_id ORDER BY h.goal_id) FROM v2.goal_heads h
         WHERE h.goal_id LIKE 'tg-%' AND h.workflow_wake_sequence < h.sequence) AS behind`)).rows[0]));
-  return { config, route, run, relay: () => lane.relay(), temporal, sent, starts, goal, workflow, state, intakeCommission };
+  return { config, route, run, relay: () => lane.relay(), temporal, sent, starts, startArgs, goal, workflow, state, intakeCommission };
 }

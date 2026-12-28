@@ -435,7 +435,8 @@ void test('Workflow behavior on the pinned Temporal server', {
       const activities = {
         ...recoveryReceipts, ...unusedReconciliation, ...unusedRecovery,
         poll: ({ cursor }) => {
-          const control = controls[cursor.sequence - 1];
+          // A fresh Goal first projects its create at sequence 1.
+          const control = cursor.sequence === 0 ? { kind: 'create' } as const : controls[cursor.sequence - 1];
           return Promise.resolve(control
             ? { kind: 'event', sequence: cursor.sequence + 1, fingerprint: claimedToken(cursor.sequence + 1), control }
             : { kind: 'idle' });
@@ -454,9 +455,12 @@ void test('Workflow behavior on the pinned Temporal server', {
         interceptors: { workflowModules: [fileURLToPath(new URL('./force-rollover.ts', import.meta.url))] }, activities });
       return { asks, create };
     };
-    const claimedStart = (id: string) => client.workflow.start(TEST_GOAL_WORKFLOW_TYPE, { workflowId: id, taskQueue: id, args: [{
+    // `fresh`: started as the production ingress starts it (`planning` on the start input, no snapshot); otherwise a
+    // continuation already at the create's cursor.
+    const claimedStart = (id: string, fresh = false) => client.workflow.start(TEST_GOAL_WORKFLOW_TYPE, { workflowId: id, taskQueue: id, args: [{
       goal: base.goal, reasoningQueue: id, testTiming: { ...fastControlRetry, pollMs: fastPollMs },
-      continuation: { ...base, reasoningQueue: id, planning: 'claimed', cursor: claimedCreate, wake: 1 } satisfies Snapshot,
+      ...(fresh ? { planning: 'claimed' as const }
+        : { continuation: { ...base, reasoningQueue: id, planning: 'claimed', cursor: claimedCreate, wake: 1 } satisfies Snapshot }),
     }] });
     const settle = (signal: AbortSignal) => delay(4 * fastPollMs, undefined, { signal });
 
@@ -484,9 +488,13 @@ void test('Workflow behavior on the pinned Temporal server', {
         let run: Awaited<ReturnType<typeof claimedStart>> | undefined;
         try {
           await (await create()).runUntil(async () => {
-            run = await claimedStart(id);
+            // The handoff case starts fresh: the create is projected and committed first, and the steps pin its cursor.
+            run = await claimedStart(id, stage === 'handoff');
             const snapshot = await waitFor(run, signal, s => s.claimedPlanning?.park !== null && s.claimedPlanning?.park !== undefined);
             assert.deepEqual(snapshot.claimedPlanning?.park, parked);
+            assert.equal(snapshot.planning, 'claimed');
+            assert.deepEqual(snapshot.claimedPlanning?.create,
+              stage === 'handoff' ? { sequence: 1, token: claimedToken(1) } : claimedCreate);
             assert.deepEqual(asks, expected);
             // Duplicate wakes: nothing is asked again.
             await run.signal(WAKE_SIGNAL, 2);

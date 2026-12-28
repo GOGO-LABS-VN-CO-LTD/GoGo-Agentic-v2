@@ -207,8 +207,10 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
       is_topic_message: true } } };
   const ownerCommands = await lane.run([telegramText(11, '/goal-retry@ProjectBot n1 -- thử lại', 601),
     telegramText(12, `/goal-resolution@ProjectBot n1 F-01 fix ${'a'.repeat(64)} -- sửa`, 601), telegramText(13, '/goal-resume@ProjectBot', 601), tap]);
-  assert.equal(ownerCommands.dispositions.length, 4, JSON.stringify(ownerCommands.dispositions));
-  assert.ok(ownerCommands.dispositions.every(item => !('eventId' in item) || item.eventId === null), JSON.stringify(ownerCommands.dispositions));
+  // Unbound commands are rejected by the replay's command list (goal-resume is not in the catalog at all); a callback is
+  // rejected by the lane before any dispatch.
+  assert.deepEqual(ownerCommands.dispositions.map(({ updateId, disposition, eventId }) => [updateId, disposition, eventId]),
+    [[11, 'rejected', null], [12, 'rejected', null], [13, 'rejected', null], [14, 'rejected', null]]);
   assert.deepEqual([await goalHead(), await effects(), await handoffRows()], [parkedHead, afterBlock, sealedRow]);
   assert.deepEqual(await claimedPublishStep(step({ commands: noSubmit }), attempt.create, sealed),
     { kind: 'parked', stage: 'publish', code: 'critique_unattested' });

@@ -15,7 +15,7 @@ export const v2UnitShards = [
     script: 'test:v2:a',
     title: 'V2 unit A',
     conditionalCases: [],
-    minimum: 1333,
+    minimum: 1334,
     skipped: 53,
     gate: 'Run V2 unit A',
   },
@@ -187,7 +187,7 @@ export const integrationShards = [
     gate: temporalGate,
     script: 'test:temporal-workflow:it',
     title: 'Workflow behavior on the pinned Temporal server',
-    minimum: 15,
+    minimum: 20,
   },
   {
     // R03 2b (F-04): Brain reauthorization through the reasoning Activity on the pinned server.

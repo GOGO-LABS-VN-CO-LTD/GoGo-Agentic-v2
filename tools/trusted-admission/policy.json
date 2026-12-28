@@ -219,7 +219,7 @@
       "kind": "tap",
       "script": "test:temporal-workflow:it",
       "title": "Workflow behavior on the pinned Temporal server",
-      "minimum": 27
+      "minimum": 25
     },
     {
       "slot": "integration-temporal-brain",

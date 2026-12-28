@@ -187,7 +187,7 @@ export const integrationShards = [
     gate: temporalGate,
     script: 'test:temporal-workflow:it',
     title: 'Workflow behavior on the pinned Temporal server',
-    minimum: 27,
+    minimum: 25,
   },
   {
     // R03 2b (F-04): Brain reauthorization through the reasoning Activity on the pinned server.

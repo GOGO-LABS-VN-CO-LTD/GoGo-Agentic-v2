@@ -163,7 +163,7 @@ async function synthesize(ports: ClaimedStepPorts, create: PlanningClaimInput, s
 
 // The candidate, its critique authority and the ordered critique requests, rebuilt from durable facts only.
 export function rebuildClaimedAttempt(ports: ClaimedStepPorts, create: PlanningClaimInput, stop?: AbortSignal) {
-  return refused(() => rebuild(ports, create, signalOr(stop)), stepPark);
+  return rebuild(ports, create, signalOr(stop));
 }
 async function rebuild(ports: ClaimedStepPorts, create: PlanningClaimInput, signal: AbortSignal) {
   const claim = await claimed(ports, create);

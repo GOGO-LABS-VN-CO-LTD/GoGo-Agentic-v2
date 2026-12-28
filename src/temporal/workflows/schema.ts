@@ -3,7 +3,7 @@ import { ApplicationFailure, patched } from '@temporalio/workflow';
 import { GoalStateSchema } from '../../contracts/domain.ts';
 import { digest, id, revision } from '../../contracts/scope.ts';
 import { blockReasons } from './protocol.ts';
-import type { ClaimedCritiqueReply, ClaimedPark, ClaimedPlanning, ClaimedReadbackAsk, ClaimedReadbackReply, ClaimedSealed, ClaimedStepAsk,
+import type { ClaimedCritiqueReply, ClaimedPark, ClaimedPlanning, ClaimedReadbackAsk, ClaimedReadbackReply, ClaimedSealed, ClaimedStepAsk, ClaimedSynthesisRef,
   ClaimedStepReply } from './claimed-planning.ts';
 import type { ClaimedActivities, ControlActivities, GoalRef, Incident, Operation, ReasoningActivities, Recovery, RecoveryActivities, Snapshot } from './protocol.ts';
 
@@ -132,15 +132,22 @@ export const claimedSealedSchema = z.strictObject({
 // I6c-3 step 3: the attempt's step state (claimed-planning.ts ClaimedPlanning), and the claimed step activity's ask and
 // reply. Older snapshots carry `{ attemptId, park }` only.
 const claimedPublicationFields = { commandId: id, eventId: id, receiptDigest: digest };
+// I6c-3 step 4: the uncertain synthesis invocation's identity, the lease check and the step's retry budget.
+export const claimedSynthesisRefSchema = z.strictObject({ attemptId: id, planId: id, grantId: id, grantSetDigest: digest, turnId: id,
+  invocationId: id }) satisfies z.ZodType<ClaimedSynthesisRef>;
+const claimedRetrySchema = z.strictObject({ ask: z.string().min(1).max(1024), failures: z.int().min(1).max(4),
+  eligibleAt: z.int().nonnegative(), exhausted: z.literal(true).exactOptional() });
 export const claimedPlanningSchema = z.strictObject({ attemptId: id.nullable(), park: claimedParkSchema.nullable(),
   create: cursorSchema.exactOptional(), sealed: claimedSealedSchema.exactOptional(), reviewed: z.literal(true).exactOptional(),
   published: z.strictObject(claimedPublicationFields).exactOptional(), ended: z.strictObject({ code: claimedCode }).exactOptional(),
+  synthesis: claimedSynthesisRefSchema.exactOptional(), checkAt: z.int().nonnegative().exactOptional(), retry: claimedRetrySchema.exactOptional(),
 }) satisfies z.ZodType<ClaimedPlanning>;
 const claimedCreate = cursorSchema.refine(cursor => cursor.token !== null, 'claimed_create_token_required');
 export const claimedStepAskSchema = z.union([
   z.strictObject({ kind: z.enum(['synthesize', 'seal']), create: claimedCreate }),
   z.strictObject({ kind: z.enum(['critique', 'publish']), create: claimedCreate, sealed: claimedSealedSchema }),
   z.strictObject({ kind: z.literal('readback'), create: claimedCreate, sealed: claimedSealedSchema, ask: claimedReadbackAskSchema }),
+  z.strictObject({ kind: z.literal('synthesis_readback'), create: claimedCreate, synthesis: claimedSynthesisRefSchema }),
 ]) satisfies z.ZodType<ClaimedStepAsk>;
 export const claimedStepReplySchema = z.union([
   z.strictObject({ kind: z.literal('synthesized'), attemptId: id }),
@@ -151,6 +158,10 @@ export const claimedStepReplySchema = z.union([
   z.strictObject({ kind: z.literal('parked'), stage: claimedSlotless, code: claimedCode }),
   z.strictObject({ kind: z.literal('parked'), stage: z.enum(['critic', 'verdict']), ...claimedSlotPark }),
   z.strictObject({ kind: z.literal('invalid_input'), code: claimedCode }),
+  // A live lease answers when to check again: within the 180 s synthesis lease.
+  z.strictObject({ kind: z.literal('unsettled'), state: z.literal('in_progress'), retryAfterMs: z.int().min(1).max(180_000),
+    synthesis: claimedSynthesisRefSchema }),
+  z.strictObject({ kind: z.literal('unsettled'), state: z.literal('reconciliation'), synthesis: claimedSynthesisRefSchema }),
 ]) satisfies z.ZodType<ClaimedStepReply>;
 
 const reasoningQueueSchema = z.string().min(1);

@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { DomainDenial } from '../../src/contracts/scope.ts';
+import { ClaimedTurnInProgress } from '../../src/persistence/telegram-planning-start.ts';
 import { reasoningWorkerPorts } from '../../src/entry/reasoning-worker-runtime.ts';
 import type { ReasoningWorkerDeployment } from '../../src/entry/reasoning-worker-config.ts';
-import { claimedAttesterTransportFailure, claimedPublishStep, CLAIMED_ATTESTER_ATTEMPTS, checkClaimedStepDeployment,
+import { claimedAttesterTransportFailure, claimedPublishStep, CLAIMED_ATTESTER_ATTEMPTS, checkClaimedStepDeployment, claimedSynthesisReadback,
   retryingAttester, verifySealed } from '../../src/reasoning/claimed-step.ts';
 import type { ClaimedRebuilt, ClaimedStepDeployment, ClaimedStepPorts } from '../../src/reasoning/claimed-step.ts';
 import type { ClaimedSealed } from '../../src/temporal/workflows/claimed-planning.ts';
@@ -150,4 +151,71 @@ void test('#574 claimed publish: a committed publish is recovered from its bound
     row = { request_hash: sealed.publish.requestHash, body: event, actor_id: subject.actorId, principal_id: subject.principalId, ...other };
     assert.deepEqual(await claimedPublishStep(ports, create, sealed), { kind: 'parked', stage: 'publish', code: 'claimed_publish_receipt_conflict' });
   }
+});
+
+// I6c-3 step 4 (tgp1b-step3-gaps-decision.md 3, 5): the pre-seal synthesis readback over its read-only ports. The fence
+// first, then the stored turn (another invocation answers its identity and reads nothing further), then the settlement; one
+// idempotent authorship only for a verified succeeded settlement with output.
+void test('#574 claimed synthesis readback: fence, exact invocation, settlement, one authorship; never a start', async () => {
+  const synthesis = { attemptId: `tgp-attempt-${'c'.repeat(64)}`, planId: `plan-${'2'.repeat(64)}`, grantId: `grant-${'3'.repeat(64)}`,
+    grantSetDigest: '4'.repeat(64), turnId: `tgp-turn-${'a'.repeat(64)}`, invocationId: `tgp-invocation-${'b'.repeat(64)}` };
+  const output = { plan: 'candidate' };
+  type Settle = () => Promise<unknown>;
+  const run = async (opts: { verify?: () => Promise<unknown>; turn?: unknown; settle?: Settle }) => {
+    const calls: string[] = [];
+    const ports = {
+      planning: { verify: (claim: unknown) => {
+        calls.push('verify');
+        assert.deepEqual(claim, { attemptId: synthesis.attemptId, planId: synthesis.planId, grantId: synthesis.grantId,
+          grantSetDigest: synthesis.grantSetDigest });
+        return (opts.verify ?? (() => Promise.resolve(undefined)))();
+      } },
+      turns: { read: (_claim: unknown, role: string) => {
+        calls.push(`read:${role}`);
+        return Promise.resolve('turn' in opts ? opts.turn : { turnId: synthesis.turnId, invocation: { invocationId: synthesis.invocationId } });
+      } },
+      synthesis: { store: () => ({
+        settle: () => { calls.push('settle'); return (opts.settle ?? (() => Promise.resolve({ usage: { outcome: 'succeeded' }, output })))(); },
+        author: (digest: string) => { calls.push(`author:${digest}`); return Promise.resolve({ replyDigest: digest }); },
+      }) },
+    };
+    const reply = await claimedSynthesisReadback(ports as never, synthesis);
+    return { reply, calls };
+  };
+  // Verified success: one authorship of the output's digest, then the attempt advances.
+  assert.deepEqual(await run({}), { reply: { kind: 'synthesized', attemptId: synthesis.attemptId },
+    calls: ['verify', 'read:synthesis', 'settle', `author:${canonicalDigest(output)}`] });
+  // A revoked fence parks before anything is read.
+  assert.deepEqual(await run({ verify: () => Promise.reject(new DomainDenial('planning_revoked')) }),
+    { reply: { kind: 'parked', code: 'planning_revoked' }, calls: ['verify'] });
+  // Another stored invocation or turn: its identity comes back, nothing is settled or authored.
+  for (const turn of [{ turnId: synthesis.turnId, invocation: { invocationId: `tgp-invocation-${'e'.repeat(64)}` } },
+    { turnId: `tgp-turn-${'f'.repeat(64)}`, invocation: { invocationId: synthesis.invocationId } }]) {
+    const { reply, calls } = await run({ turn });
+    assert.deepEqual(calls, ['verify', 'read:synthesis']);
+    assert.equal(reply.kind, 'unsettled');
+    assert.ok(reply.kind === 'unsettled');
+    assert.equal(reply.state, 'reconciliation');
+    assert.deepEqual(reply.synthesis, { ...synthesis, turnId: turn.turnId, invocationId: turn.invocation.invocationId });
+  }
+  // No stored turn, an absent start, a failed or lost-output settlement: definitive failure, no authorship.
+  assert.deepEqual(await run({ turn: null }), { reply: { kind: 'parked', code: 'claimed_synthesis_failed' }, calls: ['verify', 'read:synthesis'] });
+  for (const settled of [null, { usage: { outcome: 'failed' }, output: null }, { usage: { outcome: 'succeeded' }, output: null },
+    { usage: { outcome: 'failed' }, output }]) {
+    assert.deepEqual(await run({ settle: () => Promise.resolve(settled) }),
+      { reply: { kind: 'parked', code: 'claimed_synthesis_failed' }, calls: ['verify', 'read:synthesis', 'settle'] }, JSON.stringify(settled));
+  }
+  // Still in its lease, or dispatched and unobserved: unsettled, the same invocation; never parked terminally.
+  assert.deepEqual((await run({ settle: () => Promise.reject(new ClaimedTurnInProgress(42_000)) })).reply,
+    { kind: 'unsettled', state: 'in_progress', retryAfterMs: 42_000, synthesis });
+  assert.deepEqual((await run({ settle: () => Promise.reject(new DomainDenial('claimed_planning_reconciliation_required')) })).reply,
+    { kind: 'unsettled', state: 'reconciliation', synthesis });
+  // A refused authorship (another author, an unverified model) parks with its code.
+  const refused = await claimedSynthesisReadback({ planning: { verify: () => Promise.resolve(undefined) },
+    turns: { read: () => Promise.resolve({ turnId: synthesis.turnId, invocation: { invocationId: synthesis.invocationId } }) },
+    synthesis: { store: () => ({ settle: () => Promise.resolve({ usage: { outcome: 'succeeded' }, output }),
+      author: () => Promise.reject(new DomainDenial('claimed_planning_author_mismatch')) }) } } as never, synthesis);
+  assert.deepEqual(refused, { kind: 'parked', code: 'claimed_planning_author_mismatch' });
+  // A transport failure is no reply: it reaches the workflow's budget.
+  await assert.rejects(run({ settle: () => Promise.reject(new Error('connection reset')) }), /connection reset/);
 });

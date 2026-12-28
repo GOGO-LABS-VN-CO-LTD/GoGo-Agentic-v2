@@ -4,7 +4,7 @@ import { POLL_MS, RECOVERY_POLL_MS, REDRIVE_SIGNAL, reduce, shouldRollover, term
 import type { Anchor, BlockReason, ClaimedActivities, ControlActivities, Incident, InvocationBudget, Operation, Pending, Recovery, RecoveryActivities,
   RecoveryFailure, RecoveryProgress, Snapshot, Turn } from './protocol.ts';
 import { validateActivityReply, validateCommitReply } from './schema.ts';
-import { claimedNext, recordClaimedStep } from './claimed-planning.ts';
+import { claimedDue, claimedNext, recordClaimedFailure, recordClaimedStep } from './claimed-planning.ts';
 import type { ClaimedStepAsk } from './claimed-planning.ts';
 import { nextInvocationFailure, transitionRetry, workflowFailure } from './retry.ts';
 import type { GoalStart } from './goal-driver.ts';
@@ -140,22 +140,32 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
     const generation = ++current.generation;
     current.turn = { trigger, generation, incidentId: uuid4() };
   };
-  // One claimed step: its reply is recorded in the snapshot (claimed-planning.ts recordClaimedStep). A failure after the
-  // activity's own bounded retries (transport, worker restart, timeout) changes nothing: the same step is asked again
-  // after the poll interval, a wake or a rollover, and every step reads its receipts before acting. Service cancellation
-  // reaches the activity (it heartbeats) and propagates.
+  // One claimed step: its reply is recorded in the snapshot (claimed-planning.ts recordClaimedStep). Not before the step is
+  // due: its retry backoff and, for a synthesis readback, the live lease's check (a wake re-runs the lifecycle but never
+  // moves either deadline). A failure after the activity's own SDK retries (transport, worker restart, timeout) is one
+  // failure of this exact ask in the workflow's invocation budget (retry.ts transitionRetry: four invocations, 1/2/4 s),
+  // persisted in the snapshot; the last one records the attempt's terminal park (tgp1b-step3-gaps-decision.md 1). Service
+  // cancellation reaches the activity (it heartbeats) and propagates.
   const claimedStep = async (ask: ClaimedStepAsk, observedWake: number) => {
     state.claimedPlanning ??= { attemptId: null, park: null, create: ask.create };
+    const due = claimedDue(state.claimedPlanning, ask);
+    if (due > Date.now()) {
+      await condition(() => state.wake !== observedWake || rollover(), due - Date.now());
+      return;
+    }
     try {
       const reply = await validateActivityReply('claimedPlanningStep', claimed.claimedPlanningStep(ref, ask));
       const before = state.claimedPlanning;
-      state.claimedPlanning = recordClaimedStep(before, ask, reply);
+      state.claimedPlanning = recordClaimedStep(before, ask, reply, Date.now());
       // No progress (a readback still pending): ask again only after the poll interval, a wake or a rollover.
       if (state.claimedPlanning === before) await condition(() => state.wake !== observedWake || rollover(), pollMs);
     } catch (error) {
       if (isCancellation(error) || root.consideredCancelled) throw error;
       log.warn('Goal claimed planning step failed', { step: ask.kind });
-      await condition(() => state.wake !== observedWake || rollover(), pollMs);
+      // Tests may shorten the delays (testTiming.invocation, as for the other invocation budgets); the count stays four.
+      const delays = testTiming?.invocation ?? transitionRetry;
+      state.claimedPlanning = recordClaimedFailure(state.claimedPlanning, ask, Date.now(),
+        { attempts: transitionRetry.attempts, initialDelayMs: delays.initialDelayMs, maxDelayMs: delays.maxDelayMs });
     }
   };
   let task: { scope: CancellationScope; operation: NonNullable<RecoveryProgress['reasonOperation']>;

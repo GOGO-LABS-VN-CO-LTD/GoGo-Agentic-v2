@@ -12,7 +12,7 @@ import { readClaimedAssemblyFacts } from '../persistence/telegram-claimed-assemb
 import { resolveClaimedPlanBindings } from '../persistence/telegram-planning-authority.ts';
 import { claimTelegramPlanning } from '../persistence/telegram-planning-claim.ts';
 import type { PlanningClaimInput, PlanningClaimRef, TelegramPlanningAttempts } from '../persistence/telegram-planning-claim.ts';
-import { CLAIMED_SYNTHESIS_LEASE_MS, startClaimedPlanningTurn } from '../persistence/telegram-planning-start.ts';
+import { CLAIMED_SYNTHESIS_LEASE_MS, ClaimedTurnInProgress, startClaimedPlanningTurn } from '../persistence/telegram-planning-start.ts';
 import { ClaimedPlanningStore } from '../persistence/telegram-planning-start.ts';
 import type { ClaimedReceiptVerification } from '../persistence/telegram-planning-trusted.ts';
 import type { ArtifactEncryption } from '../persistence/brain.ts';
@@ -26,8 +26,8 @@ import type { PlanningClaimsBinding } from '../planning/telegram-planning-manife
 import type { CritiqueLedger } from '../planning/critique-ledger.ts';
 import { TelegramPlanningAttempts as Attempts } from '../persistence/telegram-planning-claim.ts';
 import { TelegramPlanningTurns as Turns } from '../persistence/telegram-planning-turns.ts';
-import type { ClaimedCritiqueReply, ClaimedReadbackAsk, ClaimedReadbackReply, ClaimedSealed, ClaimedStepAsk, ClaimedStepReply }
-  from '../temporal/workflows/claimed-planning.ts';
+import type { ClaimedCritiqueReply, ClaimedReadbackAsk, ClaimedReadbackReply, ClaimedSealed, ClaimedStepAsk, ClaimedStepReply,
+  ClaimedSynthesisRef } from '../temporal/workflows/claimed-planning.ts';
 import { claimedReadbackParkCode } from '../temporal/workflows/claimed-planning.ts';
 import { assembleClaimedCandidate, claimedCritique, claimedCritiqueRequests } from './claimed-assembly.ts';
 import { ClaimedCritic, claimedCritiqueDispatch, claimedPublishCommand, publishClaimedCandidate } from './claimed-critique.ts';
@@ -74,7 +74,8 @@ export type ClaimedStepPorts = Readonly<{
 }>;
 
 export type ClaimedStepPark = { kind: 'parked'; code: string };
-export type ClaimedSynthesized = { kind: 'synthesized'; attemptId: string } | ClaimedStepPark;
+export type ClaimedUnsettled = Extract<ClaimedStepReply, { kind: 'unsettled' }>;
+export type ClaimedSynthesized = { kind: 'synthesized'; attemptId: string } | ClaimedStepPark | ClaimedUnsettled;
 export type ClaimedSealOutcome = { kind: 'sealed'; sealed: ClaimedSealed } | ClaimedStepPark;
 export type ClaimedPublished = { kind: 'published'; commandId: string; eventId: string; receiptDigest: string }
   | { kind: 'parked'; stage: 'handoff' | 'publish'; code: string };
@@ -113,7 +114,9 @@ const signalOr = (signal?: AbortSignal) => signal ?? new AbortController().signa
 // (transport, database, timeout) stays a failure: the workflow asks the same step again and the step reads its receipts first.
 const refusalCode = /^[a-z][a-z0-9_]{0,127}$/u;
 export function claimedRefusal(error: unknown): string | undefined {
-  if (!(error instanceof DomainDenial)) return undefined;
+  // A live lease is not a refusal (tgp1b-step3-gaps-decision.md 5): never a terminal park. The synthesis steps answer it as
+  // `unsettled` (claimedUnsettledOf); anywhere else it stays a failure and the step is asked again within its budget.
+  if (!(error instanceof DomainDenial) || error instanceof ClaimedTurnInProgress) return undefined;
   return refusalCode.test(error.message) ? error.message : 'claimed_step_denied';
 }
 async function refused<T, P>(work: () => Promise<T>, park: (code: string) => P): Promise<T | P> {
@@ -126,6 +129,23 @@ async function refused<T, P>(work: () => Promise<T>, park: (code: string) => P):
   }
 }
 const stepPark = (code: string) => ({ kind: 'parked' as const, code });
+
+// I6c-3 step 4 (tgp1b-step3-gaps-decision.md 3, 5): the synthesis invocation whose outcome is not known yet, typed before
+// any generic denial mapping. A live lease answers when to check its settlement again (the store's `retryAfterMs`); a
+// dispatched start without an observation is held for the trusted reconciler. Either way the same invocation is read back
+// later and never started again.
+export function claimedUnsettledOf(error: unknown, synthesis: ClaimedSynthesisRef): ClaimedUnsettled | undefined {
+  if (error instanceof ClaimedTurnInProgress) {
+    return { kind: 'unsettled', state: 'in_progress', retryAfterMs: Math.min(CLAIMED_SYNTHESIS_LEASE_MS, Math.max(1, Math.ceil(error.retryAfterMs))),
+      synthesis };
+  }
+  if (error instanceof DomainDenial && error.message === 'claimed_planning_reconciliation_required') {
+    return { kind: 'unsettled', state: 'reconciliation', synthesis };
+  }
+  return undefined;
+}
+const synthesisRef = (claim: PlanningClaimRef, turn: ClaimedTurn): ClaimedSynthesisRef => ({ attemptId: claim.attemptId, planId: claim.planId,
+  grantId: claim.grantId, grantSetDigest: claim.grantSetDigest, turnId: turn.turnId, invocationId: turn.invocation.invocationId });
 
 async function claimed(ports: ClaimedStepPorts, create: PlanningClaimInput) {
   const outcome = await claimTelegramPlanning(ports.broker.transactions, ports.worker, create, ports.binding());
@@ -154,11 +174,59 @@ async function synthesize(ports: ClaimedStepPorts, create: PlanningClaimInput, s
   if (claim.kind === 'parked') return claim;
   const ready = await prepared(ports, claim, signal);
   if (ready.kind === 'parked') return ready;
-  const outcome = await runClaimedSynthesis({ broker: ports.broker.transactions, policy: policyOf(ports), context: ports.worker,
-    planning: ports.planning, turn: ready.turn, turnDigest: ready.turnDigest, route: productionPlannerRoute, leaseMs: CLAIMED_SYNTHESIS_LEASE_MS,
-    signal }, { start: startClaimedPlanningTurn, store: ports.synthesis.store(ready.turn), dispatch: ports.synthesis.dispatch }, ready.prompt);
+  let outcome: Awaited<ReturnType<typeof runClaimedSynthesis>>;
+  try {
+    outcome = await runClaimedSynthesis({ broker: ports.broker.transactions, policy: policyOf(ports), context: ports.worker,
+      planning: ports.planning, turn: ready.turn, turnDigest: ready.turnDigest, route: productionPlannerRoute, leaseMs: CLAIMED_SYNTHESIS_LEASE_MS,
+      signal }, { start: startClaimedPlanningTurn, store: ports.synthesis.store(ready.turn), dispatch: ports.synthesis.dispatch }, ready.prompt);
+  } catch (error) {
+    const unsettled = claimedUnsettledOf(error, synthesisRef(claim.claimRef, ready.turn));
+    if (unsettled) return unsettled;
+    throw error;
+  }
   if (outcome.kind !== 'sealed') return { kind: 'parked', code: 'claimed_synthesis_failed' };
   return { kind: 'synthesized', attemptId: claim.claimRef.attemptId };
+}
+
+// I6c-3 step 4 (tgp1b-step3-gaps-decision.md 3, 5): the pre-seal trusted readback of the one synthesis invocation. It
+// claims nothing, starts and dispatches nothing and writes no handoff: the attempt's live fence, then the stored synthesis
+// turn (another turn or invocation than the one asked moves nothing: its identity is answered back), then its settlement
+// from the stored terminal fact. Still in its lease or still unobserved: unsettled again. A verified succeeded settlement
+// with output finishes the idempotent authorship and the attempt advances to the seal; a failed, absent or lost-output
+// settlement is `claimed_synthesis_failed` (terminal). A refusal (a revoked or expired fence) parks with its code.
+// Structurally read-only: the fence check, the stored turn and its store's settlement and idempotent authorship; no claim,
+// start, dispatch or handoff port is reachable from here.
+export type ClaimedSynthesisReadbackPorts = Readonly<{ planning: Pick<TelegramPlanningAttempts, 'verify'>; turns: Pick<TelegramPlanningTurns, 'read'>;
+  synthesis: Readonly<{ store: (turn: ClaimedTurn) => Pick<ClaimedPlanningStore, 'settle' | 'author'> }> }>;
+export function claimedSynthesisReadback(ports: ClaimedSynthesisReadbackPorts, synthesis: ClaimedSynthesisRef,
+  stop?: AbortSignal): Promise<ClaimedSynthesized> {
+  return refused(() => synthesisReadback(ports, synthesis, signalOr(stop)), stepPark);
+}
+async function synthesisReadback(ports: ClaimedSynthesisReadbackPorts, synthesis: ClaimedSynthesisRef,
+  signal: AbortSignal): Promise<ClaimedSynthesized> {
+  const claim: PlanningClaimRef = { attemptId: synthesis.attemptId, planId: synthesis.planId, grantId: synthesis.grantId,
+    grantSetDigest: synthesis.grantSetDigest };
+  await ports.planning.verify(claim, signal);
+  const turn = await ports.turns.read(claim, 'synthesis');
+  if (!turn) return { kind: 'parked', code: 'claimed_synthesis_failed' };
+  const stored = synthesisRef(claim, turn);
+  if (stored.turnId !== synthesis.turnId || stored.invocationId !== synthesis.invocationId) {
+    return { kind: 'unsettled', state: 'reconciliation', synthesis: stored };
+  }
+  const store = ports.synthesis.store(turn);
+  let settled: Awaited<ReturnType<typeof store.settle>>;
+  try {
+    settled = await store.settle();
+  } catch (error) {
+    const unsettled = claimedUnsettledOf(error, synthesis);
+    if (unsettled) return unsettled;
+    throw error;
+  }
+  // Nothing ever started for this turn: no output can arrive, and the readback starts nothing.
+  if (!settled || settled.usage.outcome !== 'succeeded' || settled.output === null) return { kind: 'parked', code: 'claimed_synthesis_failed' };
+  // The same authorship as the synthesis's own seal (claimed-planning.ts seal): idempotent, refused on another author.
+  await store.author(canonicalDigest(settled.output), settled, productionPlannerRoute);
+  return { kind: 'synthesized', attemptId: synthesis.attemptId };
 }
 
 // The candidate, its critique authority and the ordered critique requests, rebuilt from durable facts only.
@@ -390,6 +458,10 @@ export async function runClaimedStep(ports: ClaimedStepPorts, create: PlanningCl
   switch (ask.kind) {
     case 'synthesize': {
       const outcome = await claimedSynthesize(ports, create, signal);
+      return outcome.kind === 'parked' ? { kind: 'parked', stage: 'handoff', code: outcome.code } : outcome;
+    }
+    case 'synthesis_readback': {
+      const outcome = await claimedSynthesisReadback(ports, ask.synthesis, signal);
       return outcome.kind === 'parked' ? { kind: 'parked', stage: 'handoff', code: outcome.code } : outcome;
     }
     case 'seal': {

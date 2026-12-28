@@ -221,7 +221,7 @@ function recordReply(state: ClaimedPlanning, ask: ClaimedStepAsk, reply: Claimed
   if (state.ended || state.published || state.retry?.exhausted) return state;
   if (ask.kind === 'synthesis_readback') {
     // Only the exact invocation the state holds, before any attempt advanced; a reply for another invocation moves nothing.
-    if (state.attemptId !== null || !sameSynthesis(state.synthesis, ask.synthesis)) return state;
+    if (state.attemptId !== null) return state;
     if (state.park && !(state.park.stage === 'handoff' && state.park.code === claimedReadbackParkCode)) return state;
     switch (reply.kind) {
       case 'unsettled':

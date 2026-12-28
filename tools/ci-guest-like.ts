@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -16,6 +16,7 @@ import { requireObservation } from './trusted-admission/verify.ts';
 import { callerReissueBaseSha, needsCallerReissueBase, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot, temporalPilotCritiqueSlot,
   temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot } from './trusted-admission/temporal-pilot.ts';
 import { runGuestSlot, vmSlots } from './ci-guest-like-vm.ts';
+import { lockManifest, replayWarmLocks } from './replay-locks.ts';
 
 const checkout = '/checkout';
 const platform = 'linux/amd64';
@@ -142,6 +143,14 @@ const installEnv = ['NPM_CONFIG_CACHE=/cache', 'NPM_CONFIG_LOGS_MAX=0', 'NPM_CON
 const installOptions = ['--ignore-scripts', '--no-audit', '--no-fund'];
 
 type Container = { image: string; source: string; modules: string; dist: string; cache: string; home: string };
+
+/**
+ * #590: gates whose suites replay a historical release with its own `npm ci --offline`. Their slot gets the warmed
+ * npm cache read-only, and nothing else changes; VM slots read the guest image's own cache.
+ */
+export function replaysLegacyRelease(script: string) {
+  return needsCallerReissueBase(script) || script === 'check' || script === 'test:v2:a' || script === 'test:it:b:recovery:resume';
+}
 type IsolatedDaemon = { name: string; runtime: string; cli: string; buildx: string; scratch: string };
 
 function bind(source: string, target: string, readOnly: boolean) {
@@ -153,6 +162,7 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot' | 
   const v2 = stage === 'v2';
   const slot = stage === 'slot' || v2;
   const script = command.at(-1);
+  const replay = slot && script !== undefined && replaysLegacyRelease(script);
   return [
     'run', '--rm', `--platform=${platform}`, `--network=${daemon ? `container:${daemon.name}` : warm ? 'bridge' : 'none'}`, '--pull=never',
     '--read-only', '--user', '1000:1000', '--cap-drop=ALL', '--security-opt=no-new-privileges',
@@ -162,14 +172,14 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot' | 
     ...bind(config.home, '/home/admission', true),
     ...bind(config.modules, `${checkout}/node_modules`, slot),
     ...(warm ? [] : bind(config.dist, `${checkout}/dist`, false)),
-    ...(slot ? [] : bind(config.cache, '/cache', !warm)),
+    ...(slot && !replay ? [] : bind(config.cache, '/cache', !warm)),
     ...(daemon ? [
       ...bind(daemon.runtime, slotRuntime, true),
       ...bind(daemon.cli, dockerCli, true),
       ...bind(daemon.buildx, buildx, true),
       ...bind(daemon.scratch, scratch, false),
     ] : []),
-    config.image, '-i', ...admissionEnv, ...(slot ? [] : installEnv),
+    config.image, '-i', ...admissionEnv, ...(slot && !replay ? [] : installEnv),
     ...(v2 ? ['TMPDIR=/tmp'] : []),
     ...(slot && script === 'test:it:a' ? ['V2_TELEGRAM_PROCESS_TRACE=1'] : []),
     ...(daemon ? [`TMPDIR=${scratch}`, `V2_DOCKER=${dockerCli}`, 'TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1'] : []),
@@ -442,16 +452,31 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     for (const path of [manifest, config.home, config.modules, config.dist, config.cache, warmModules]) {
       mkdirSync(path, { mode: 0o755 });
     }
-    mkdirSync(join(manifest, 'node_modules'));
-    copyFileSync(join(trusted, 'package.json'), join(manifest, 'package.json'));
-    copyFileSync(packageLock, join(manifest, 'package-lock.json'));
+    // #590: replayed releases install their own locks offline from the same cache. Their locks are read from the
+    // protected checkout's fixtures, never the candidate's, and each one must be approved too.
+    const candidateLock = readFileSync(packageLock);
+    const warmLocks = new Map<string, Buffer>([[hash(candidateLock), candidateLock]]);
+    if (roster.some(gate => replaysLegacyRelease(gateCommand(gate, fullRoster)))) {
+      for (const [digest, historical] of replayWarmLocks(trusted, lock.npmLocks, work)) warmLocks.set(digest, historical);
+    }
+    // The manifest comes from each approved lock's root package, never from either checkout's package.json.
+    const manifests = [...warmLocks.entries()].map(([digest, bytes]) => {
+      const directory = join(manifest, digest);
+      mkdirSync(join(directory, 'node_modules'), { recursive: true });
+      writeFileSync(join(directory, 'package.json'), lockManifest(bytes));
+      writeFileSync(join(directory, 'package-lock.json'), bytes);
+      console.log(`warm lock=${digest}`);
+      return directory;
+    });
     run('sudo', ['-n', 'chown', '-R', '0:0', config.source, config.home, manifest]);
     run('sudo', ['-n', 'chown', '1000:1000', config.modules, config.dist, config.cache, warmModules]);
 
     run('docker', ['pull', `--platform=${platform}`, image]);
-    docker('cache', containerArgs({ ...config, source: manifest, modules: warmModules }, 'cache', [
-      'npm', 'ci', ...installOptions, `--registry=${lock.npmRegistry}`,
-    ]));
+    for (const source of manifests) {
+      docker('cache', containerArgs({ ...config, source, modules: warmModules }, 'cache', [
+        'npm', 'ci', ...installOptions, `--registry=${lock.npmRegistry}`,
+      ]));
+    }
     docker('install', guestInstallArgs(config));
     run('sudo', ['-n', 'chown', '-hR', '0:0', config.modules]);
 

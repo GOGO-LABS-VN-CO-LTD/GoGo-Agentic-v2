@@ -30,10 +30,6 @@ BEGIN
       OR NOT EXISTS (SELECT 1 FROM v2.usage_ledger l WHERE (l.scope_id, l.invocation_id, l.kind) = (s, st.invocation_id, 'settlement')) THEN
     RETURN false;
   END IF;
-  IF v2.telegram_planning_fence(a, t.body#>>'{claim,grantSetDigest}') IS DISTINCT FROM 'live'
-      OR v2.telegram_planning_direct_input_facts(a, 'synthesis') IS NULL THEN
-    RAISE EXCEPTION 'claimed_planning_author_fenced' USING ERRCODE = '42501';
-  END IF;
   IF st.author IS NOT NULL THEN RETURN st.author = author_body; END IF;
   UPDATE v2.telegram_planning_starts SET author = author_body WHERE (scope_id, turn_id) = (s, target_turn);
   RETURN true;

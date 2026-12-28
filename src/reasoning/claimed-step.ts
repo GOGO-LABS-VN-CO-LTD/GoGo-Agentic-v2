@@ -210,7 +210,7 @@ async function synthesisReadback(ports: ClaimedSynthesisReadbackPorts, synthesis
   const turn = await ports.turns.read(claim, 'synthesis');
   if (!turn) return { kind: 'parked', code: 'claimed_synthesis_failed' };
   const stored = synthesisRef(claim, turn);
-  if (stored.turnId !== synthesis.turnId || stored.invocationId !== synthesis.invocationId) {
+  if (stored.turnId !== synthesis.turnId) {
     return { kind: 'unsettled', state: 'reconciliation', synthesis: stored };
   }
   const store = ports.synthesis.store(turn);

@@ -726,7 +726,10 @@ void test('#574 TGP-P1 workers refuse another environment and a missing planning
 void test('#574 I6d the reasoning preload configures the worker with the commissioned reasoning deployment only', async () => {
   const config = configInput();
   const { address, namespace, reasoningBuildId } = config.temporal;
-  const env = { V2_TEMPORAL_ADDRESS: address, V2_TEMPORAL_NAMESPACE: namespace, V2_REASONING_BUILD_ID: reasoningBuildId };
+  const dsn = (login = config.database.login, host = '127.0.0.1', name = config.database.name) =>
+    `postgresql://${login}:secret@${host}:5432/${name}`;
+  const env = { V2_TEMPORAL_ADDRESS: address, V2_TEMPORAL_NAMESPACE: namespace, V2_REASONING_BUILD_ID: reasoningBuildId,
+    V2_REASONING_APP_DB: dsn() };
   const base = installed().reasoning as unknown as Record<string, unknown>;
   const reasoning = (overrides: Record<string, unknown> = {}) => ({ ...base, policy: { environmentId, rolePolicy }, scope: gogo, ...overrides });
   const deployment = (value: unknown = reasoning()) => ({ config, https: port, control: installed().control, reasoning: value });
@@ -741,6 +744,12 @@ void test('#574 I6d the reasoning preload configures the worker with the commiss
     [deployment(), { ...env, V2_REASONING_BUILD_ID: 'reasoning-0' }, 'telegram_reasoning_temporal_binding'],
     [deployment(), { ...env, V2_TEMPORAL_ADDRESS: '127.0.0.1:7234' }, 'telegram_reasoning_temporal_binding'],
     [deployment(), { V2_TEMPORAL_ADDRESS: address, V2_TEMPORAL_NAMESPACE: namespace }, 'telegram_reasoning_temporal_binding'],
+    // Review F-03: the commissioned database login on loopback only, with a password.
+    [deployment(), { ...env, V2_REASONING_APP_DB: dsn('g5_exec_app') }, 'telegram_reasoning_database_binding'],
+    [deployment(), { ...env, V2_REASONING_APP_DB: dsn(undefined, undefined, 'gogo_g5') }, 'telegram_reasoning_database_binding'],
+    [deployment(), { ...env, V2_REASONING_APP_DB: dsn(undefined, 'db.example.com') }, 'telegram_reasoning_database_binding'],
+    [deployment(), { ...env, V2_REASONING_APP_DB: dsn().replace(':secret@', '@') }, 'telegram_reasoning_database_binding'],
+    [deployment(), { ...env, V2_REASONING_APP_DB: undefined as unknown as string }, 'telegram_reasoning_database_binding'],
   ];
   for (const [value, environment, code] of cases) {
     await assert.rejects(installTelegramReasoning(() => value as never, environment), { message: code }, code);
@@ -809,7 +818,8 @@ await installTelegramReasoning(() => ({ config, https: fn, control: {}, reasonin
     const start = (pinFile: string, overrides: Record<string, string> = {}) => new Promise<{ code: number | null; stderr: string }>(done => {
       const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: process.env.HOME, FIXTURE_PROVISION_DB: 'postgresql://localhost:1/startup',
         WORKER_ENTRY_CONFIG: fixture, V2_REASONING_IDENTITY: 'tg-reasoning-startup', TG_REASONING_CONFIG: configFile, TG_REASONING_PIN: pinFile,
-        V2_TEMPORAL_ADDRESS: address, V2_TEMPORAL_NAMESPACE: namespace, V2_REASONING_BUILD_ID: reasoningBuildId, ...overrides };
+        V2_TEMPORAL_ADDRESS: address, V2_TEMPORAL_NAMESPACE: namespace, V2_REASONING_BUILD_ID: reasoningBuildId,
+        V2_REASONING_APP_DB: `postgresql://${config.database.login}:secret@127.0.0.1:1/${config.database.name}`, ...overrides };
       execFile(process.execPath, ['--import', preload, entry], { env, timeout: 60_000 }, (error, _stdout, stderr) => {
         done({ code: error ? (typeof error.code === 'number' ? error.code : null) : 0, stderr });
       });
@@ -819,9 +829,15 @@ await installTelegramReasoning(() => ({ config, https: fn, control: {}, reasonin
       assert.equal(result.code, 1, result.stderr);
       assert.ok(result.stderr.includes('Error: ' + code), result.stderr);
     };
-    // Every Brain check passes, the inventory pin included; the entry stops at the next input, its database, which this
-    // child never names: no pool and no Temporal connection were opened.
-    await refused(inventoryPinPath(brain), 'reasoning_worker_config_required:V2_REASONING_APP_DB');
+    // Every Brain check passes, the inventory pin included; the entry reaches its commissioned database (nothing listens
+    // on port 1) and stops there, before any Temporal connection.
+    const valid = await start(inventoryPinPath(brain));
+    assert.equal(valid.code, 1, valid.stderr);
+    assert.ok(valid.stderr.includes('ECONNREFUSED') && !/brain_|telegram_reasoning_|reasoning_worker_config_required/u.test(valid.stderr), valid.stderr);
+    // Review F-03: another login on the intended database refuses in the preload, before any pool.
+    const otherLogin = await start(inventoryPinPath(brain), { V2_REASONING_APP_DB: `postgresql://g5_exec_app:secret@127.0.0.1:1/${config.database.name}` });
+    assert.equal(otherLogin.code, 1, otherLogin.stderr);
+    assert.ok(otherLogin.stderr.includes('telegram_reasoning_database_binding') && !otherLogin.stderr.includes('ECONNREFUSED'), otherLogin.stderr);
     await refused(join(directory, 'absent-pin.json'), 'brain_inventory_pin_unavailable');
     await refused(drifted, 'brain_inventory_pin_unavailable');
     await refused(inventoryPinPath(otherBrain), 'brain_inventory_environment_mismatch');

@@ -14,7 +14,18 @@ import type { TelegramProductionLoad } from './telegram-production-installation.
 // policy for the profile's environment, Product and role policy, and the Temporal namespace and reasoning build ID the
 // entry reads from its environment equal to the commissioned ones. Anything else refuses before the entry evaluates, so
 // before any pool, Brain check or Temporal poll.
-export const telegramReasoningInstallationCodes = [...telegramProductionInstallationCodes, 'telegram_reasoning_temporal_binding'] as const;
+export const telegramReasoningInstallationCodes = [...telegramProductionInstallationCodes, 'telegram_reasoning_temporal_binding',
+  'telegram_reasoning_database_binding'] as const;
+
+// The same rule as the Telegram host's own DSN check (openTelegramProductionHost).
+function commissionedDatabase(dsn: string | undefined, database: Readonly<{ login: string; name: string }>) {
+  if (dsn === undefined) return false;
+  let url: URL;
+  try { url = new URL(dsn.trim()); } catch { return false; }
+  return ['postgres:', 'postgresql:'].includes(url.protocol) && url.username === database.login && url.password !== ''
+    && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname) && url.search === '' && url.hash === ''
+    && url.pathname === '/' + database.name;
+}
 
 export async function installTelegramReasoning(load: TelegramProductionLoad,
   env: Readonly<Record<string, string | undefined>> = process.env): Promise<ReasoningWorkerDeployment> {
@@ -36,6 +47,10 @@ export async function installTelegramReasoning(load: TelegramProductionLoad,
   if (env.V2_TEMPORAL_ADDRESS !== address || env.V2_TEMPORAL_NAMESPACE !== namespace || env.V2_REASONING_BUILD_ID !== reasoningBuildId) {
     throw new Error('telegram_reasoning_temporal_binding');
   }
+  // I6d slice 5 review F-03: the entry opens its pool from V2_REASONING_APP_DB. Before the split the reasoning poller used
+  // the Telegram host's validated pool, so the same commissioned binding holds here: the commissioned login and database
+  // on loopback, with a password, nothing else. A stale service environment naming another login refuses before any pool.
+  if (!commissionedDatabase(env.V2_REASONING_APP_DB, config.database)) throw new Error('telegram_reasoning_database_binding');
   configureReasoningWorker(reasoning);
   return reasoning;
 }

@@ -3,8 +3,8 @@ import { installTelegramReasoning, telegramReasoningInstallationCodes } from './
 
 // I6d slice 5: the release preload of the Telegram profile's reasoning process. Node loads it with `--import` before
 // the standalone reasoning worker entry evaluates: `node --import <release>/dist/production/src/entry/telegram-reasoning-preload.js
-// <release>/dist/production/src/entry/reasoning-worker.js`. It reads no secret; its only environment reads are the
-// Temporal address, namespace and reasoning build ID the entry itself will use, compared with the commissioned config.
+// <release>/dist/production/src/entry/reasoning-worker.js`. It reads no secret file; its only environment reads are the
+// Temporal address, namespace, reasoning build ID and database DSN the entry itself will use, compared with the commissioned config.
 const codes = new Set<string>(telegramReasoningInstallationCodes);
 
 try {

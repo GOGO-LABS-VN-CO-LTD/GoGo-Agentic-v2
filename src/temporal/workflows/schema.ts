@@ -140,7 +140,7 @@ const claimedRetrySchema = z.strictObject({ ask: z.string().min(1).max(1024), fa
 export const claimedPlanningSchema = z.strictObject({ attemptId: id.nullable(), park: claimedParkSchema.nullable(),
   create: cursorSchema.exactOptional(), sealed: claimedSealedSchema.exactOptional(), reviewed: z.literal(true).exactOptional(),
   published: z.strictObject(claimedPublicationFields).exactOptional(), ended: z.strictObject({ code: claimedCode }).exactOptional(),
-  synthesis: claimedSynthesisRefSchema.exactOptional(), checkAt: z.int().nonnegative().exactOptional(), retry: claimedRetrySchema.exactOptional(),
+  synthesis: claimedSynthesisRefSchema.exactOptional(), checkAt: z.int().nonnegative().exactOptional(), retry: claimedRetrySchema.transform(() => undefined).exactOptional(),
 }) satisfies z.ZodType<ClaimedPlanning>;
 const claimedCreate = cursorSchema.refine(cursor => cursor.token !== null, 'claimed_create_token_required');
 export const claimedStepAskSchema = z.union([

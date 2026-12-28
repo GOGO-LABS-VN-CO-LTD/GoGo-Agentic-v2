@@ -142,7 +142,6 @@ export function claimedNext(view: ClaimedStepView): ClaimedStepAsk | null {
     return ask && state.sealed ? { kind: 'readback', create, sealed: state.sealed, ask } : null;
   }
   // A synthesis in progress is never started again: its settlement is read back once its lease check is due.
-  if (synthesis) return { kind: 'synthesis_readback', create, synthesis };
   if (!state?.attemptId) return { kind: 'synthesize', create };
   if (!state.sealed) return { kind: 'seal', create };
   return state.reviewed ? { kind: 'publish', create, sealed: state.sealed } : { kind: 'critique', create, sealed: state.sealed };

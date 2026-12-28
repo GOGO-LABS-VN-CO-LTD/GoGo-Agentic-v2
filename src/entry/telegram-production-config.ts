@@ -78,6 +78,14 @@ export const TelegramProductionConfigSchema = z.strictObject({
   // I6d slice 2: the worker's pins to the provider adapter (`plannerDispatch`) and the receipt verifier (`receipts`).
   claimedIpc: z.strictObject({ planner: ipcClientPin, verifier: ipcClientPin }).optional(),
 }).superRefine((config, issue) => {
+  // I6d slice 2 F-02: the adapter and the verifier are distinct peers on distinct sockets. A shared URI would let the
+  // planner identity pass the verifier's peer check; a shared socket cannot carry two listeners.
+  if (config.claimedIpc && config.claimedIpc.planner.peerUri === config.claimedIpc.verifier.peerUri) {
+    issue.addIssue({ code: 'custom', message: 'telegram_production_claimed_ipc_peer' });
+  }
+  if (config.claimedIpc && config.claimedIpc.planner.socket === config.claimedIpc.verifier.socket) {
+    issue.addIssue({ code: 'custom', message: 'telegram_production_claimed_ipc_socket' });
+  }
   if (config.database.login === g5PilotReserved.appLogin) issue.addIssue({ code: 'custom', message: 'telegram_production_isolation' });
   if (g5PilotReserved.namespaces.includes(config.temporal.namespace)) {
     issue.addIssue({ code: 'custom', message: 'telegram_production_isolation' });

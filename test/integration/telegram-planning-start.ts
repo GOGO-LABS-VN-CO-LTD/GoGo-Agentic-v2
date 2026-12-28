@@ -551,7 +551,8 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   try {
     const certs = brokerFixtureCertificates(ipcDirectory);
     const path = join(ipcDirectory, 'verifier.sock');
-    const listener = await listenReceiptVerifier({ ...certs.trust, ...certs.broker, workerUri: 'urn:gogo:worker', path }, verifier);
+    const listener = await listenReceiptVerifier({ ...certs.trust, ...certs.broker, workerUri: 'urn:gogo:worker', path }, verifier,
+      [winner.goal.scope]);
     try {
       const agreed = verifications.at(-1);
       assert.ok(agreed);

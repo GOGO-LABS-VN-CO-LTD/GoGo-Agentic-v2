@@ -154,8 +154,14 @@ export function openRouterCorrelationReadback({ managementKey, readKey, plannerK
 // amount; the database binds the envelope digest to the stored observation and the settlement to the stored reservation.
 export type ReceiptVerifierPin = CaPin & TlsCredentials & Readonly<{ workerUri: string; path?: string }>;
 const refusals = new Set<string>(receiptVerifyRefusals);
+// F-04: distinct verifications outstanding at once, counted apart from sockets (accepted work outlives a hang-up).
+export const receiptVerifyOutstandingCap = 16;
 
-export async function listenReceiptVerifier(pin: ReceiptVerifierPin, verifier: ClaimedReceiptVerification) {
+// `scopes` (F-03): the commissioned scopes, the same allowlist as the reconciliation poll; a turn outside them is refused
+// before any lookup or readback.
+export async function listenReceiptVerifier(pin: ReceiptVerifierPin, verifier: ClaimedReceiptVerification, scopes: readonly Scope[]) {
+  const allowed = new Set(scopes.map(scope => canonicalDigest(scope)));
+  if (allowed.size === 0) throw new Error('claimed_reconciler_scopes_required');
   const path = unixPath(pin.path ?? plannerVerifierSocketPath);
   let ready = false;
   const connections = new Set<Socket>();
@@ -176,10 +182,14 @@ export async function listenReceiptVerifier(pin: ReceiptVerifierPin, verifier: C
     socket.once('close', () => connections.delete(socket));
   });
 
+  // F-01: keyed on the whole parsed request (turn with its invocation, envelope, observation): only identical requests
+  // share one answer.
   function verifyOnce(request: z.infer<typeof ReceiptVerifyRequest>) {
-    const key = canonicalDigest(['tgp-receipt-verify-v1', request.turn.turnId, request.envelopeDigest, request.observation]);
+    if (!allowed.has(canonicalDigest(request.turn.invocation.scope))) throw new DomainDenial('claimed_planning_reconciliation_required');
+    const key = canonicalDigest(['tgp-receipt-verify-v2', request.turn, request.envelopeDigest, request.observation]);
     const running = inFlight.get(key);
     if (running) return running;
+    if (inFlight.size >= receiptVerifyOutstandingCap) throw new Error('receipt_verifier_busy');
     const started = Promise.resolve().then(() => verifier.verify(request.turn, request.envelopeDigest, request.observation))
       .finally(() => inFlight.delete(key));
     inFlight.set(key, started);
@@ -243,7 +253,8 @@ export async function startPlannerVerifier(input: Readonly<{ pool: ConnectionPoo
   const correlation = openRouterCorrelationReadback({ managementKey, readKey, plannerKeyHash, ...(input.fetcher ? { fetcher: input.fetcher } : {}) });
   const poll = new ClaimedReconcilePoll(new ClaimedReconciler(input.pool, input.environmentId), input.scopes, input.sink,
     { correlation, generation }, input.report);
-  const receipts = await listenReceiptVerifier(input.receiptPin, new ClaimedReceiptVerifier(input.pool, input.environmentId, generation));
+  const receipts = await listenReceiptVerifier(input.receiptPin, new ClaimedReceiptVerifier(input.pool, input.environmentId, generation),
+    input.scopes);
   try {
     return await pollClaimedReconciliation(poll, input.intervalMs, input.signal, input.report);
   } finally { await receipts.close(); }

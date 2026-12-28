@@ -166,7 +166,10 @@ export class ClaimedReceiptVerifier implements ClaimedReceiptVerification {
         || receipt.providerRequestId !== observation.receipt.providerRequestId
         || canonicalDigest(receipt.served) !== canonicalDigest(observation.receipt.served)
         || read.billedUsd !== observation.billedUsd) return deny('claimed_planning_reconciliation_required');
-    const record = settlement(turn.invocation, receipt, observation.output !== null && read.billedUsd !== undefined, read.billedUsd);
+    // F-05: the billing period is the authenticated generation's, never the retry's clock.
+    const recordedAt = new Date().toISOString();
+    const record = settlement(turn.invocation, receipt, observation.output !== null && read.billedUsd !== undefined, read.billedUsd,
+      recordedAt, read.billing?.billingPeriod ?? recordedAt.slice(0, 7));
     const ok: unknown = await provision(this.pool, 'v2_planner_verifier', turn, this.environmentId, async sql => (await sql.query(
       'SELECT v2.record_telegram_planning_receipt($1,$2,$3::jsonb) AS ok',
       [turn.turnId, envelopeDigest, JSON.stringify(record)])).rows[0]?.ok);

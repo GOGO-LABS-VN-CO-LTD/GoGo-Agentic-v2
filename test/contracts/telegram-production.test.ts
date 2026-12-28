@@ -372,6 +372,21 @@ void test('#574 I6d host key custody probe reads metadata and access only', asyn
 
 // I6d slice 1 (tgp1b-i6d-design.md): before polling or spend, the doctor refuses a partial claimed bundle and any sign
 // that the worker could read the GitHub App key or the issuer key. Metadata and access facts only.
+// I6d slice 2 review F-02: the adapter and verifier pins name distinct peers and distinct sockets; each collision alone is
+// refused by the config (and so by the doctor before polling).
+void test('#574 I6d config refuses a shared planner/verifier peer URI, and separately a shared socket', () => {
+  const ipc = writeClaimedIpcPins(custody);
+  const issues = (claimedIpc: unknown) => {
+    const parsed = TelegramProductionConfigSchema.safeParse({ ...configInput(), claimedIpc });
+    return parsed.success ? [] : parsed.error.issues.map(issue => issue.message);
+  };
+  assert.deepEqual(issues(ipc), []);
+  assert.deepEqual(issues({ ...ipc, verifier: { ...ipc.verifier, peerUri: ipc.planner.peerUri } }), ['telegram_production_claimed_ipc_peer']);
+  assert.deepEqual(issues({ ...ipc, verifier: { ...ipc.verifier, socket: ipc.planner.socket } }), ['telegram_production_claimed_ipc_socket']);
+  assert.throws(() => parseTelegramProductionConfig({ ...configInput(), claimedIpc: { ...ipc, verifier: { ...ipc.verifier,
+    peerUri: ipc.planner.peerUri } } }), { message: 'telegram_production_config' });
+});
+
 void test('#574 I6d doctor refuses a partial claimed bundle and a private key the worker could read', async () => {
   const ready = await doctorTelegramProduction(fakeHost(configInput()), installed());
   assert.equal(ready.status, 'ready');

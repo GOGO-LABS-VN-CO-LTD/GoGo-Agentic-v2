@@ -114,8 +114,10 @@ export function hasTerminalReceipt(receipt: CliReceipt): boolean {
     && receipt.failure?.class === 'auth' && receipt.failure.exitCode === PRE_TURN_AUTH_EXIT;
 }
 
+// `billingPeriod`: the period of the authenticated billing evidence when the caller has it (I6d slice 2 F-05: a replay
+// across a month boundary settles identically); otherwise the month of `recordedAt`.
 export function settlement(invocation: UsageInvocation, receipt: CliReceipt = lost, ok = false, billedUsd?: number,
-  recordedAt = new Date().toISOString()): UsageSettlement {
+  recordedAt = new Date().toISOString(), billingPeriod = recordedAt.slice(0, 7)): UsageSettlement {
   const raw: RawUsage = receipt.raw;
   const unknown = { status: 'unknown', reason: raw.source === 'unavailable' ? raw.reason : 'not_reported' } as const;
   const unit = (value?: number): UsageUnit => value === undefined ? unknown : { status: 'reported', value };
@@ -133,7 +135,7 @@ export function settlement(invocation: UsageInvocation, receipt: CliReceipt = lo
   const cost = raw.source === 'unavailable' ? { kind: 'unknown', reason: raw.reason }
     : raw.source === 'provider' ? billedUsd === undefined ? { kind: 'unknown', reason: 'not_reported' } : {
       kind: 'provider_billed', amount: billedUsd.toFixed(12).replace(/\.?0+$/, '') || '0', currency: 'USD',
-      sourceId: raw.eventId, sourceVersion: raw.sourceVersion, billingPeriod: recordedAt.slice(0, 7),
+      sourceId: raw.eventId, sourceVersion: raw.sourceVersion, billingPeriod,
     }
     : raw.source === 'claude_result' && raw.total_cost_usd !== undefined
       ? { kind: 'estimated', amount: raw.total_cost_usd, currency: 'USD', sourceId: raw.eventId,

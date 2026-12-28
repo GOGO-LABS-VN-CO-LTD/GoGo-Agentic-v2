@@ -17,7 +17,8 @@ import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts';
 import { createTelegramProductionWorkers, runTelegramProductionCli, telegramProductionLanes, telegramProductionOnceConfig } from '../../src/entry/telegram-production.ts';
 import { provisionedGrant, TelegramProductionConfigSchema, telegramProductionRoute } from '../../src/entry/telegram-production-config.ts';
-import type { TelegramProductionConfig, TelegramProductionDeployment, TelegramProductionHost } from '../../src/entry/telegram-production-config.ts';
+import type { KeyCustodyProbe, TelegramProductionConfig, TelegramProductionDeployment, TelegramProductionHost } from '../../src/entry/telegram-production-config.ts';
+import { heldKeyCustody, keyCustodyTestConfig } from '../fixtures/key-custody.ts';
 import { doctorTelegramProduction, openTelegramProductionHost, parseTelegramProductionConfig } from '../../src/entry/telegram-production-doctor.ts';
 import { telegramProductionDisabled } from '../../src/entry/telegram-production-lane.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
@@ -51,6 +52,7 @@ function configInput(root = custody, overrides: Record<string, unknown> = {}) {
     custodyRoot: root, g5CustodyRoots: [g5Root], forbiddenRoots: [join(root, 'share')],
     pollIntervalMs: 2000, relayIntervalMs: 2000,
     planning: { planner: { keyFile: join(root, 'planner', 'key'), capMicros: 300_000 }, privacyReviewId: 'privacy-review-1' },
+    keyCustody: keyCustodyTestConfig,
     ...overrides,
   };
 }
@@ -113,7 +115,7 @@ function fakePool(config: TelegramProductionConfig, facts: Facts = {}): Connecti
   };
 }
 
-function fakeHost(input: unknown, facts: Facts & { journal?: boolean; bot?: boolean; temporal?: boolean | string } = {}): TelegramProductionHost {
+function fakeHost(input: unknown, facts: Facts & { journal?: boolean; bot?: boolean; temporal?: boolean | string; keyCustody?: KeyCustodyProbe } = {}): TelegramProductionHost {
   const config = TelegramProductionConfigSchema.parse(input);
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<unknown>) => work() },
     workflowService: { describeNamespace: () => facts.temporal === false ? Promise.reject(new Error('unavailable'))
@@ -124,7 +126,8 @@ function fakeHost(input: unknown, facts: Facts & { journal?: boolean; bot?: bool
     transport: () => assert.fail('the doctor sends nothing'),
     verifyBot: () => facts.bot === false ? Promise.reject(new Error('telegram_bot_identity')) : Promise.resolve(),
     gate: () => Promise.reject(new Error('telegram_gate_closed')), grant: () => Promise.resolve(undefined), client,
-    pollOperator: { externalId: 'telegram-poll-production', sessionId: 'telegram-poll-production' }, close: () => Promise.resolve() };
+    pollOperator: { externalId: 'telegram-poll-production', sessionId: 'telegram-poll-production' },
+    keyCustody: facts.keyCustody ?? heldKeyCustody(), close: () => Promise.resolve() };
 }
 
 void test('#574 TGP-P1 production config shares no G5 pilot login, namespace or build and names one route', () => {
@@ -154,7 +157,51 @@ const installed = (brain: unknown = { routes: port, credentials: port }) => ({
     grant: port, notifyWorkflow: port, commands: { resolvePlanDigests: port, resolveDecision: port, resolveReplan: port },
     goalArtifacts: emptyGoalIntake },
   brain,
-}) as unknown as Pick<TelegramProductionDeployment, 'control' | 'brain'>;
+  // I6d slice 1: the complete claimed bundle (test doubles; the port values are later slices).
+  reasoning: { claimedPlanning: { binding: port, open: port }, claimedSteps: { observation: { keyId: 'claimed-observation-v1',
+    encryption: { seal: port } }, receipts: { verify: port }, plannerDispatch: port, criticDispatch: port,
+  attester: { attesterUri: 'urn:gogo:attester', cert: 'cert', key: 'key' } } },
+}) as unknown as Pick<TelegramProductionDeployment, 'control' | 'brain' | 'reasoning'>;
+
+// I6d slice 1 (tgp1b-i6d-design.md): before polling or spend, the doctor refuses a partial claimed bundle and any sign
+// that the worker could read the GitHub App key or the issuer key. Metadata and access facts only.
+void test('#574 I6d doctor refuses a partial claimed bundle and a private key the worker could read', async () => {
+  const ready = await doctorTelegramProduction(fakeHost(configInput()), installed());
+  assert.equal(ready.status, 'ready');
+  const full = installed();
+  const steps = (full.reasoning as unknown as { claimedSteps: Record<string, unknown> }).claimedSteps;
+  for (const reasoning of [{}, { claimedSteps: steps }, { claimedPlanning: { binding: port, open: port } },
+    { claimedPlanning: { binding: port, open: port }, claimedSteps: { ...steps, receipts: {} } }]) {
+    await assert.rejects(doctorTelegramProduction(fakeHost(configInput()), { ...full, reasoning } as never),
+      { message: 'telegram_production_claimed_bundle' });
+  }
+  const { githubApp, issuer } = keyCustodyTestConfig;
+  const probes: [string, KeyCustodyProbe][] = [
+    ['root worker', heldKeyCustody({ uid: 0 })],
+    ['unknown worker uid', heldKeyCustody({ uid: undefined })],
+    ['worker owns the GitHub App key', heldKeyCustody({ uid: githubApp.uid })],
+    ['worker owns the issuer key', heldKeyCustody({ uid: issuer.uid })],
+    ['GitHub App key readable', heldKeyCustody({ readable: file => file === githubApp.file })],
+    ['issuer key readable', heldKeyCustody({ readable: file => file === issuer.file })],
+    ['group-readable key', heldKeyCustody({ stat: (file, fact) => file === issuer.file ? { ...fact, mode: 0o100640 } : fact })],
+    ['other-readable key', heldKeyCustody({ stat: (file, fact) => file === githubApp.file ? { ...fact, mode: 0o100604 } : fact })],
+    ['key held by another UID', heldKeyCustody({ stat: (file, fact) => file === githubApp.file ? { ...fact, uid: 777 } : fact })],
+    ['symlinked key', heldKeyCustody({ stat: (file, fact) => file === issuer.file ? { ...fact, isSymbolicLink: true, isFile: false } : fact })],
+    ['missing key', heldKeyCustody({ stat: (file, fact) => file === issuer.file ? undefined : fact })],
+  ];
+  for (const [label, keyCustody] of probes) {
+    await assert.rejects(doctorTelegramProduction(fakeHost(configInput(), { keyCustody }), installed()),
+      { message: 'telegram_production_key_custody' }, label);
+  }
+  // Without the commissioned key holders the doctor does not start the workers.
+  await assert.rejects(doctorTelegramProduction(fakeHost(configInput(custody, { keyCustody: undefined })), installed()),
+    { message: 'telegram_production_key_custody' });
+  // Both keys held by one UID, one file for both, or a key inside the worker's custody root: refused at parse.
+  for (const keyCustody of [{ githubApp, issuer: { ...issuer, uid: githubApp.uid } }, { githubApp, issuer: { ...issuer, file: githubApp.file } },
+    { githubApp: { ...githubApp, file: join(custody, 'github-app.pem') }, issuer }]) {
+    assert.throws(() => parseTelegramProductionConfig(configInput(custody, { keyCustody })), { message: 'telegram_production_isolation' });
+  }
+});
 
 void test('#574 TGP-P1 doctor reports ready with the profile queues when every check matches', async () => {
   const report = await doctorTelegramProduction(fakeHost(configInput()), installed());

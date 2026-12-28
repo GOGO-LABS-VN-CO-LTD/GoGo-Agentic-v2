@@ -27,6 +27,8 @@ import { ProductionPlanningProvidersSchema } from './production-planning.ts';
 const absolute = z.string().refine(path => isAbsolute(path) && resolve(path) === path && path !== '/');
 // A PostgreSQL role or database name that a DSN can carry without quoting.
 const sqlName = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/u);
+// I6d slice 1: a private key the commissioned worker must never read, held by its own service UID.
+const keyHolder = z.strictObject({ file: absolute, uid: z.int().min(1).max(2_147_483_647) });
 const hostPort = z.string().regex(/^(?:127\.0\.0\.1|\[::1\]|localhost|[a-z0-9.-]{1,253}):[1-9][0-9]{0,4}$/u);
 
 // Names owned by the G5 pilot host. The production profile runs beside it and shares none of them.
@@ -61,6 +63,10 @@ export const TelegramProductionConfigSchema = z.strictObject({
   relayIntervalMs: z.int().min(250).max(60_000),
   // TGP-P1b: the planner and critic providers. Required by the doctor before the workers start.
   planning: ProductionPlanningProvidersSchema.optional(),
+  // I6d slice 1 (tgp1b-i6d-design.md): the GitHub App key (snapshot-reader UID) and the grant issuer key (a distinct issuer
+  // UID). Neither lives under this profile's custody root; the doctor requires both before the workers start and proves
+  // the worker cannot read them (metadata and access checks only, never the bytes).
+  keyCustody: z.strictObject({ githubApp: keyHolder, issuer: keyHolder }).optional(),
 }).superRefine((config, issue) => {
   if (config.database.login === g5PilotReserved.appLogin) issue.addIssue({ code: 'custom', message: 'telegram_production_isolation' });
   if (g5PilotReserved.namespaces.includes(config.temporal.namespace)) {
@@ -74,6 +80,11 @@ export const TelegramProductionConfigSchema = z.strictObject({
     config.gateFile, config.credentialRoot, config.grantsFile, ...telegramProductionProviderKeys(config)];
   if (!custody.every(path => within(config.custodyRoot, path))
       || config.g5CustodyRoots.some(root => within(root, config.custodyRoot) || within(config.custodyRoot, root))) {
+    issue.addIssue({ code: 'custom', message: 'telegram_production_isolation' });
+  }
+  const keys = config.keyCustody;
+  if (keys && (keys.githubApp.uid === keys.issuer.uid || keys.githubApp.file === keys.issuer.file
+      || [keys.githubApp.file, keys.issuer.file].some(file => within(config.custodyRoot, file)))) {
     issue.addIssue({ code: 'custom', message: 'telegram_production_isolation' });
   }
 });
@@ -140,6 +151,14 @@ export type TelegramProductionDeployment = {
   brain?: ReasoningBrainPorts;
 };
 
+// I6d slice 1: what the doctor may learn about another service's key file. Metadata and an access probe only: the doctor
+// never opens a key. `uid` is this process's UID (the worker's).
+export type KeyCustodyProbe = Readonly<{
+  uid: () => number | undefined;
+  stat: (file: string) => Promise<{ uid: number; mode: number; isFile: boolean; isSymbolicLink: boolean } | undefined>;
+  readable: (file: string) => Promise<boolean>;
+}>;
+
 // The opened host: secrets were read from files and are not kept beyond the clients built from them.
 export type TelegramProductionHost = {
   config: TelegramProductionConfig;
@@ -153,6 +172,7 @@ export type TelegramProductionHost = {
   grant: IngressPolicy['grant'];
   client: Client;
   pollOperator: { externalId: string; sessionId: string };
+  keyCustody: KeyCustodyProbe;
   close(): Promise<void>;
 };
 

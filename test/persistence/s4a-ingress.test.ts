@@ -1,3 +1,4 @@
+import { unusedKeyCustody } from '../fixtures/key-custody.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -309,7 +310,7 @@ async function productionFixtureHost(pool: ConnectionPool, transport: TelegramBo
   return { config, route, bot: config.bot, pool, journal: { head: () => Promise.resolve(genesis) }, transport,
     verifyBot: () => Promise.resolve(), client, grant,
     gate: () => provisioning.gateOpen === false ? Promise.reject(new Error('telegram_gate_closed')) : Promise.resolve(),
-    pollOperator: { externalId: 'poll-service', sessionId: 'poll-service' }, close: () => Promise.resolve() };
+    pollOperator: { externalId: 'poll-service', sessionId: 'poll-service' }, keyCustody: unusedKeyCustody, close: () => Promise.resolve() };
 }
 
 async function telegramIntakeFixture({ routeRows = true, botBound = false, owner = true, route = intakeRoute,

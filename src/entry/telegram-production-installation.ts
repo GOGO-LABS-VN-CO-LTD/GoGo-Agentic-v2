@@ -1,5 +1,6 @@
 import { lstat } from 'node:fs/promises';
 import { id } from '../contracts/scope.ts';
+import { checkClaimedStepDeployment } from '../reasoning/claimed-step.ts';
 import { TelegramIntakeReadersSchema } from '../planning/telegram-intake-evidence.ts';
 import { configureTelegramProduction } from './telegram-production-config.ts';
 import type { TelegramProductionDeployment } from './telegram-production-config.ts';
@@ -8,7 +9,7 @@ import type { TelegramProductionDeployment } from './telegram-production-config.
 // operator-installed module beside this file (as goal-deployment does for the Goal CLI) and configures the entry
 // once. A module someone else can write, or one that returns no deployment, keeps the entry unconfigured.
 export const telegramProductionInstallationCodes = ['telegram_production_installation_untrusted',
-  'telegram_production_installation_unavailable'] as const;
+  'telegram_production_installation_unavailable', 'telegram_production_claimed_bundle'] as const;
 
 export type TelegramProductionLoad = () => TelegramProductionDeployment | Promise<TelegramProductionDeployment>;
 
@@ -22,10 +23,25 @@ function deploymentShape(value: unknown): value is TelegramProductionDeployment 
   return id.safeParse(intakeKeyId).success && TelegramIntakeReadersSchema.safeParse(intakeReaders).success;
 }
 
+// I6d slice 1 (tgp1b-i6d-design.md): ingress of this profile always starts Goals on the claimed path, so the reasoning
+// deployment carries the complete claimed planning bundle (`claimedPlanning`) and its sibling step bundle
+// (`claimedSteps`), every member present. An absent bundle is a refusal here, not "off": a create admitted without it
+// parks for good at `claimed_planning_disabled`. Checked before the entry runs, so before any poll or provider call.
+export function requireTelegramClaimedBundle(reasoning: unknown) {
+  const { claimedPlanning, claimedSteps } = (reasoning ?? {}) as Partial<Record<'claimedPlanning' | 'claimedSteps', unknown>>;
+  const planning = claimedPlanning as Partial<Record<'binding' | 'open', unknown>> | undefined;
+  if (typeof planning?.binding !== 'function' || typeof planning.open !== 'function' || claimedSteps === undefined) {
+    throw new Error('telegram_production_claimed_bundle');
+  }
+  try { checkClaimedStepDeployment(claimedSteps as Parameters<typeof checkClaimedStepDeployment>[0], claimedPlanning); }
+  catch { throw new Error('telegram_production_claimed_bundle'); }
+}
+
 export async function installTelegramProduction(load: TelegramProductionLoad) {
   let deployment: unknown;
   try { deployment = await load(); } catch { throw new Error('telegram_production_installation_unavailable'); }
   if (!deploymentShape(deployment)) throw new Error('telegram_production_installation_unavailable');
+  requireTelegramClaimedBundle(deployment.reasoning);
   configureTelegramProduction(deployment);
 }
 

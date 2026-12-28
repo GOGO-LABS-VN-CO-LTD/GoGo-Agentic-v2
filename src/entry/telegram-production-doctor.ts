@@ -1,4 +1,5 @@
-import { realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, lstat, realpath } from 'node:fs/promises';
 import type { TelegramAddress } from '../contracts/identity.ts';
 import { Client, Connection } from '@temporalio/client';
 import { z } from 'zod';
@@ -22,7 +23,8 @@ import { modelIdentity, reasoningApiReserveMicros } from '../reasoning/routes.ts
 import { readTelegramPlanningManifest, requirePlanningLaunchers } from '../persistence/telegram-planning-manifest.ts';
 import { planningWorkerPrivileges, planningWorkerPurposes } from '../planning/telegram-planning-manifest.ts';
 import { productionCriticRoute, productionPlannerRoute, productionPlanningProviderCodes, requireProductionPlanningProviders } from './production-planning.ts';
-import type { TelegramProductionConfig, TelegramProductionDeployment, TelegramProductionHost } from './telegram-production-config.ts';
+import type { KeyCustodyProbe, TelegramProductionConfig, TelegramProductionDeployment, TelegramProductionHost } from './telegram-production-config.ts';
+import { requireTelegramClaimedBundle } from './telegram-production-installation.ts';
 
 // Each refusal names the check that failed and nothing else: no DSN, token, path or Bot API text.
 export const telegramProductionDoctorCodes = Object.freeze([
@@ -33,6 +35,7 @@ export const telegramProductionDoctorCodes = Object.freeze([
   'telegram_production_temporal', 'telegram_production_owner', 'telegram_production_worker_identity',
   'telegram_production_planning_authority', 'telegram_production_brain_unbound', ...productionPlanningProviderCodes,
   'telegram_production_worker_membership', 'telegram_production_planning_manifest',
+  'telegram_production_claimed_bundle', 'telegram_production_key_custody',
 ] as const);
 
 const isolation = new Set(['telegram_production_isolation']);
@@ -52,6 +55,16 @@ function servesProduction(policy: RolePolicy) {
     && row.channels.includes('gogo_telegram') && row.roles.includes('owner') && row.resourceKinds.includes('goal')
     && row.purposes.includes(purpose)));
 }
+
+// The real probe: lstat metadata and the kernel's own access decision for this process (ACLs included). No bytes read.
+export const hostKeyCustody: KeyCustodyProbe = Object.freeze({
+  uid: () => process.getuid?.(),
+  stat: async (file: string) => {
+    const info = await lstat(file).catch(() => undefined);
+    return info && { uid: info.uid, mode: info.mode, isFile: info.isFile(), isSymbolicLink: info.isSymbolicLink() };
+  },
+  readable: (file: string) => access(file, constants.R_OK).then(() => true, () => false),
+});
 
 // Opens the host from its files. The gate is not read here: the doctor runs while the Owner keeps it closed.
 export async function openTelegramProductionHost(input: unknown, release: string, https: TelegramHttps,
@@ -90,7 +103,7 @@ export async function openTelegramProductionHost(input: unknown, release: string
   const grant = provisionedGrant(config, () => readHostCredential(config.grantsFile, forbidden, 'telegram_host_custody'));
   return { config, route: telegramProductionRoute(config), bot, pool, journal, transport: credentials.transport,
     verifyBot: credentials.verifyBot, gate, grant, client, pollOperator: telegramPollOperator(config, scopeKey(config.scope)),
-    close: async () => { await Promise.allSettled([pool.end(), connection.close()]); } };
+    keyCustody: hostKeyCustody, close: async () => { await Promise.allSettled([pool.end(), connection.close()]); } };
 }
 
 const loginRow = z.object({ login: z.string(), database: z.string() });
@@ -119,6 +132,22 @@ async function custodyIsolated(config: TelegramProductionConfig) {
   return paths.every(path => within(root, path)) && g5.every(path => !within(path, root) && !within(root, path));
 }
 
+// I6d slice 1: the worker (this process, never root) cannot read the GitHub App key or the issuer key. Each key is a
+// regular file (no symlink) owned by its own commissioned UID, distinct from the worker's and from each other, with no
+// group or other permission bits, and the kernel refuses this process read access (which also covers an ACL).
+async function keyCustodyHeld(config: TelegramProductionConfig, probe: KeyCustodyProbe) {
+  const keys = config.keyCustody;
+  const worker = probe.uid();
+  if (!keys || worker === undefined || worker === 0 || keys.githubApp.uid === keys.issuer.uid) return false;
+  for (const holder of [keys.githubApp, keys.issuer]) {
+    if (holder.uid === worker) return false;
+    const info = await probe.stat(holder.file);
+    if (!info || !info.isFile || info.isSymbolicLink || info.uid !== holder.uid || (info.mode & 0o077) !== 0) return false;
+    if (await probe.readable(holder.file)) return false;
+  }
+  return true;
+}
+
 const identity = new Set(['worker:service']);
 const namespaceRow = z.object({ namespaceInfo: z.object({ name: z.string() }) });
 
@@ -126,7 +155,7 @@ const namespaceRow = z.object({ namespaceInfo: z.object({ name: z.string() }) })
 // The commissioned config is the deployment manifest: its database, login, namespace, custody root and pins are
 // checked against what the host actually reaches. `deployment` adds the worker identity, planning and Brain ports.
 export async function doctorTelegramProduction(host: TelegramProductionHost,
-  deployment?: Pick<TelegramProductionDeployment, 'control' | 'brain'>) {
+  deployment?: Pick<TelegramProductionDeployment, 'control' | 'brain' | 'reasoning'>) {
   const { config, route, bot, pool, journal } = host;
   if (!await custodyIsolated(config).catch(() => false)) refuse('telegram_production_isolation');
   const policyDigest = rolePolicyDigest(config.rolePolicy);
@@ -168,6 +197,9 @@ export async function doctorTelegramProduction(host: TelegramProductionHost,
   }, 'telegram_production_planning_authority');
   if (deployment) {
     const { control, brain } = deployment;
+    // I6d slice 1: the claimed bundle the installation required, and the private keys the worker must not read.
+    await check(() => Promise.resolve().then(() => requireTelegramClaimedBundle(deployment.reasoning)), 'telegram_production_claimed_bundle');
+    if (!await keyCustodyHeld(config, host.keyCustody).catch(() => false)) refuse('telegram_production_key_custody');
     const workers = new PrincipalBroker(pool, journal, policyDeployment, control.verifyWorker);
     const worker = await check(async () => {
       const resolved = await workers.resolve(control.workerCredential, config.scope);

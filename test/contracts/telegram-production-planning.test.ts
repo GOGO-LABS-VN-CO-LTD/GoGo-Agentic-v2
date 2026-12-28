@@ -161,7 +161,20 @@ void test('#574 TGP-P1b an installed deployment configures the entry once; a fai
   const config = { profile: 'telegram-production', environmentId: 'tg-production' };
   const control = { intakeKeyId: 'telegram-intake-key', intakeReaders: [{ scope: gogo, principalId: 'planner', actorId: 'planner',
     purpose: 'planning', export: true }] };
-  const deployment = { config, https: () => Promise.reject(new Error('no Bot API')), control, reasoning: {} };
+  // I6d slice 1: the complete claimed bundle (test doubles for the ports; values are later slices).
+  const fn = () => Promise.resolve(undefined);
+  const claimedSteps = { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn } }, receipts: { verify: fn },
+    plannerDispatch: fn, criticDispatch: fn, attester: { attesterUri: 'urn:gogo:attester', cert: 'cert', key: 'key' } };
+  const reasoning = { claimedPlanning: { binding: () => undefined, open: fn }, claimedSteps };
+  const deployment = { config, https: () => Promise.reject(new Error('no Bot API')), control, reasoning };
+  // An absent or partial claimed bundle configures nothing: ingress starts every Goal on the claimed path.
+  for (const partial of [{}, { claimedSteps }, { claimedPlanning: reasoning.claimedPlanning },
+    { ...reasoning, claimedPlanning: { binding: () => undefined } }, { ...reasoning, claimedSteps: { ...claimedSteps, criticDispatch: undefined } },
+    { ...reasoning, claimedSteps: { ...claimedSteps, attester: { attesterUri: 'urn:gogo:attester', cert: 'cert' } } },
+    { ...reasoning, claimedSteps: { ...claimedSteps, observation: { keyId: '', encryption: { seal: fn } } } }]) {
+    await assert.rejects(installTelegramProduction(() => ({ ...deployment, reasoning: partial }) as never),
+      { message: 'telegram_production_claimed_bundle' }, JSON.stringify(Object.keys(partial)));
+  }
   // The intake key and the commissioned readers are part of the installed deployment: absent, empty or duplicated,
   // nothing is configured.
   for (const partial of [{}, { ...control, intakeKeyId: undefined }, { ...control, intakeReaders: [] },

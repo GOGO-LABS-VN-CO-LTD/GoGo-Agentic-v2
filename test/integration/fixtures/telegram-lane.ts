@@ -1,3 +1,4 @@
+import { unusedKeyCustody } from '../../fixtures/key-custody.ts';
 import type { Client } from '@temporalio/client';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../../../src/contracts/digests.ts';
@@ -78,7 +79,8 @@ export async function telegramProductionLaneFixture(admin: ConnectionPool, app: 
   const grant = provisionedGrant(config, () => Promise.resolve(Buffer.from(JSON.stringify({ version: 1, grants: [] }))));
   const host: TelegramProductionHost = { config, route, bot: config.bot, pool: app, journal, transport, client, grant,
     verifyBot: () => Promise.resolve(), gate: () => Promise.resolve(),
-    pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' }, close: () => Promise.resolve() };
+    pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' }, keyCustody: unusedKeyCustody,
+    close: () => Promise.resolve() };
   const intakeCommission = await commissionTelegramIntakeEvidence(admin, gogo, owner.principal.subject, readerTag);
   const { once, lane } = telegramProductionLanes(host, { control: intakeCommission.control });
   const run = (updates: unknown[]) => {

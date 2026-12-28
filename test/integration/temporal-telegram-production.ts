@@ -1,3 +1,4 @@
+import { unusedKeyCustody } from '../fixtures/key-custody.ts';
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
 import { z } from 'zod';
@@ -87,7 +88,8 @@ export async function telegramProductionTemporalCase(t: TestContext, topology: T
   const host = { config, route, bot: config.bot, pool, journal: { head: () => Promise.resolve(genesis) },
     transport, client, grant: provisionedGrant(config, () => Promise.resolve(Buffer.from('{"version":1,"grants":[]}'))),
     verifyBot: () => Promise.resolve(), gate: () => Promise.resolve(),
-    pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' }, close: () => Promise.resolve() };
+    pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' }, keyCustody: unusedKeyCustody,
+    close: () => Promise.resolve() };
   // TGP-P1b: commissioned intake Brain, key and readers; the lane writes each request's direct evidence itself.
   const commissioned = await commissionTelegramIntakeEvidence(topology.admin, gogo, owner, 'temporal-lane');
   const { once, lane } = telegramProductionLanes(host, { control: commissioned.control }, client);

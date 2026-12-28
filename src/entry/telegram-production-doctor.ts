@@ -60,8 +60,11 @@ function servesProduction(policy: RolePolicy) {
 export const hostKeyCustody: KeyCustodyProbe = Object.freeze({
   uid: () => process.getuid?.(),
   stat: async (file: string) => {
-    const info = await lstat(file).catch(() => undefined);
-    return info && { uid: info.uid, mode: info.mode, isFile: info.isFile(), isSymbolicLink: info.isSymbolicLink() };
+    let info: Awaited<ReturnType<typeof lstat>>;
+    try { info = await lstat(file); } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'EACCES' ? 'denied' as const : undefined;
+    }
+    return { uid: info.uid, mode: info.mode, isFile: info.isFile(), isSymbolicLink: info.isSymbolicLink() };
   },
   readable: (file: string) => access(file, constants.R_OK).then(() => true, () => false),
 });
@@ -142,6 +145,10 @@ async function keyCustodyHeld(config: TelegramProductionConfig, probe: KeyCustod
   for (const holder of [keys.githubApp, keys.issuer]) {
     if (holder.uid === worker) return false;
     const info = await probe.stat(holder.file);
+    if (info === 'denied') {
+      if (await probe.readable(holder.file)) return false;
+      continue;
+    }
     if (!info || !info.isFile || info.isSymbolicLink || info.uid !== holder.uid || (info.mode & 0o077) !== 0) return false;
     if (await probe.readable(holder.file)) return false;
   }

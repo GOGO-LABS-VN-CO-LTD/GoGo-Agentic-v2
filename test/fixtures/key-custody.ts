@@ -9,8 +9,8 @@ export const keyCustodyTestConfig = Object.freeze({
 });
 export const keyCustodyWorkerUid = 503;
 
-type Fact = NonNullable<Awaited<ReturnType<KeyCustodyProbe['stat']>>>;
-export function heldKeyCustody(change: { uid?: number | undefined; stat?: (file: string, fact: Fact) => Fact | undefined;
+type Fact = Exclude<Awaited<ReturnType<KeyCustodyProbe['stat']>>, 'denied' | undefined>;
+export function heldKeyCustody(change: { uid?: number | undefined; stat?: (file: string, fact: Fact) => Fact | 'denied' | undefined;
   readable?: (file: string) => boolean } = {}): KeyCustodyProbe {
   const owners = new Map([[keyCustodyTestConfig.githubApp.file, keyCustodyTestConfig.githubApp.uid],
     [keyCustodyTestConfig.issuer.file, keyCustodyTestConfig.issuer.uid]]);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -19,7 +19,7 @@ import { createTelegramProductionWorkers, runTelegramProductionCli, telegramProd
 import { provisionedGrant, TelegramProductionConfigSchema, telegramProductionRoute } from '../../src/entry/telegram-production-config.ts';
 import type { KeyCustodyProbe, TelegramProductionConfig, TelegramProductionDeployment, TelegramProductionHost } from '../../src/entry/telegram-production-config.ts';
 import { heldKeyCustody, keyCustodyTestConfig } from '../fixtures/key-custody.ts';
-import { doctorTelegramProduction, openTelegramProductionHost, parseTelegramProductionConfig } from '../../src/entry/telegram-production-doctor.ts';
+import { doctorTelegramProduction, hostKeyCustody, openTelegramProductionHost, parseTelegramProductionConfig } from '../../src/entry/telegram-production-doctor.ts';
 import { telegramProductionDisabled } from '../../src/entry/telegram-production-lane.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
@@ -168,6 +168,30 @@ const installed = (brain: unknown = { routes: port, credentials: port }) => ({
   attester: { attesterUri: 'urn:gogo:attester', cert: 'cert', key: 'key' } } },
 }) as unknown as Pick<TelegramProductionDeployment, 'control' | 'brain' | 'reasoning'>;
 
+// I6d slice 1: the real probe on real files: metadata of a present key, nothing for a missing one, 'denied' for a key
+// under a directory this process may not search, and the kernel's read decision. Ownership by distinct service UIDs
+// needs real accounts (a mini check); a file this test owns is readable, so the doctor would refuse it.
+void test('#574 I6d host key custody probe reads metadata and access only', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'tg-key-custody-')));
+  t.after(async () => { await chmod(join(root, 'locked'), 0o700).catch(() => undefined); await rm(root, { recursive: true, force: true }); });
+  await writeFile(join(root, 'key.pem'), 'not a key', { mode: 0o600 });
+  const fact = await hostKeyCustody.stat(join(root, 'key.pem'));
+  assert.ok(fact && fact !== 'denied');
+  assert.deepEqual(fact, { uid: process.getuid?.(), mode: fact.mode, isFile: true, isSymbolicLink: false });
+  assert.equal(fact.mode & 0o777, 0o600);
+  assert.equal(await hostKeyCustody.readable(join(root, 'key.pem')), true);
+  assert.equal(await hostKeyCustody.stat(join(root, 'absent.pem')), undefined);
+  await symlink(join(root, 'key.pem'), join(root, 'link.pem'));
+  assert.equal((await hostKeyCustody.stat(join(root, 'link.pem')) as { isSymbolicLink: boolean }).isSymbolicLink, true);
+  await mkdir(join(root, 'locked'));
+  await writeFile(join(root, 'locked', 'key.pem'), 'not a key', { mode: 0o600 });
+  await chmod(join(root, 'locked'), 0o000);
+  if (process.getuid?.() !== 0) {
+    assert.equal(await hostKeyCustody.stat(join(root, 'locked', 'key.pem')), 'denied');
+    assert.equal(await hostKeyCustody.readable(join(root, 'locked', 'key.pem')), false);
+  }
+});
+
 // I6d slice 1 (tgp1b-i6d-design.md): before polling or spend, the doctor refuses a partial claimed bundle and any sign
 // that the worker could read the GitHub App key or the issuer key. Metadata and access facts only.
 void test('#574 I6d doctor refuses a partial claimed bundle and a private key the worker could read', async () => {
@@ -193,6 +217,9 @@ void test('#574 I6d doctor refuses a partial claimed bundle and a private key th
     ['key held by another UID', heldKeyCustody({ stat: (file, fact) => file === githubApp.file ? { ...fact, uid: 777 } : fact })],
     ['symlinked key', heldKeyCustody({ stat: (file, fact) => file === issuer.file ? { ...fact, isSymbolicLink: true, isFile: false } : fact })],
     ['missing key', heldKeyCustody({ stat: (file, fact) => file === issuer.file ? undefined : fact })],
+    // A holder directory the worker cannot search hides the key; that holds only while read access is refused too.
+    ['unsearchable but readable', heldKeyCustody({ stat: (file, fact) => file === issuer.file ? 'denied' : fact,
+      readable: file => file === issuer.file })],
   ];
   for (const [label, keyCustody] of probes) {
     await assert.rejects(doctorTelegramProduction(fakeHost(configInput(), { keyCustody }), installed()),
@@ -215,6 +242,9 @@ void test('#574 I6d doctor refuses a partial claimed bundle and a private key th
   }
   await assert.rejects(doctorTelegramProduction(fakeHost(configInput(), { pinServed: false }), installed()),
     { message: 'telegram_production_planning_manifest' });
+  // A holder directory the worker may not search (lookup EACCES) is held when read access is refused.
+  assert.equal((await doctorTelegramProduction(fakeHost(configInput(), { keyCustody: heldKeyCustody({
+    stat: (file, fact) => file === githubApp.file ? 'denied' : fact }) }), installed())).status, 'ready');
   // Without the commissioned key holders the doctor does not start the workers.
   await assert.rejects(doctorTelegramProduction(fakeHost(configInput(custody, { keyCustody: undefined })), installed()),
     { message: 'telegram_production_key_custody' });

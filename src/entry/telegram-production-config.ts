@@ -156,7 +156,8 @@ export type TelegramProductionDeployment = {
 
 // I6d slice 1: what the doctor may learn about another service's key file. Metadata and an access probe only: the doctor
 // never opens a key. `uid` is this process's UID (the worker's). `stat` answers 'denied' when the worker cannot even
-// look up the path (a holder directory it may not search): stronger than an unreadable file, and not a missing key.
+// look up the path (a holder directory it may not search); the doctor refuses that, since it cannot tell a held key
+// from an absent one or one held by the wrong UID.
 export type KeyCustodyProbe = Readonly<{
   uid: () => number | undefined;
   stat: (file: string) => Promise<{ uid: number; mode: number; isFile: boolean; isSymbolicLink: boolean } | 'denied' | undefined>;

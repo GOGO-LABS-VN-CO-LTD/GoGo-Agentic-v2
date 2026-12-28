@@ -15,6 +15,7 @@ import { openPlannerProvider, productionCriticRoute, productionPlannerRoute, Pro
   requireProductionPlanningProviders, verifiedPlannerTurn } from '../../src/entry/production-planning.ts';
 import { runTelegramProductionCli } from '../../src/entry/telegram-production.ts';
 import { installTelegramProduction } from '../../src/entry/telegram-production-installation.ts';
+import { attesterOtherCa, attesterTestPin, caFingerprintOf } from '../fixtures/attester-pin.ts';
 import { gogo } from './fixtures.ts';
 
 const run = promisify(execFile);
@@ -145,11 +146,11 @@ void test('#574 TGP-P1b the release entry runs its preload and stops at the inst
   // Without the preload the release entry has no deployment.
   assert.deepEqual(parsed((await entryRun(['--import', 'tsx', entry, 'doctor'])).lines),
     [{ status: 'blocked', code: 'telegram_production_config_required' }]);
-  // With it, the preload loads the release's installation module; the uninstalled default refuses, and the entry
-  // never runs.
+  // With it, the preload loads the release's managed loader (I6d F-04); with no commissioned config installed beside
+  // it, the loader refuses in the preload and the entry never runs.
   const preloaded = await entryRun(['--import', 'tsx', '--import', preload, entry, 'doctor']);
   assert.equal(preloaded.code, 1);
-  assert.deepEqual(parsed(preloaded.lines), [{ status: 'blocked', code: 'telegram_production_installation_unavailable' }]);
+  assert.deepEqual(parsed(preloaded.lines), [{ status: 'blocked', code: 'telegram_production_config_required' }]);
 });
 
 void test('#574 TGP-P1b an installed deployment configures the entry once; a failing or partial module configures nothing', async () => {
@@ -164,13 +165,17 @@ void test('#574 TGP-P1b an installed deployment configures the entry once; a fai
   // I6d slice 1: the complete claimed bundle (test doubles for the ports; values are later slices).
   const fn = () => Promise.resolve(undefined);
   const claimedSteps = { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn } }, receipts: { verify: fn },
-    plannerDispatch: fn, criticDispatch: fn, attester: { attesterUri: 'urn:gogo:attester', cert: 'cert', key: 'key' } };
+    plannerDispatch: fn, criticDispatch: fn, attester: attesterTestPin };
   const reasoning = { claimedPlanning: { binding: () => undefined, open: fn }, claimedSteps };
   const deployment = { config, https: () => Promise.reject(new Error('no Bot API')), control, reasoning };
   // An absent or partial claimed bundle configures nothing: ingress starts every Goal on the claimed path.
   for (const partial of [{}, { claimedSteps }, { claimedPlanning: reasoning.claimedPlanning },
     { ...reasoning, claimedPlanning: { binding: () => undefined } }, { ...reasoning, claimedSteps: { ...claimedSteps, criticDispatch: undefined } },
-    { ...reasoning, claimedSteps: { ...claimedSteps, attester: { attesterUri: 'urn:gogo:attester', cert: 'cert' } } },
+    { ...reasoning, claimedSteps: { ...claimedSteps, attester: { ...attesterTestPin, key: undefined } } },
+    // F-01: no CA, no fingerprint, or a fingerprint of another CA.
+    { ...reasoning, claimedSteps: { ...claimedSteps, attester: { ...attesterTestPin, ca: undefined } } },
+    { ...reasoning, claimedSteps: { ...claimedSteps, attester: { ...attesterTestPin, caFingerprint: undefined } } },
+    { ...reasoning, claimedSteps: { ...claimedSteps, attester: { ...attesterTestPin, caFingerprint: caFingerprintOf(attesterOtherCa) } } },
     { ...reasoning, claimedSteps: { ...claimedSteps, observation: { keyId: '', encryption: { seal: fn } } } }]) {
     await assert.rejects(installTelegramProduction(() => ({ ...deployment, reasoning: partial }) as never),
       { message: 'telegram_production_claimed_bundle' }, JSON.stringify(Object.keys(partial)));

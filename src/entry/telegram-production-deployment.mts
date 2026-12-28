@@ -1,11 +1,15 @@
-import { deny } from '../contracts/scope.ts';
+import { loadManagedTelegramProduction } from './telegram-production-managed.ts';
+import type { TelegramProductionAdapters } from './telegram-production-managed.ts';
 import type { TelegramProductionDeployment } from './telegram-production-config.ts';
 
-// The managed release supplies its own installation module: worker identities, planning and provider ports.
-// I6d slice 1: whatever module is installed here, the installation refuses it without the complete claimed planning
-// and step bundles, and the doctor (run before any poll or worker) refuses unless the installed planning manifest is
-// the Owner-reviewed artifact pinned in the config and the worker cannot read the GitHub App or issuer key. The ports
-// themselves arrive with slices 2-5; until then this default stays closed.
-export default function load(): TelegramProductionDeployment | Promise<TelegramProductionDeployment> {
-  return deny('telegram_production_installation_unavailable');
+// I6d slice 1 F-04: the managed release module. It loads the commissioned config installed beside it
+// (`telegram-production.config.json`, root- or service-owned, not group/other-writable) and composes the deployment
+// from the commissioned adapters, then validates it. The adapters are the concrete ports of slices 2-5 and none is
+// registered yet, so this release refuses with `telegram_production_port_required:<port>` before any poll or spend.
+// Whatever it returns, the installation and the doctor still apply their own checks.
+export const telegramProductionAdapters: TelegramProductionAdapters = Object.freeze({});
+
+export default function load(): Promise<TelegramProductionDeployment> {
+  return loadManagedTelegramProduction({ configFile: new URL('./telegram-production.config.json', import.meta.url),
+    adapters: telegramProductionAdapters });
 }

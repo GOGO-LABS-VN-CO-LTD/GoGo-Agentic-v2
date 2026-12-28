@@ -1,4 +1,6 @@
+import { X509Certificate } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
+import { pinnedCa } from '../brain/broker-ipc-wire.ts';
 import { id } from '../contracts/scope.ts';
 import { checkClaimedStepDeployment } from '../reasoning/claimed-step.ts';
 import { TelegramIntakeReadersSchema } from '../planning/telegram-intake-evidence.ts';
@@ -9,7 +11,8 @@ import type { TelegramProductionDeployment } from './telegram-production-config.
 // operator-installed module beside this file (as goal-deployment does for the Goal CLI) and configures the entry
 // once. A module someone else can write, or one that returns no deployment, keeps the entry unconfigured.
 export const telegramProductionInstallationCodes = ['telegram_production_installation_untrusted',
-  'telegram_production_installation_unavailable', 'telegram_production_claimed_bundle'] as const;
+  'telegram_production_installation_unavailable', 'telegram_production_claimed_bundle', 'telegram_production_config_required',
+  'telegram_production_config', 'telegram_production_isolation'] as const;
 
 export type TelegramProductionLoad = () => TelegramProductionDeployment | Promise<TelegramProductionDeployment>;
 
@@ -33,13 +36,29 @@ export function requireTelegramClaimedBundle(reasoning: unknown) {
   if (typeof planning?.binding !== 'function' || typeof planning.open !== 'function' || claimedSteps === undefined) {
     throw new Error('telegram_production_claimed_bundle');
   }
-  try { checkClaimedStepDeployment(claimedSteps as Parameters<typeof checkClaimedStepDeployment>[0], claimedPlanning); }
-  catch { throw new Error('telegram_production_claimed_bundle'); }
+  try {
+    checkClaimedStepDeployment(claimedSteps as Parameters<typeof checkClaimedStepDeployment>[0], claimedPlanning);
+    // I6d slice 1 F-01: the attester client pins exactly one CA by fingerprint when it connects; prove it here, before
+    // any poll: a CA certificate (CA:TRUE) whose SHA-256 fingerprint is the commissioned one, inside its validity window.
+    const pin = (claimedSteps as { attester?: Partial<Record<'ca' | 'caFingerprint', unknown>> }).attester;
+    if (!Buffer.isBuffer(pin?.ca) || typeof pin.caFingerprint !== 'string') throw new Error('attester_ca');
+    const authority = new X509Certificate(pinnedCa({ ca: pin.ca, caFingerprint: pin.caFingerprint }));
+    const now = Date.now();
+    if (!(Date.parse(authority.validFrom) <= now && now < Date.parse(authority.validTo))) throw new Error('attester_ca');
+  } catch { throw new Error('telegram_production_claimed_bundle'); }
 }
+
+// F-04: the managed loader's own refusals are public codes (no path or text); anything else stays unavailable.
+const loaderCodes = new Set<string>(['telegram_production_config_required', 'telegram_production_installation_untrusted',
+  'telegram_production_config', 'telegram_production_isolation', 'telegram_production_claimed_bundle']);
+export const telegramProductionLoaderRefusal = (error: unknown) => error instanceof Error
+  && (loaderCodes.has(error.message) || /^telegram_production_port_required:[a-z]+$/u.test(error.message)) ? error.message : undefined;
 
 export async function installTelegramProduction(load: TelegramProductionLoad) {
   let deployment: unknown;
-  try { deployment = await load(); } catch { throw new Error('telegram_production_installation_unavailable'); }
+  try { deployment = await load(); } catch (error) {
+    throw new Error(telegramProductionLoaderRefusal(error) ?? 'telegram_production_installation_unavailable');
+  }
   if (!deploymentShape(deployment)) throw new Error('telegram_production_installation_unavailable');
   requireTelegramClaimedBundle(deployment.reasoning);
   configureTelegramProduction(deployment);

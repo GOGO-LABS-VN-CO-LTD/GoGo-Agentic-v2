@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { access, lstat, realpath } from 'node:fs/promises';
+import { access, lstat, readFile, realpath } from 'node:fs/promises';
 import type { TelegramAddress } from '../contracts/identity.ts';
 import { Client, Connection } from '@temporalio/client';
 import { z } from 'zod';
@@ -18,7 +18,7 @@ import { requireG5AppLogin } from './g5-app-login.ts';
 import { hostOwnerGateOpen, readHostCredential } from './g5-host-files.ts';
 import { ManagedTelegramBotSchema } from './telegram-config.ts';
 import { TelegramProductionConfigSchema, telegramPollOperator, telegramProductionRoute } from './telegram-production-config.ts';
-import { provisionedGrant, telegramProductionProviderKeys, within } from './telegram-production-config.ts';
+import { provisionedGrant, TelegramProductionGrantsSchema, telegramProductionProviderKeys, within } from './telegram-production-config.ts';
 import { modelIdentity, reasoningApiReserveMicros } from '../reasoning/routes.ts';
 import { readTelegramPlanningManifest, requirePlanningLaunchers } from '../persistence/telegram-planning-manifest.ts';
 import { planningWorkerPrivileges, planningWorkerPurposes } from '../planning/telegram-planning-manifest.ts';
@@ -35,7 +35,7 @@ export const telegramProductionDoctorCodes = Object.freeze([
   'telegram_production_temporal', 'telegram_production_owner', 'telegram_production_worker_identity',
   'telegram_production_planning_authority', 'telegram_production_brain_unbound', ...productionPlanningProviderCodes,
   'telegram_production_worker_membership', 'telegram_production_planning_manifest',
-  'telegram_production_claimed_bundle', 'telegram_production_key_custody',
+  'telegram_production_claimed_bundle', 'telegram_production_key_custody', 'telegram_production_grants',
 ] as const);
 
 const isolation = new Set(['telegram_production_isolation']);
@@ -144,16 +144,20 @@ async function keyCustodyHeld(config: TelegramProductionConfig, probe: KeyCustod
   if (!keys || worker === undefined || worker === 0 || keys.githubApp.uid === keys.issuer.uid) return false;
   for (const holder of [keys.githubApp, keys.issuer]) {
     if (holder.uid === worker) return false;
+    // F-02: a lookup the worker may not make (EACCES on an ancestor) hides an absent key and a key held by the wrong
+    // UID just as well as a held one, so it proves nothing: custody needs the key's own metadata. The holder directory
+    // is searchable by the worker; the key file itself is not readable.
     const info = await probe.stat(holder.file);
-    if (info === 'denied') {
-      if (await probe.readable(holder.file)) return false;
-      continue;
-    }
-    if (!info || !info.isFile || info.isSymbolicLink || info.uid !== holder.uid || (info.mode & 0o077) !== 0) return false;
+    if (!info || info === 'denied' || !info.isFile || info.isSymbolicLink || info.uid !== holder.uid || (info.mode & 0o077) !== 0) return false;
     if (await probe.readable(holder.file)) return false;
   }
   return true;
 }
+
+// F-03: the authoritative grant row the gate reads per use (`v2.policy_caller_grants`, which already requires a live,
+// unexpired, unrevoked grant to this caller), read back at startup for every provisioned reference.
+const grantRow = z.object({ body: z.object({ grantId: z.string(), revision: z.number(), revokeEpoch: z.number(),
+  expiresAt: z.iso.datetime({ offset: true }) }) });
 
 const identity = new Set(['worker:service']);
 const namespaceRow = z.object({ namespaceInfo: z.object({ name: z.string() }) });
@@ -190,11 +194,34 @@ export async function doctorTelegramProduction(host: TelegramProductionHost,
   // The route Owner holds an active owner membership reachable from Telegram in this Product.
   const owners = new PrincipalBroker(pool, journal, policyDeployment, (address: TelegramAddress) => Promise.resolve({
     channel: 'gogo_telegram', externalId: address.userId, sessionId: config.senderSessionId, telegram: address }), config.scope);
-  const routeOwner = await check(async () => {
+  const ownerContext = await check(async () => {
     const owner = await owners.resolve({ botId: bot.botId, chatId: route.chatId, topicId: '1', userId: route.ownerUserId }, config.scope);
     if (owner.channel !== 'gogo_telegram' || owner.principal.role !== 'owner') throw new Error('owner');
-    return owner.principal.subject;
+    return owner;
   }, 'telegram_production_owner');
+  const routeOwner = ownerContext.principal.subject;
+  // I6d slice 1 F-03: every provisioned grant reference (the Owner's Topic commands) is live in the database now, read
+  // as the Owner would use it, so an expired, revoked or reissued reference keeps the service down before polling.
+  // The per-use gate check stays: a grant can still expire or be revoked after startup. A missing file provisions none.
+  await check(async () => {
+    const bytes = await readFile(config.grantsFile).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    });
+    const provisioned = bytes === undefined ? [] : TelegramProductionGrantsSchema.parse(JSON.parse(bytes.toString('utf8'))).grants;
+    if (!provisioned.length) return;
+    await owners.transactions.run(ownerContext, { purpose: 'owner-review', action: 'read' }, async sql => {
+      for (const { goalId, operation, grant } of provisioned) {
+        const { rows } = await sql.query('SELECT body FROM v2.policy_caller_grants($1,$2,$3,$4,$5,$6,$7)',
+          [scopeKey(config.scope), grant.grantId, grant.revision, grant.revokeEpoch, 'goal', goalId, operation]);
+        const leaf = rows.length ? grantRow.safeParse(rows[0]) : undefined;
+        if (!leaf?.success || leaf.data.body.grantId !== grant.grantId || leaf.data.body.revision !== grant.revision
+            || leaf.data.body.revokeEpoch !== grant.revokeEpoch || Date.parse(leaf.data.body.expiresAt) <= Date.now()) {
+          throw new Error('grant');
+        }
+      }
+    });
+  }, 'telegram_production_grants');
   // The intake definers that commit a Goal and bind its Topic are reachable from this login.
   await check(async () => {
     const { rows } = await withConnection(pool, sql => sql.query(`SELECT

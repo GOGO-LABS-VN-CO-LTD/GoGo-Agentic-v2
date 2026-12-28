@@ -19,6 +19,11 @@ import { createTelegramProductionWorkers, runTelegramProductionCli, telegramProd
 import { provisionedGrant, TelegramProductionConfigSchema, telegramProductionRoute } from '../../src/entry/telegram-production-config.ts';
 import type { KeyCustodyProbe, TelegramProductionConfig, TelegramProductionDeployment, TelegramProductionHost } from '../../src/entry/telegram-production-config.ts';
 import { heldKeyCustody, keyCustodyTestConfig } from '../fixtures/key-custody.ts';
+import { attesterOtherCa, attesterTestPin, caFingerprintOf } from '../fixtures/attester-pin.ts';
+import { loadManagedTelegramProduction, telegramProductionManagedPorts } from '../../src/entry/telegram-production-managed.ts';
+import type { TelegramProductionAdapters } from '../../src/entry/telegram-production-managed.ts';
+import { telegramProductionAdapters } from '../../src/entry/telegram-production-deployment.mts';
+import { installTelegramProduction } from '../../src/entry/telegram-production-installation.ts';
 import { doctorTelegramProduction, hostKeyCustody, openTelegramProductionHost, parseTelegramProductionConfig } from '../../src/entry/telegram-production-doctor.ts';
 import { telegramProductionDisabled } from '../../src/entry/telegram-production-lane.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
@@ -60,6 +65,8 @@ function configInput(root = custody, overrides: Record<string, unknown> = {}) {
 type Facts = { appOnly?: boolean; login?: string; database?: string; dbDigest?: string; route?: boolean; botBound?: boolean;
   owner?: boolean; planning?: boolean; workerPrivileges?: string[]; workerPurposes?: string[];
   manifest?: (config: TelegramProductionConfig) => SignedTelegramPlanningManifest | null;
+  // F-03: the authoritative caller-grant rows for one provisioned reference (default: live for a day).
+  callerGrants?: (args: unknown[]) => Record<string, unknown>[];
   launcher?: Parameters<typeof planningLauncherRows>[2] };
 
 // The deployment's pinned Owner key (test key) and the planning manifest it signed for the profile's route.
@@ -71,6 +78,8 @@ const manifestFor = (config: TelegramProductionConfig, change: (claims: Telegram
   return signPlanningManifest(claims, ownerKey.privateKey);
 };
 
+// Every caller-grant lookup the fakes answered (F-03): proves the preflight read each provisioned reference.
+const callerGrants: unknown[][] = [];
 function fakePool(config: TelegramProductionConfig, facts: Facts = {}): ConnectionPool {
   return {
     end: () => Promise.resolve(),
@@ -85,6 +94,10 @@ function fakePool(config: TelegramProductionConfig, facts: Facts = {}): Connecti
           const signed = (facts.manifest ?? manifestFor)(config);
           if (signed) rows.push({ revision: signed.claims.revision, manifest_digest: sha256(telegramPlanningManifestBytes(signed.claims)),
             signer_digest: signed.claims.signerKeyId, body: signed });
+        } else if (statement.includes('v2.policy_caller_grants(')) {
+          callerGrants.push(args);
+          rows.push(...(facts.callerGrants ?? (([, grantId, revision, revokeEpoch]) => [{ body: { grantId, revision: Number(revision),
+            revokeEpoch: Number(revokeEpoch), expiresAt: new Date(Date.now() + 86_400_000).toISOString() } }]))(args));
         } else if (statement.includes('FROM v2.tool_manifests t JOIN v2.tool_enablement e')) {
           rows.push(...planningLauncherRows(config.scope, args, facts.launcher));
         } else if (statement.includes('privileges, purposes::text[] AS purposes FROM v2.policy_facts') && actor === 'worker') {
@@ -165,8 +178,86 @@ const installed = (brain: unknown = { routes: port, credentials: port }) => ({
   // I6d slice 1: the complete claimed bundle (test doubles; the port values are later slices).
   reasoning: { claimedPlanning: { binding: port, open: port }, claimedSteps: { observation: { keyId: 'claimed-observation-v1',
     encryption: { seal: port } }, receipts: { verify: port }, plannerDispatch: port, criticDispatch: port,
-  attester: { attesterUri: 'urn:gogo:attester', cert: 'cert', key: 'key' } } },
+  attester: attesterTestPin } },
 }) as unknown as Pick<TelegramProductionDeployment, 'control' | 'brain' | 'reasoning'>;
+
+// I6d slice 1 F-03 (Astra ruling 3): before polling, every provisioned grant reference is read back from the
+// authoritative caller-grant function as the Owner uses it. The manifest stays valid; only the grant changes.
+void test('#574 I6d doctor refuses an expired, revoked or reissued provisioned grant before polling', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'tg-production-grants-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const grant = { grantId: 'status-grant-1', revision: 1, revokeEpoch: 1 };
+  await writeFile(join(root, 'grants.json'), JSON.stringify({ version: 1, grants: [{ goalId: 'goal-1',
+    operation: 'telegram.command.goal-status', grant }] }));
+  callerGrants.length = 0;
+  assert.equal((await doctorTelegramProduction(fakeHost(configInput(root)), installed())).status, 'ready');
+  assert.deepEqual(callerGrants, [[scopeKey(gogo), 'status-grant-1', 1, 1, 'goal', 'goal-1', 'telegram.command.goal-status']]);
+  const body = (change: Record<string, unknown>) => () => [{ body: { ...grant, expiresAt: new Date(Date.now() + 86_400_000).toISOString(), ...change } }];
+  for (const [label, callerGrants] of [
+    // The database no longer returns it as live (expired, revoked or not this caller's).
+    ['not live', () => []],
+    ['expired', body({ expiresAt: new Date(Date.now() - 1).toISOString() })],
+    ['another revision', body({ revision: 2 })],
+    ['another revoke epoch', body({ revokeEpoch: 2 })],
+  ] as const) {
+    await assert.rejects(doctorTelegramProduction(fakeHost(configInput(root), { callerGrants }), installed()),
+      { message: 'telegram_production_grants' }, label);
+  }
+  // A provisioning file that is not the strict schema refuses; a missing one provisions nothing.
+  await writeFile(join(root, 'grants.json'), JSON.stringify({ version: 1, grants: [{ goalId: 'goal-1', grant }] }));
+  await assert.rejects(doctorTelegramProduction(fakeHost(configInput(root)), installed()), { message: 'telegram_production_grants' });
+});
+
+// I6d slice 1 F-04: the managed loader reads the commissioned config beside the release module, refuses a file it
+// cannot trust, composes the deployment from the commissioned adapters, refuses the first missing port and validates
+// the claimed bundle. The release registers no adapter yet (slices 2-5), so its default stops at the first port.
+void test('#574 I6d managed loader loads, validates and refuses missing ports before the entry runs', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'tg-production-managed-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'telegram-production.config.json');
+  const uid = process.getuid?.();
+  const ready = installed();
+  const adapters = { https: () => () => Promise.reject(new Error('no Bot API')), control: () => ready.control,
+    reasoning: () => ready.reasoning, brain: () => ready.brain } as unknown as TelegramProductionAdapters;
+  const load = (change: Partial<Record<keyof TelegramProductionAdapters, unknown>> = {}) =>
+    loadManagedTelegramProduction({ configFile: file, adapters: { ...adapters, ...change } as TelegramProductionAdapters, uid });
+  await assert.rejects(load(), { message: 'telegram_production_config_required' });
+  await writeFile(file, '{', { mode: 0o600 });
+  await assert.rejects(load(), { message: 'telegram_production_config' });
+  await writeFile(file, JSON.stringify({ ...configInput(), extra: true }));
+  await assert.rejects(load(), { message: 'telegram_production_config' });
+  await writeFile(file, JSON.stringify(configInput(custody, { gateFile: join(g5Root, 'gate') })));
+  await assert.rejects(load(), { message: 'telegram_production_isolation' });
+  await writeFile(file, JSON.stringify(configInput()));
+  // Someone else can write it, it is a link, or it belongs to another UID: untrusted.
+  await chmod(file, 0o620);
+  await assert.rejects(load(), { message: 'telegram_production_installation_untrusted' });
+  await chmod(file, 0o600);
+  await symlink(file, join(root, 'link.json'));
+  await assert.rejects(loadManagedTelegramProduction({ configFile: join(root, 'link.json'), adapters, uid }),
+    { message: 'telegram_production_installation_untrusted' });
+  if (uid !== 0) {
+    await assert.rejects(loadManagedTelegramProduction({ configFile: file, adapters, uid: (uid ?? 0) + 1 }),
+      { message: 'telegram_production_installation_untrusted' });
+  }
+  // Each missing port refuses by name; the release default registers none, so it refuses at the first.
+  assert.deepEqual(telegramProductionManagedPorts, ['https', 'control', 'reasoning', 'brain']);
+  for (const port of telegramProductionManagedPorts) {
+    await assert.rejects(load({ [port]: undefined }), { message: 'telegram_production_port_required:' + port });
+  }
+  await assert.rejects(loadManagedTelegramProduction({ configFile: file, adapters: telegramProductionAdapters, uid }),
+    { message: 'telegram_production_port_required:https' });
+  // The installation surfaces the loader's code (no path or text) instead of a bare "unavailable".
+  await assert.rejects(installTelegramProduction(() => loadManagedTelegramProduction({ configFile: file, adapters: telegramProductionAdapters, uid })),
+    { message: 'telegram_production_port_required:https' });
+  // A partial claimed bundle from the reasoning adapter refuses at validation.
+  await assert.rejects(load({ reasoning: () => ({ ...ready.reasoning, claimedSteps: undefined }) }), { message: 'telegram_production_claimed_bundle' });
+  const deployment = await load();
+  assert.deepEqual(deployment.config, parseTelegramProductionConfig(configInput()));
+  assert.equal(deployment.control, ready.control);
+  assert.equal(deployment.reasoning, ready.reasoning);
+  assert.equal(deployment.brain, ready.brain);
+});
 
 // I6d slice 1: the real probe on real files: metadata of a present key, nothing for a missing one, 'denied' for a key
 // under a directory this process may not search, and the kernel's read decision. Ownership by distinct service UIDs
@@ -185,10 +276,28 @@ void test('#574 I6d host key custody probe reads metadata and access only', asyn
   assert.equal((await hostKeyCustody.stat(join(root, 'link.pem')) as { isSymbolicLink: boolean }).isSymbolicLink, true);
   await mkdir(join(root, 'locked'));
   await writeFile(join(root, 'locked', 'key.pem'), 'not a key', { mode: 0o600 });
+  await writeFile(join(root, 'locked', 'key2.pem'), 'not a key', { mode: 0o600 });
   await chmod(join(root, 'locked'), 0o000);
   if (process.getuid?.() !== 0) {
     assert.equal(await hostKeyCustody.stat(join(root, 'locked', 'key.pem')), 'denied');
     assert.equal(await hostKeyCustody.readable(join(root, 'locked', 'key.pem')), false);
+    // F-02 on real files: under a directory the worker cannot search, an absent key and a key held by the wrong UID
+    // (this process) both look like a held one to the access probe; the doctor refuses both.
+    const worker = process.getuid?.() ?? 0;
+    const locked = (name: string) => join(root, 'locked', name);
+    for (const keyCustody of [
+      // Both keys absent.
+      { githubApp: { file: locked('absent.pem'), uid: worker + 1 }, issuer: { file: locked('absent2.pem'), uid: worker + 2 } },
+      // Both keys present but held by this process, not by their commissioned UIDs.
+      { githubApp: { file: locked('key.pem'), uid: worker + 1 }, issuer: { file: locked('key2.pem'), uid: worker + 2 } },
+    ]) {
+      await assert.rejects(doctorTelegramProduction(fakeHost(configInput(custody, { keyCustody }), { keyCustody: hostKeyCustody }), installed()),
+        { message: 'telegram_production_key_custody' });
+    }
+    for (const file of [join(root, 'locked', 'absent.pem'), join(root, 'locked', 'key.pem')]) {
+      assert.equal(await hostKeyCustody.stat(file), 'denied');
+      assert.equal(await hostKeyCustody.readable(file), false);
+    }
   }
 });
 
@@ -200,7 +309,11 @@ void test('#574 I6d doctor refuses a partial claimed bundle and a private key th
   const full = installed();
   const steps = (full.reasoning as unknown as { claimedSteps: Record<string, unknown> }).claimedSteps;
   for (const reasoning of [{}, { claimedSteps: steps }, { claimedPlanning: { binding: port, open: port } },
-    { claimedPlanning: { binding: port, open: port }, claimedSteps: { ...steps, receipts: {} } }]) {
+    { claimedPlanning: { binding: port, open: port }, claimedSteps: { ...steps, receipts: {} } },
+    // F-01: the attester CA or its fingerprint missing, a fingerprint of another CA, or a leaf in place of the CA.
+    ...[{ ca: undefined }, { caFingerprint: undefined }, { caFingerprint: caFingerprintOf(attesterOtherCa) },
+      { ca: attesterOtherCa }, { ca: attesterTestPin.cert, caFingerprint: caFingerprintOf(attesterTestPin.cert) }]
+      .map(change => ({ claimedPlanning: { binding: port, open: port }, claimedSteps: { ...steps, attester: { ...attesterTestPin, ...change } } }))]) {
     await assert.rejects(doctorTelegramProduction(fakeHost(configInput()), { ...full, reasoning } as never),
       { message: 'telegram_production_claimed_bundle' });
   }
@@ -217,9 +330,10 @@ void test('#574 I6d doctor refuses a partial claimed bundle and a private key th
     ['key held by another UID', heldKeyCustody({ stat: (file, fact) => file === githubApp.file ? { ...fact, uid: 777 } : fact })],
     ['symlinked key', heldKeyCustody({ stat: (file, fact) => file === issuer.file ? { ...fact, isSymbolicLink: true, isFile: false } : fact })],
     ['missing key', heldKeyCustody({ stat: (file, fact) => file === issuer.file ? undefined : fact })],
-    // A holder directory the worker cannot search hides the key; that holds only while read access is refused too.
+    // F-02: a holder directory the worker cannot search hides the key's metadata: refused, readable or not.
     ['unsearchable but readable', heldKeyCustody({ stat: (file, fact) => file === issuer.file ? 'denied' : fact,
       readable: file => file === issuer.file })],
+    ['unsearchable', heldKeyCustody({ stat: (file, fact) => file === githubApp.file ? 'denied' : fact })],
   ];
   for (const [label, keyCustody] of probes) {
     await assert.rejects(doctorTelegramProduction(fakeHost(configInput(), { keyCustody }), installed()),
@@ -242,9 +356,6 @@ void test('#574 I6d doctor refuses a partial claimed bundle and a private key th
   }
   await assert.rejects(doctorTelegramProduction(fakeHost(configInput(), { pinServed: false }), installed()),
     { message: 'telegram_production_planning_manifest' });
-  // A holder directory the worker may not search (lookup EACCES) is held when read access is refused.
-  assert.equal((await doctorTelegramProduction(fakeHost(configInput(), { keyCustody: heldKeyCustody({
-    stat: (file, fact) => file === githubApp.file ? 'denied' : fact }) }), installed())).status, 'ready');
   // Without the commissioned key holders the doctor does not start the workers.
   await assert.rejects(doctorTelegramProduction(fakeHost(configInput(custody, { keyCustody: undefined })), installed()),
     { message: 'telegram_production_key_custody' });

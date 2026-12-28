@@ -4,12 +4,14 @@ import { ServiceError, isGrpcServiceError } from '@temporalio/client';
 import { ZodError, z } from 'zod';
 import type { GoalPath } from '../contracts/scope.ts';
 import type { GoalOrder } from './store.ts';
-import { incidentSchema, WorkflowBlockSchema } from './workflows/schema.ts';
+import { claimedStepAskSchema, incidentSchema, WorkflowBlockSchema } from './workflows/schema.ts';
 import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
 import { PolicyDenied } from '../persistence/policy.ts';
 import { anchorSchema, ensureEnvelope, goalRefSchema, reasoningAnchorSchema, reasoningResultSchema, stepSchema, turnSchema, waitRefSchema } from './wire.ts';
 import { blockReasons, classifyRecoveryFailure, REASONING_RECONCILIATION_REQUIRED } from './workflows/protocol.ts';
-import type { BlockReason, ControlActivities, Operation, ReasoningActivities, RecoveryActivities, Turn } from './workflows/protocol.ts';
+import type { BlockReason, ClaimedActivities, ControlActivities, Operation, ReasoningActivities, RecoveryActivities, Turn } from './workflows/protocol.ts';
+import type { ClaimedStepAsk, ClaimedStepReply } from './workflows/claimed-planning.ts';
+import type { PlanningClaimInput } from '../persistence/telegram-planning-claim.ts';
 
 type ReasoningInput = {
   path: GoalPath; commandId: string; expectedRevision: number; signal: AbortSignal; progress(): void;
@@ -132,8 +134,35 @@ export function controlActivities(order: GoalOrder): ControlActivities & Omit<Re
   };
 }
 
-export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWorkflowDispatch?: CheckWorkflowDispatch):
-  ReasoningActivities & Pick<RecoveryActivities, 'runRecoveryTurn' | 'cleanupRecovery'> {
+// I6c-3 step 3: the claimed planning step runner (src/reasoning/claimed-step.ts runClaimedStep over the worker's ports).
+export type ClaimedStepRunner = (create: PlanningClaimInput, ask: ClaimedStepAsk, signal: AbortSignal) => Promise<ClaimedStepReply>;
+const CLAIMED_HEARTBEAT_MS = 1_000;
+
+// Registered on every reasoning worker; only a Goal started on the claimed path calls it. A worker without the claimed
+// bundle answers a durable park instead of an unregistered activity, so the workflow stops rather than retrying.
+export function claimedActivities(order: Pick<GoalOrder, 'claimedCreate'>, runner?: ClaimedStepRunner): ClaimedActivities {
+  return {
+    claimedPlanningStep: (rawRef, rawAsk) => bounded(async () => {
+      const ref = parseInput(goalRefSchema, rawRef);
+      const ask = parseInput(claimedStepAskSchema, rawAsk);
+      if (!runner) return { kind: 'parked', stage: 'handoff', code: 'claimed_planning_disabled' } as const;
+      const create = await order.claimedCreate(ref, ask.create);
+      if (!create) return { kind: 'parked', stage: 'handoff', code: 'unclaimable' } as const;
+      // Heartbeats carry cancellation into the step (pause, cancel, a rollover's scope cancel).
+      const { cancellationSignal } = Context.current();
+      heartbeat({ step: ask.kind });
+      const beat = setInterval(() => heartbeat({ step: ask.kind }), CLAIMED_HEARTBEAT_MS);
+      try {
+        return await runner(create, ask, cancellationSignal);
+      } finally {
+        clearInterval(beat);
+      }
+    }),
+  };
+}
+
+export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWorkflowDispatch?: CheckWorkflowDispatch,
+  claimed?: ClaimedStepRunner): ReasoningActivities & Pick<RecoveryActivities, 'runRecoveryTurn' | 'cleanupRecovery'> & ClaimedActivities {
   const actions: ReasoningActivities = {
     cancelWaiter: input => bounded(() => {
       const { ref, trigger } = parseInput(reasoningAnchorSchema, input);
@@ -199,7 +228,7 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWo
     }
     return outcome;
   }
-  return { ...actions,
+  return { ...actions, ...claimedActivities(order, claimed),
     runRecoveryTurn: async (anchor, turn) => {
       const input = parseInput(anchorSchema, anchor);
       const proof = parseInput(turnSchema, turn);

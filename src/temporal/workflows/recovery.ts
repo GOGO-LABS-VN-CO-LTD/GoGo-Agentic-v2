@@ -1,9 +1,11 @@
 import { CancellationScope, condition, continueAsNew, defineSignal, isCancellation, log, patched, proxyActivities, setHandler, uuid4, workflowInfo } from '@temporalio/workflow';
 import type { QueryDefinition, SignalDefinition } from '@temporalio/workflow';
 import { POLL_MS, RECOVERY_POLL_MS, REDRIVE_SIGNAL, reduce, shouldRollover, terminal } from './protocol.ts';
-import type { Anchor, BlockReason, ControlActivities, Incident, InvocationBudget, Operation, Pending, Recovery, RecoveryActivities,
+import type { Anchor, BlockReason, ClaimedActivities, ControlActivities, Incident, InvocationBudget, Operation, Pending, Recovery, RecoveryActivities,
   RecoveryFailure, RecoveryProgress, Snapshot, Turn } from './protocol.ts';
 import { validateActivityReply, validateCommitReply } from './schema.ts';
+import { claimedNext, recordClaimedStep } from './claimed-planning.ts';
+import type { ClaimedStepAsk } from './claimed-planning.ts';
 import { nextInvocationFailure, transitionRetry, workflowFailure } from './retry.ts';
 import type { GoalStart } from './goal-driver.ts';
 import { activityDefaults } from './timing.ts';
@@ -46,6 +48,14 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
   });
   const cleanup = proxyActivities<RecoveryActivities>({
     taskQueue: state.reasoningQueue, ...activityDefaults.cleanup,
+  });
+  // TGP-P1b I6c-3 step 3 (tgp1b-i6c-design.md §3): a Goal started on the claimed planning path (pinned in the snapshot
+  // at start) plans through the claimed steps on the reasoning queue, under this marker. A history without the snapshot
+  // field never calls it, so pilot and earlier histories replay unchanged.
+  const claimedPath = state.planning === 'claimed' && patched('telegram-claimed-planning-v1');
+  const claimed = proxyActivities<ClaimedActivities>({
+    taskQueue: state.reasoningQueue, ...activityDefaults.reasoning, ...testTiming?.reasoning,
+    retry: { ...activityDefaults.reasoning.retry, ...testTiming?.reasoningRetry },
   });
 
   let current: Recovery = state.recovery ?? { kind: 'Active', generation: 0, parkGeneration: 0 };
@@ -129,6 +139,24 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
   const newTurn = (trigger: Turn['trigger']) => {
     const generation = ++current.generation;
     current.turn = { trigger, generation, incidentId: uuid4() };
+  };
+  // One claimed step: its reply is recorded in the snapshot (claimed-planning.ts recordClaimedStep). A failure after the
+  // activity's own bounded retries (transport, worker restart, timeout) changes nothing: the same step is asked again
+  // after the poll interval, a wake or a rollover, and every step reads its receipts before acting. Service cancellation
+  // reaches the activity (it heartbeats) and propagates.
+  const claimedStep = async (ask: ClaimedStepAsk, observedWake: number) => {
+    state.claimedPlanning ??= { attemptId: null, park: null, create: ask.create };
+    try {
+      const reply = await validateActivityReply('claimedPlanningStep', claimed.claimedPlanningStep(ref, ask));
+      const before = state.claimedPlanning;
+      state.claimedPlanning = recordClaimedStep(before, ask, reply);
+      // No progress (a readback still pending): ask again only after the poll interval, a wake or a rollover.
+      if (state.claimedPlanning === before) await condition(() => state.wake !== observedWake || rollover(), pollMs);
+    } catch (error) {
+      if (isCancellation(error) || root.consideredCancelled) throw error;
+      log.warn('Goal claimed planning step failed', { step: ask.kind });
+      await condition(() => state.wake !== observedWake || rollover(), pollMs);
+    }
   };
   let task: { scope: CancellationScope; operation: NonNullable<RecoveryProgress['reasonOperation']>;
     outcome?: 'complete' | 'superseded' | 'queued' | 'deferred'; failure?: RecoveryFailure } | undefined;
@@ -510,6 +538,11 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       if (result?.kind !== 'idle') continue;
       if (state.admission && (!current.incident || current.through)) {
         await execute({ operation: { kind: 'admit', anchor: anchor() }, budget: initialBudget });
+        continue;
+      }
+      const claimedAsk = claimedPath && !current.incident && !current.through && !current.cancelIntent && !task ? claimedNext(state) : null;
+      if (claimedAsk) {
+        await claimedStep(claimedAsk, observedWake);
         continue;
       }
       if (!current.incident && !current.through && state.reasoning && !task && (current.nextTurnAt ?? 0) <= Date.now()) {

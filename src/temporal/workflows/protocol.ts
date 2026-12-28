@@ -1,6 +1,6 @@
 import { goalEdges } from './goal-edges.ts';
 import type { Goal } from '../../contracts/domain.ts';
-import type { ClaimedPlanning } from './claimed-planning.ts';
+import type { ClaimedPlanning, ClaimedStepAsk, ClaimedStepReply } from './claimed-planning.ts';
 
 export type Cursor = { sequence: number; token: string | null };
 export type GoalRef = { goal: string; lineage: string };
@@ -128,6 +128,8 @@ export type Snapshot = {
   recovery?: Recovery;
   // TGP-P1b slice 4: a claimed planning attempt's step state and park (claimed-planning.ts).
   claimedPlanning?: ClaimedPlanning;
+  // I6c-3 step 3: the Goal was started on the claimed planning path (GoalStart.planning), pinned for its whole lineage.
+  planning?: 'claimed';
   pending: Pending | null;
   wake: number;
 };
@@ -174,6 +176,8 @@ export type ControlActivities = {
   resumeBlocked: (ref: GoalRef, blockId: string) => Promise<number | null>;
 };
 export type ReasoningAnchor = Anchor & { trigger?: Cursor; turn?: Turn };
+// I6c-3 step 3: the claimed planning step activity on the reasoning queue (claimed-planning.ts, src/reasoning/claimed-step.ts).
+export type ClaimedActivities = { claimedPlanningStep: (ref: GoalRef, ask: ClaimedStepAsk) => Promise<ClaimedStepReply> };
 export type ReasoningActivities = { cancelWaiter: (anchor: ReasoningAnchor) => Promise<void>; reason: (anchor: ReasoningAnchor) => Promise<'complete' | 'superseded' | 'queued'> };
 
 export const ENVELOPE_BYTES = 4096;

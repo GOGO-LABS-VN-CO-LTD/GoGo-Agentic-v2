@@ -45,12 +45,14 @@ export class LegacyCommandsFixture extends Commands {
 }
 
 export class LegacyGoalIngressFixture extends GoalIngress {
-  constructor(...[broker, commands, client, environment]: OmitLast<ConstructorParameters<typeof GoalIngress>>) {
+  constructor(...[broker, commands, client, environment]: IngressHead) {
     super(broker, commands, client, environment, legacyPolicy(broker));
   }
 }
 
 type OmitLast<T extends readonly unknown[]> = T extends [...infer Head, unknown] ? Head : never;
+// GoalIngress's broker, commands, client and environment (its policy and options are the fixture's).
+type IngressHead = ConstructorParameters<typeof GoalIngress> extends [infer B, infer C, infer K, infer E, ...unknown[]] ? [B, C, K, E] : never;
 
 export class LegacyOwnerReviewFixture extends OwnerReview {
   constructor(broker: ConnectionBroker, ingress: ConstructorParameters<typeof OwnerReview>[1],

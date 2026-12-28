@@ -77,8 +77,11 @@ function requireOperator(context: TenantContext, scope: Product) {
 const redriveSchema = z.strictObject({ incidentId: z.uuid(), parkGeneration: z.int().positive() });
 
 export class GoalIngress {
+  // I6c-3 step 3: `planning: 'claimed'` starts each Goal's workflow on the claimed planning path (the production Telegram
+  // lane only); the workflow pins it in its snapshot.
   constructor(private readonly broker: ConnectionBroker, private readonly commands: Commands,
-    private readonly client: Client, private readonly environmentId: string, private readonly policy: IngressPolicy) {
+    private readonly client: Client, private readonly environmentId: string, private readonly policy: IngressPolicy,
+    private readonly options: { planning?: 'claimed' } = {}) {
     id.parse(environmentId);
   }
 
@@ -222,7 +225,7 @@ export class GoalIngress {
         } else status = 'closed';
       } else {
         const queue = workflowQueues(this.environmentId, path.scope);
-        const start = ensureEnvelope({ goal, reasoningQueue: queue.reasoning });
+        const start = ensureEnvelope({ goal, reasoningQueue: queue.reasoning, ...(this.options.planning ? { planning: this.options.planning } : {}) });
         await this.client.connection.withDeadline(Date.now() + 3_000, () => this.client.workflow.signalWithStart(WORKFLOW_TYPE, {
           taskQueue: queue.control, workflowId: opaqueWorkflowId(goal), workflowIdReusePolicy: 'REJECT_DUPLICATE',
           args: [start], signal: WAKE_SIGNAL, signalArgs: [sequence],

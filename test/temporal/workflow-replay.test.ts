@@ -97,3 +97,69 @@ void test('offline Temporal replay preserves pre-validation Goal commands', asyn
     });
   }
 });
+
+// I6c-3 step 3 (#574): the claimed planning schedule is gated twice, by the Goal's pinned `planning: 'claimed'` and by
+// `patched('telegram-claimed-planning-v1')`. A Goal at intake after its create (cursor 1) polls idle, then: a history
+// without the flag, and a claimed history recorded before the patch (no marker), wait on the timer and never schedule the
+// claimed step; a claimed history with the marker schedules `claimedPlanningStep`. Each history replays only against the
+// command it recorded.
+void test('offline Temporal replay keeps pre-patch Goals off the claimed planning schedule', async t => {
+  const [{ Worker, bundleWorkflowCode, DefaultLogger }, { workflowsPath }] = await Promise.all([
+    import('@temporalio/worker'), import('../../src/temporal/worker.ts'),
+  ]);
+  const workflowBundle = await bundleWorkflowCode({ workflowsPath, logger: new DefaultLogger('ERROR') });
+  const goal = 'a'.repeat(64);
+  const lineage = '50acd9c5-395e-46d0-b82d-f729ca9356eb';
+  const taskQueue = { name: 'claimed-replay' };
+  const payloads = (value: unknown) => {
+    const payload = defaultPayloadConverter.toPayload(value);
+    return { payloads: [{ metadata: { encoding: Buffer.from(payload.metadata!.encoding!).toString('base64') },
+      data: Buffer.from(payload.data ?? []).toString('base64') }] };
+  };
+  const base = ['v2-goal-history-limits', 'v2-reasoning-trigger', 'v2-workflow-retry-budget', 'v2-goal-recovery-driver'];
+  const history = (planning: boolean, patches: string[], next: 'timer' | 'claimedPlanningStep') => {
+    const continuation: Snapshot = { goal, lineage, reasoningQueue: taskQueue.name, phase: 'intake', cursor: { sequence: 1, token: 'c'.repeat(64) },
+      wait: null, pausedFrom: null, admission: false, reasoning: false, fence: false, wake: 1, pending: null, ...(planning ? { planning: 'claimed' } : {}) };
+    const markers = patches.map(id => ({ markerRecordedEventAttributes: { markerName: 'core_patch', workflowTaskCompletedEventId: '4',
+      details: { 'patch-data': payloads({ id, deprecated: false }) } } }));
+    const poll = 5 + markers.length;
+    const task = poll + 3;
+    const attributes: Record<string, unknown>[] = [
+      { workflowExecutionStartedEventAttributes: { workflowType: { name: WORKFLOW_TYPE }, taskQueue, originalExecutionRunId: lineage,
+        firstExecutionRunId: lineage, workflowTaskTimeout: '10s', input: payloads({ goal, reasoningQueue: taskQueue.name, continuation }) } },
+      { workflowTaskScheduledEventAttributes: { taskQueue, startToCloseTimeout: '10s' } },
+      { workflowTaskStartedEventAttributes: { scheduledEventId: '2' } },
+      { workflowTaskCompletedEventAttributes: { scheduledEventId: '2', startedEventId: '3' } },
+      ...markers,
+      { activityTaskScheduledEventAttributes: { activityId: '1', activityType: { name: 'poll' }, taskQueue, workflowTaskCompletedEventId: '4',
+        startToCloseTimeout: '10s' } },
+      { activityTaskStartedEventAttributes: { scheduledEventId: String(poll), attempt: 1 } },
+      { activityTaskCompletedEventAttributes: { scheduledEventId: String(poll), startedEventId: String(poll + 1), result: payloads({ kind: 'idle' }) } },
+      { workflowTaskScheduledEventAttributes: { taskQueue, startToCloseTimeout: '10s' } },
+      { workflowTaskStartedEventAttributes: { scheduledEventId: String(task) } },
+      { workflowTaskCompletedEventAttributes: { scheduledEventId: String(task), startedEventId: String(task + 1) } },
+      next === 'timer'
+        ? { timerStartedEventAttributes: { timerId: '1', startToFireTimeout: '1s', workflowTaskCompletedEventId: String(task + 2) } }
+        : { activityTaskScheduledEventAttributes: { activityId: '2', activityType: { name: next }, taskQueue,
+          workflowTaskCompletedEventId: String(task + 2), startToCloseTimeout: '10s' } },
+    ];
+    return { events: attributes.map((entry, index) => {
+      const field = Object.keys(entry)[0]!;
+      const eventType = field.replace(/EventAttributes$/, '').replace(/[A-Z]/g, letter => '_' + letter.toUpperCase()).toUpperCase();
+      return { eventId: String(index + 1), eventTime: '2026-12-28T00:00:00Z', eventType: 'EVENT_TYPE_' + eventType, ...entry };
+    }) };
+  };
+  const cases = [
+    { name: 'unflagged Goal', planning: false, patches: base, recorded: 'timer', other: 'claimedPlanningStep' },
+    { name: 'claimed Goal before the patch', planning: true, patches: base, recorded: 'timer', other: 'claimedPlanningStep' },
+    { name: 'claimed Goal with the patch', planning: true, patches: [...base, 'telegram-claimed-planning-v1'], recorded: 'claimedPlanningStep',
+      other: 'timer' },
+  ] as const;
+  for (const { name, planning, patches, recorded, other } of cases) {
+    await t.test(name, async () => {
+      await Worker.runReplayHistory({ workflowBundle }, history(planning, [...patches], recorded), name);
+      await assert.rejects(Worker.runReplayHistory({ workflowBundle }, history(planning, [...patches], other), name),
+        (error: Error) => error.name === 'DeterminismViolationError', `${name} replayed against ${other}`);
+    });
+  }
+});

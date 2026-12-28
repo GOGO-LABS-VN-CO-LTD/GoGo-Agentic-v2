@@ -195,6 +195,23 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
   assert.deepEqual(await claimedPublishStep(step({ commands: noSubmit }), attempt.create, sealed),
     { kind: 'parked', stage: 'publish', code: 'critique_unattested' });
   assert.deepEqual(await effects(), afterBlock);
+  // I6c-3 step 3, group 3 (tgp1b-park-clear-decision.md "Owner authority"): Owner commands against the parked draft. The
+  // production lane serves only /goal-status: a retry, a finding resolution, a resume and a decision tap (request_changes)
+  // are recorded and commit nothing. No event, no inbox row, the Goal head, the handoff and its effects as they were; the
+  // publish still parks on the same code.
+  const goalHead = () => one('SELECT revision, sequence, plan_id, admission_open FROM v2.goal_heads WHERE scope_id = $1 AND goal_id = $2',
+    [scope, goal.goalId]);
+  const parkedHead = await goalHead();
+  const tap = { update_id: 14, callback_query: { id: 'tgp-cb-14', data: 'request_changes', from: { ...telegramText(14, '', 601).message.from },
+    message: { message_id: 14, from: { id: 1, is_bot: true }, chat: telegramText(14, '', 601).message.chat, message_thread_id: 601,
+      is_topic_message: true } } };
+  const ownerCommands = await lane.run([telegramText(11, '/goal-retry@ProjectBot n1 -- thử lại', 601),
+    telegramText(12, `/goal-resolution@ProjectBot n1 F-01 fix ${'a'.repeat(64)} -- sửa`, 601), telegramText(13, '/goal-resume@ProjectBot', 601), tap]);
+  assert.equal(ownerCommands.dispositions.length, 4, JSON.stringify(ownerCommands.dispositions));
+  assert.ok(ownerCommands.dispositions.every(item => !('eventId' in item) || item.eventId === null), JSON.stringify(ownerCommands.dispositions));
+  assert.deepEqual([await goalHead(), await effects(), await handoffRows()], [parkedHead, afterBlock, sealedRow]);
+  assert.deepEqual(await claimedPublishStep(step({ commands: noSubmit }), attempt.create, sealed),
+    { kind: 'parked', stage: 'publish', code: 'critique_unattested' });
 
   // Restart on the same attempt: rebuilt from stored inputs, the same candidate bytes, the same ordered request digests and
   // the one persisted handoff (a replay).
@@ -237,6 +254,54 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
   const before = await head();
   assert.equal(before.revision, again.candidate.plan.revision - 1);
   const { command, requestHash } = claimedPublishCommand(claimRef, again.candidate);
+  // I6c-3 step 3 (step-2 gaps), through the production module with every verdict attested. The module's publish binds the
+  // exact sealed command first (0126 checks attestation, not the direct input), so each row below leaves it bound and
+  // nothing published.
+  const reviewedBound = { ...afterBlock, starts: 4, sessions: 4, verdicts: 4, bound: command.commandId };
+  const revokeDirect = async () => assert.equal(await revokeTelegramPlanningDirectInput(race, binding, 'direct-input-1'), true);
+  const restoreDirect = async () => assert.equal(await withConnection(admin, async sql => (await sql.query(
+    `UPDATE v2.telegram_planning_input_authorizations SET revoked_at = NULL WHERE (environment_id, route_id, authorization_id) = ($1,$2,$3)`,
+    [environmentId, binding.route.routeId, 'direct-input-1'])).rowCount), 1);
+  // A revoke before the rebuild: the synthesis export's direct-input read refuses, a durable `handoff` park.
+  await revokeDirect();
+  assert.deepEqual(await claimedPublishStep(step({ commands: noSubmit }), attempt.create, sealed),
+    { kind: 'parked', stage: 'handoff', code: 'claimed_direct_input_denied' });
+  assert.deepEqual([await head(), await effects()], [before, reviewedBound]);
+  await restoreDirect();
+  // A revoke between the rebuild and the publish (after the rebuild and the bind, before the submission): the publish
+  // transaction's review evidence refuses, a durable `publish` park; no plan, no inbox row, the head unchanged.
+  const revokingCommands = { execute: async (...args: Parameters<Commands['execute']>) => {
+    await revokeDirect();
+    return commands.execute(...args);
+  } };
+  assert.deepEqual(await claimedPublishStep(step({ commands: revokingCommands }), attempt.create, sealed),
+    { kind: 'parked', stage: 'publish', code: 'claimed_review_direct_input' });
+  assert.deepEqual([await head(), await effects()], [before, reviewedBound]);
+  await restoreDirect();
+  // A stale head between the rebuild and its use: the Goal head moves after the rebuild read it and before the handoff
+  // replay; 0125 refuses the binding, a durable `handoff` park, the original row preserved.
+  const moveHead = (by: number) => withConnection(admin, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL session_replication_role = replica');
+    return (await sql.query('UPDATE v2.goal_heads SET revision = revision + $3 WHERE scope_id = $1 AND goal_id = $2', [scope, goal.goalId, by])).rowCount;
+  }));
+  const liveTurns = new TelegramPlanningTurns(workerBroker.transactions, worker, () => binding);
+  const staleTurns = new Proxy(liveTurns, { get: (target, name): unknown => {
+    if (name === 'handoff') {
+      return async (...args: Parameters<TelegramPlanningTurns['handoff']>) => {
+        assert.equal(await moveHead(1), 1);
+        try {
+          return await target.handoff(...args);
+        } finally {
+          assert.equal(await moveHead(-1), 1);
+        }
+      };
+    }
+    const value: unknown = Reflect.get(target, name);
+    return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+  } });
+  assert.deepEqual(await claimedPublishStep(step({ turns: staleTurns, commands: noSubmit }), attempt.create, sealed),
+    { kind: 'parked', stage: 'handoff', code: 'claimed_handoff_conflict' });
+  assert.deepEqual([await head(), await effects(), await handoffRows()], [before, reviewedBound, { ...sealedRow }]);
   assert.deepEqual(await turns.bindPublish(claimRef, { commandId: command.commandId, requestHash, expectedRevision: command.expectedRevision }),
     { kind: 'bound', commandId: command.commandId, expectedRevision: command.expectedRevision });
   const boundEffects = { ...afterBlock, starts: 4, sessions: 4, verdicts: 4, bound: command.commandId };

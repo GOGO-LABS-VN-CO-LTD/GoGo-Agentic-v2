@@ -14,7 +14,7 @@ const goalWake = defineSignal<[number]>(WAKE_SIGNAL);
 const goalRetryFence = defineSignal<[string]>(RETRY_FENCE_SIGNAL);
 const goalState = defineQuery<Snapshot>(STATE_QUERY);
 
-export type GoalStart = { goal: string; reasoningQueue: string; continuation?: Snapshot; cancelling?: boolean };
+export type GoalStart = { goal: string; reasoningQueue: string; continuation?: Snapshot; cancelling?: boolean; planning?: 'claimed' };
 type ReasoningWork = { scope: CancellationScope; done: boolean; stalled: boolean; failure?: TransitionBlocked; input: ReasoningAnchor };
 
 export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): Promise<void> {
@@ -25,6 +25,7 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
     goal: start.goal, reasoningQueue: start.reasoningQueue, lineage: null,
     cursor: { sequence: 0, token: null }, phase: 'intake', wait: null, fence: false,
     pending: null, wake: 0, admission: false, reasoning: false, pausedFrom: null,
+    ...(start.planning ? { planning: start.planning } : {}),
   };
   const lineage = state.lineage ?? workflowInfo().runId;
   state.lineage = lineage;

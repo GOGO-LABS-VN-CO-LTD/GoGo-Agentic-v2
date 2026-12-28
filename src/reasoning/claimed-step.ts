@@ -26,7 +26,8 @@ import type { PlanningClaimsBinding } from '../planning/telegram-planning-manife
 import type { CritiqueLedger } from '../planning/critique-ledger.ts';
 import { TelegramPlanningAttempts as Attempts } from '../persistence/telegram-planning-claim.ts';
 import { TelegramPlanningTurns as Turns } from '../persistence/telegram-planning-turns.ts';
-import type { ClaimedCritiqueReply, ClaimedReadbackAsk, ClaimedReadbackReply, ClaimedSealed } from '../temporal/workflows/claimed-planning.ts';
+import type { ClaimedCritiqueReply, ClaimedReadbackAsk, ClaimedReadbackReply, ClaimedSealed, ClaimedStepAsk, ClaimedStepReply }
+  from '../temporal/workflows/claimed-planning.ts';
 import { claimedReadbackParkCode } from '../temporal/workflows/claimed-planning.ts';
 import { assembleClaimedCandidate, claimedCritique, claimedCritiqueRequests } from './claimed-assembly.ts';
 import { ClaimedCritic, claimedCritiqueDispatch, claimedPublishCommand, publishClaimedCandidate } from './claimed-critique.ts';
@@ -107,6 +108,25 @@ export function retryingAttester(port: ClaimedCritiqueAttesterPort, attempts = C
 
 const signalOr = (signal?: AbortSignal) => signal ?? new AbortController().signal;
 
+// I6c-3 step 3: a semantic refusal inside a step (a DomainDenial: a binding, grant, revocation or evidence denial) is the
+// step's durable park with its code, never a thrown error the activity would retry into an incident. Any other failure
+// (transport, database, timeout) stays a failure: the workflow asks the same step again and the step reads its receipts first.
+const refusalCode = /^[a-z][a-z0-9_]{0,127}$/u;
+export function claimedRefusal(error: unknown): string | undefined {
+  if (!(error instanceof DomainDenial)) return undefined;
+  return refusalCode.test(error.message) ? error.message : 'claimed_step_denied';
+}
+async function refused<T, P>(work: () => Promise<T>, park: (code: string) => P): Promise<T | P> {
+  try {
+    return await work();
+  } catch (error) {
+    const code = claimedRefusal(error);
+    if (code === undefined) throw error;
+    return park(code);
+  }
+}
+const stepPark = (code: string) => ({ kind: 'parked' as const, code });
+
 async function claimed(ports: ClaimedStepPorts, create: PlanningClaimInput) {
   const outcome = await claimTelegramPlanning(ports.broker.transactions, ports.worker, create, ports.binding());
   if (outcome.kind === 'parked') return outcome;
@@ -126,8 +146,10 @@ async function prepared(ports: ClaimedStepPorts, claim: Extract<Awaited<ReturnTy
 const policyOf = (ports: ClaimedStepPorts) => ({ gate: new PolicyGate(ports.broker), grant: ports.planning.grant });
 
 // The one synthesis of the attempt: a started turn is settled, never started again.
-export async function claimedSynthesize(ports: ClaimedStepPorts, create: PlanningClaimInput, stop?: AbortSignal): Promise<ClaimedSynthesized> {
-  const signal = signalOr(stop);
+export function claimedSynthesize(ports: ClaimedStepPorts, create: PlanningClaimInput, stop?: AbortSignal): Promise<ClaimedSynthesized> {
+  return refused(() => synthesize(ports, create, signalOr(stop)), stepPark);
+}
+async function synthesize(ports: ClaimedStepPorts, create: PlanningClaimInput, signal: AbortSignal): Promise<ClaimedSynthesized> {
   const claim = await claimed(ports, create);
   if (claim.kind === 'parked') return claim;
   const ready = await prepared(ports, claim, signal);
@@ -140,8 +162,10 @@ export async function claimedSynthesize(ports: ClaimedStepPorts, create: Plannin
 }
 
 // The candidate, its critique authority and the ordered critique requests, rebuilt from durable facts only.
-export async function rebuildClaimedAttempt(ports: ClaimedStepPorts, create: PlanningClaimInput, stop?: AbortSignal) {
-  const signal = signalOr(stop);
+export function rebuildClaimedAttempt(ports: ClaimedStepPorts, create: PlanningClaimInput, stop?: AbortSignal) {
+  return refused(() => rebuild(ports, create, signalOr(stop)), stepPark);
+}
+async function rebuild(ports: ClaimedStepPorts, create: PlanningClaimInput, signal: AbortSignal) {
   const claim = await claimed(ports, create);
   if (claim.kind === 'parked') return claim;
   const { receipt, claimRef, goal } = claim;
@@ -174,7 +198,7 @@ export async function rebuildClaimedAttempt(ports: ClaimedStepPorts, create: Pla
   return { kind: 'rebuilt' as const, receipt, claimRef, goal, claims: facts.claims, facts: facts.facts, candidate: assembled.candidate,
     critique, requests: built.requests, requestDigests: built.requestDigests, challenger };
 }
-export type ClaimedRebuilt = Extract<Awaited<ReturnType<typeof rebuildClaimedAttempt>>, { kind: 'rebuilt' }>;
+export type ClaimedRebuilt = Extract<Awaited<ReturnType<typeof rebuild>>, { kind: 'rebuilt' }>;
 
 function sealedOf(rebuilt: ClaimedRebuilt): ClaimedSealed {
   const { command, requestHash } = claimedPublishCommand(rebuilt.claimRef, rebuilt.candidate);
@@ -193,6 +217,8 @@ async function recordHandoff(ports: ClaimedStepPorts, rebuilt: ClaimedRebuilt, s
     return undefined;
   } catch (error) {
     if (conflict(error)) return { kind: 'parked', code: 'claimed_handoff_conflict' };
+    const code = claimedRefusal(error);
+    if (code !== undefined) return { kind: 'parked', code };
     throw error;
   }
 }
@@ -248,7 +274,10 @@ export async function claimedCritiqueStep(ports: ClaimedStepPorts, create: Plann
   const signal = signalOr(stop);
   const rebuilt = await downstream(ports, create, sealed, signal);
   if (rebuilt.kind === 'parked') return { kind: 'parked', stage: 'handoff', code: rebuilt.code };
-  const reviewed = await critic(ports, rebuilt).review(ports.worker, rebuilt.claimRef.attemptId, rebuilt.candidate, rebuilt.requests, signal);
+  // A refusal inside the review names no sealed slot here: it parks at stage `review` (no slot is invented).
+  const reviewed = await refused(() => critic(ports, rebuilt).review(ports.worker, rebuilt.claimRef.attemptId, rebuilt.candidate,
+    rebuilt.requests, signal), code => ({ kind: 'refused' as const, code }));
+  if (reviewed.kind === 'refused') return { kind: 'parked', stage: 'review', code: reviewed.code };
   if (reviewed.kind === 'reviewed') return { kind: 'reviewed' };
   if (reviewed.kind === 'parked') {
     const { kind, ...park } = reviewed;
@@ -260,13 +289,15 @@ export async function claimedCritiqueStep(ports: ClaimedStepPorts, create: Plann
 
 // The trusted readback of the sealed attempt's reconciliation park.
 export async function claimedReadbackStep(ports: ClaimedStepPorts, create: PlanningClaimInput, sealed: ClaimedSealed | undefined,
-  ask: ClaimedReadbackAsk, stop?: AbortSignal): Promise<ClaimedReadbackReply | { kind: 'parked'; stage: 'handoff'; code: string }> {
+  ask: ClaimedReadbackAsk, stop?: AbortSignal): Promise<ClaimedReadbackReply | { kind: 'parked'; stage: 'handoff' | 'review'; code: string }> {
   const signal = signalOr(stop);
   const rebuilt = await downstream(ports, create, sealed, signal);
   if (rebuilt.kind === 'parked') return { kind: 'parked', stage: 'handoff', code: rebuilt.code };
-  if (ask.attemptId !== rebuilt.claimRef.attemptId) return deny('claimed_readback_attempt');
-  return critic(ports, rebuilt).readback(ports.worker, ask.attemptId, rebuilt.requests,
-    { stage: 'critic', code: claimedReadbackParkCode, slot: ask.slot, requestDigest: ask.requestDigest }, signal);
+  return refused(() => {
+    if (ask.attemptId !== rebuilt.claimRef.attemptId) return deny('claimed_readback_attempt');
+    return critic(ports, rebuilt).readback(ports.worker, ask.attemptId, rebuilt.requests,
+      { stage: 'critic', code: claimedReadbackParkCode, slot: ask.slot, requestDigest: ask.requestDigest }, signal);
+  }, code => ({ kind: 'parked' as const, stage: 'review' as const, code }));
 }
 
 // The committed publish of this exact command, by its inbox receipt (the worker's own, the same request hash).
@@ -290,10 +321,15 @@ const published = (sealed: ClaimedSealed, event: Event): ClaimedPublished => ({ 
 // The publish of the sealed attempt. First the exact stored binding again (0126 replays it before the fence) and the
 // committed inbox receipt: after commit the Goal head has moved, so a publisher that lost the ACK recovers here, before
 // any reconstruction. Otherwise rebuild, verify against the seal and bind/submit the identical command.
+// A refusal on the way (a revoked direct input at the publish transaction's review evidence, a receipt of another request)
+// parks at stage `publish`, with nothing committed.
 export async function claimedPublishStep(ports: ClaimedStepPorts, create: PlanningClaimInput, sealed: ClaimedSealed | undefined,
   stop?: AbortSignal): Promise<ClaimedPublished> {
   const signal = signalOr(stop);
   if (!sealed) return { kind: 'parked', stage: 'handoff', code: 'claimed_handoff_unsealed' };
+  return refused(() => publish(ports, create, sealed, signal), code => ({ kind: 'parked' as const, stage: 'publish' as const, code }));
+}
+async function publish(ports: ClaimedStepPorts, create: PlanningClaimInput, sealed: ClaimedSealed, signal: AbortSignal): Promise<ClaimedPublished> {
   const bound = await ports.turns.bindPublish(sealed.claim, sealed.publish, signal);
   if (bound.kind === 'bound') {
     const committed = await committedPublish(ports, create, sealed, signal);
@@ -344,4 +380,24 @@ export function claimedStepPorts(input: Readonly<{ broker: PrincipalBroker<unkno
     planning: new Attempts(broker.transactions, worker, binding),
     synthesis: { store, dispatch: steps.plannerDispatch }, critic: { store, dispatch: steps.criticDispatch },
     attester: createCritiqueAttesterClient(steps.attester, worker), ledger: new PostgresCritiqueLedger(broker.transactions) };
+}
+
+// I6c-3 step 3: the claimed planning step activity's body (src/temporal/activities.ts claimedActivities): the asked step of
+// the module, its reply in the workflow's shape (claimed-planning.ts ClaimedStepReply). A step before the seal parks at
+// stage `handoff` (no critic work has happened).
+export async function runClaimedStep(ports: ClaimedStepPorts, create: PlanningClaimInput, ask: ClaimedStepAsk,
+  signal: AbortSignal): Promise<ClaimedStepReply> {
+  switch (ask.kind) {
+    case 'synthesize': {
+      const outcome = await claimedSynthesize(ports, create, signal);
+      return outcome.kind === 'parked' ? { kind: 'parked', stage: 'handoff', code: outcome.code } : outcome;
+    }
+    case 'seal': {
+      const outcome = await claimedSeal(ports, create, signal);
+      return outcome.kind === 'parked' ? { kind: 'parked', stage: 'handoff', code: outcome.code } : outcome;
+    }
+    case 'critique': return claimedCritiqueStep(ports, create, ask.sealed, signal);
+    case 'readback': return claimedReadbackStep(ports, create, ask.sealed, ask.ask, signal);
+    case 'publish': return claimedPublishStep(ports, create, ask.sealed, signal);
+  }
 }

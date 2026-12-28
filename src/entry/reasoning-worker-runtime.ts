@@ -5,7 +5,8 @@ import { id, ProductSchema, sameScope } from '../contracts/scope.ts';
 import { PostgresBrainSnapshots } from '../persistence/brain-snapshots.ts';
 import { PolicyGate, PrincipalBroker } from '../persistence/policy.ts';
 import { claimedPlanningComposition } from '../reasoning/claimed-evidence.ts';
-import { checkClaimedStepDeployment, claimedStepPorts } from '../reasoning/claimed-step.ts';
+import { checkClaimedStepDeployment, claimedStepPorts, runClaimedStep } from '../reasoning/claimed-step.ts';
+import type { ClaimedStepRunner } from '../temporal/activities.ts';
 import type { ConnectionPool } from '../persistence/postgres.ts';
 import { createProductionReasoning } from '../reasoning/root.ts';
 import { GoalOrder } from '../temporal/store.ts';
@@ -86,7 +87,9 @@ export async function reasoningRuntime(deployment: ReasoningWorkerDeployment, po
       routes: brain.routes, credentials: brain.credentials,
     },
   });
-  return { scope, order, runtime, environmentId: service.environmentId, claimedEvidence, claimedSteps };
+  // I6c-3 step 3: the claimed planning step activity's runner over these ports (absent bundle: a disabled park).
+  const claimed: ClaimedStepRunner | undefined = claimedSteps && ((create, ask, signal) => runClaimedStep(claimedSteps, create, ask, signal));
+  return { scope, order, runtime, environmentId: service.environmentId, claimedEvidence, claimedSteps, claimed };
 }
 
 // TGP-P1 (#574): the production Telegram entry composes this same long-lived reasoning worker in-process, with
@@ -95,7 +98,7 @@ export async function createReasoningGoalWorker(deployment: ReasoningWorkerDeplo
   brain: ReasoningBrainPorts) {
   const ports = reasoningWorkerPorts(deployment, brain);
   const buildId = id.parse(host.buildId);
-  const { scope, order, runtime, environmentId } = await reasoningRuntime(deployment, ports, host.pool);
+  const { scope, order, runtime, environmentId, claimed } = await reasoningRuntime(deployment, ports, host.pool);
   return createGoalWorker({ connection: host.connection, namespace: host.namespace, scope, buildId, order,
-    identity: host.identity, environmentId }, runtime);
+    identity: host.identity, environmentId, claimed }, runtime);
 }

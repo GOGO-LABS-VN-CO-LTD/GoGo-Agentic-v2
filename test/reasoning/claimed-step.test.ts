@@ -145,9 +145,9 @@ void test('#574 claimed publish: a committed publish is recovered from its bound
   const recovered = await claimedPublishStep(ports, create, sealed);
   assert.equal(recovered.kind, 'published');
   assert.deepEqual(calls, [`bind:${canonicalDigest([sealed.claim, sealed.publish])}`, `read:${JSON.stringify({ purpose: 'command', action: 'read', readOnly: true })}`]);
-  // A receipt of another request hash, or another submitter, is a conflict, never a recovery.
+  // A receipt of another request hash, or another submitter, is a conflict, never a recovery: a durable `publish` park.
   for (const other of [{ request_hash: 'f'.repeat(64) }, { actor_id: 'actor-other' }]) {
     row = { request_hash: sealed.publish.requestHash, body: event, actor_id: subject.actorId, principal_id: subject.principalId, ...other };
-    await assert.rejects(claimedPublishStep(ports, create, sealed), /claimed_publish_receipt_conflict/u);
+    assert.deepEqual(await claimedPublishStep(ports, create, sealed), { kind: 'parked', stage: 'publish', code: 'claimed_publish_receipt_conflict' });
   }
 });

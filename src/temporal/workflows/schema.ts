@@ -3,8 +3,9 @@ import { ApplicationFailure, patched } from '@temporalio/workflow';
 import { GoalStateSchema } from '../../contracts/domain.ts';
 import { digest, id, revision } from '../../contracts/scope.ts';
 import { blockReasons } from './protocol.ts';
-import type { ClaimedCritiqueReply, ClaimedPark, ClaimedPlanning, ClaimedReadbackAsk, ClaimedReadbackReply, ClaimedSealed } from './claimed-planning.ts';
-import type { ControlActivities, GoalRef, Incident, Operation, ReasoningActivities, Recovery, RecoveryActivities, Snapshot } from './protocol.ts';
+import type { ClaimedCritiqueReply, ClaimedPark, ClaimedPlanning, ClaimedReadbackAsk, ClaimedReadbackReply, ClaimedSealed, ClaimedStepAsk,
+  ClaimedStepReply } from './claimed-planning.ts';
+import type { ClaimedActivities, ControlActivities, GoalRef, Incident, Operation, ReasoningActivities, Recovery, RecoveryActivities, Snapshot } from './protocol.ts';
 
 export const cursorSchema = z.strictObject({ sequence: revision, token: digest.nullable() }).refine(
   cursor => (cursor.sequence === 0) === (cursor.token === null), 'invalid_cursor');
@@ -104,14 +105,14 @@ function recoveryMatchesSnapshot({ goal, lineage, recovery }: Snapshot): boolean
 const claimedCode = z.string().regex(/^[a-z][a-z0-9_]{0,127}$/u);
 const claimedSlot = z.string().min(1).max(64);
 const claimedSlotPark = { code: claimedCode, slot: claimedSlot, requestDigest: digest };
+const claimedSlotless = z.enum(['handoff', 'schedule', 'review', 'publish']);
 export const claimedParkSchema = z.discriminatedUnion('stage', [
-  z.strictObject({ stage: z.enum(['handoff', 'schedule', 'publish']), code: claimedCode }),
+  z.strictObject({ stage: claimedSlotless, code: claimedCode }),
   z.strictObject({ stage: z.enum(['critic', 'verdict']), ...claimedSlotPark }),
 ]) satisfies z.ZodType<ClaimedPark>;
-export const claimedPlanningSchema = z.strictObject({ attemptId: id, park: claimedParkSchema.nullable() }) satisfies z.ZodType<ClaimedPlanning>;
 export const claimedCritiqueReplySchema = z.union([
   z.strictObject({ kind: z.literal('reviewed') }),
-  z.strictObject({ kind: z.literal('parked'), stage: z.enum(['handoff', 'schedule', 'publish']), code: claimedCode }),
+  z.strictObject({ kind: z.literal('parked'), stage: claimedSlotless, code: claimedCode }),
   z.strictObject({ kind: z.literal('parked'), stage: z.enum(['critic', 'verdict']), ...claimedSlotPark }),
   z.strictObject({ kind: z.literal('invalid_input'), code: claimedCode }),
 ]) satisfies z.ZodType<ClaimedCritiqueReply>;
@@ -128,6 +129,29 @@ export const claimedSealedSchema = z.strictObject({
   candidateDigest: digest, candidateRevision: revision.min(1), requestDigests: z.array(digest).min(1).max(8),
   publish: z.strictObject({ commandId: id, requestHash: digest, expectedRevision: revision }),
 }) satisfies z.ZodType<ClaimedSealed>;
+// I6c-3 step 3: the attempt's step state (claimed-planning.ts ClaimedPlanning), and the claimed step activity's ask and
+// reply. Older snapshots carry `{ attemptId, park }` only.
+const claimedPublicationFields = { commandId: id, eventId: id, receiptDigest: digest };
+export const claimedPlanningSchema = z.strictObject({ attemptId: id.nullable(), park: claimedParkSchema.nullable(),
+  create: cursorSchema.exactOptional(), sealed: claimedSealedSchema.exactOptional(), reviewed: z.literal(true).exactOptional(),
+  published: z.strictObject(claimedPublicationFields).exactOptional(), ended: z.strictObject({ code: claimedCode }).exactOptional(),
+}) satisfies z.ZodType<ClaimedPlanning>;
+const claimedCreate = cursorSchema.refine(cursor => cursor.token !== null, 'claimed_create_token_required');
+export const claimedStepAskSchema = z.union([
+  z.strictObject({ kind: z.enum(['synthesize', 'seal']), create: claimedCreate }),
+  z.strictObject({ kind: z.enum(['critique', 'publish']), create: claimedCreate, sealed: claimedSealedSchema }),
+  z.strictObject({ kind: z.literal('readback'), create: claimedCreate, sealed: claimedSealedSchema, ask: claimedReadbackAskSchema }),
+]) satisfies z.ZodType<ClaimedStepAsk>;
+export const claimedStepReplySchema = z.union([
+  z.strictObject({ kind: z.literal('synthesized'), attemptId: id }),
+  z.strictObject({ kind: z.literal('sealed'), sealed: claimedSealedSchema }),
+  z.strictObject({ kind: z.literal('reviewed') }),
+  z.strictObject({ kind: z.literal('resolved'), slot: claimedSlot, requestDigest: digest }),
+  z.strictObject({ kind: z.literal('published'), ...claimedPublicationFields }),
+  z.strictObject({ kind: z.literal('parked'), stage: claimedSlotless, code: claimedCode }),
+  z.strictObject({ kind: z.literal('parked'), stage: z.enum(['critic', 'verdict']), ...claimedSlotPark }),
+  z.strictObject({ kind: z.literal('invalid_input'), code: claimedCode }),
+]) satisfies z.ZodType<ClaimedStepReply>;
 
 const reasoningQueueSchema = z.string().min(1);
 // Older runs omit the recovery driver state and newer bookkeeping fields.
@@ -141,18 +165,21 @@ export const snapshotSchema = z.strictObject({
   blockWriteFailure: BlockReasonSchema.exactOptional(), recoveryThrough: revision.exactOptional(),
   reasoningRetry: z.strictObject({ failures: revision, retryAt: revision, reason: BlockReasonSchema.exactOptional() }).exactOptional(),
   reconciliationPending: z.boolean().exactOptional(), stallPending: z.boolean().exactOptional(), recovery: recoverySchema.exactOptional(),
-  claimedPlanning: claimedPlanningSchema.exactOptional(), pending: pendingSchema.nullable(), wake: revision,
+  claimedPlanning: claimedPlanningSchema.exactOptional(), planning: z.literal('claimed').exactOptional(),
+  pending: pendingSchema.nullable(), wake: revision,
 }).refine(recoveryMatchesSnapshot, { path: ['recovery'], message: 'invalid_recovery_goal_ref' }) satisfies z.ZodType<Snapshot>;
 
 export const goalStartSchema = z.object({
   goal: digest, reasoningQueue: reasoningQueueSchema, cancelling: z.boolean().optional(),
+  // I6c-3 step 3: set only by the production Telegram lane's relay (GoalIngress planning option); pinned in the snapshot.
+  planning: z.literal('claimed').optional(),
   // Validate without rewriting the serialized state carried into replay and continue-as-new.
   continuation: z.custom<Snapshot>(value => snapshotSchema.safeParse(value).success, 'invalid_goal_snapshot').optional(),
 }).refine(({ goal, reasoningQueue, continuation }) =>
   !continuation || (continuation.goal === goal && continuation.reasoningQueue === reasoningQueue),
 'invalid_goal_continuation_binding');
 
-type Activities = ControlActivities & ReasoningActivities & RecoveryActivities;
+type Activities = ControlActivities & ReasoningActivities & RecoveryActivities & ClaimedActivities;
 type Reply<K extends keyof Activities> = Awaited<ReturnType<Activities[K]>>;
 const blockedReply = z.enum(['ok', 'blocked']);
 const fencedReply = z.strictObject({ kind: z.literal('fenced') });
@@ -199,6 +226,7 @@ const replySchemas: { [K in keyof Activities]: z.ZodType<Reply<K>> } = {
   lookupRecovery: z.union([revision.nullable(), z.literal('conflict')]),
   cleanupRecovery: voidReply,
   runRecoveryTurn: z.enum(['complete', 'superseded', 'queued', 'deferred']),
+  claimedPlanningStep: claimedStepReplySchema,
 };
 
 function checkedReply<T>(schema: z.ZodType<T>, reply: Promise<T>): Promise<T> {

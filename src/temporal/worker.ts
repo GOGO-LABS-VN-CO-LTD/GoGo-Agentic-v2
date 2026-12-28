@@ -8,7 +8,7 @@ import { id } from '../contracts/scope.ts';
 import type { GoalOrder, WorkflowNotice } from './store.ts';
 import { withTimeout } from '../persistence/postgres.ts';
 import { controlActivities, reasoningActivities } from './activities.ts';
-import type { RunReasoning } from './activities.ts';
+import type { ClaimedStepRunner, RunReasoning } from './activities.ts';
 import { workflowQueues } from './wire.ts';
 import { workflowDispatchCheck } from './ingress.ts';
 
@@ -17,6 +17,8 @@ export const workflowsPath = fileURLToPath(new URL(import.meta.url.endsWith('.ts
 
 type WorkerConfig = {
   connection: NativeConnection; namespace: string; environmentId: string; scope: Product; buildId: string; order: GoalOrder; identity?: string | undefined;
+  // I6c-3 step 3: the reasoning worker's claimed planning step runner (absent: the claimed step answers a disabled park).
+  claimed?: ClaimedStepRunner | undefined;
 };
 // Resolve after the Owner channel has durably accepted this event ID. A retry
 // may present the same ID after an ACK timeout or a control-worker restart.
@@ -72,7 +74,7 @@ export function goalWorkerOptions(config: WorkerConfig & Partial<ControlWorkerCo
     }] : [],
     ...common,
     ...(reasoning ? { activities: reasoningActivities(config.order, reasoning,
-      workflowDispatchCheck(new Client({ connection: config.connection, namespace: config.namespace }))),
+      workflowDispatchCheck(new Client({ connection: config.connection, namespace: config.namespace })), config.claimed),
       maxConcurrentActivityTaskExecutions: 1 }
       : { workflowsPath, activities: controlActivities(config.order), maxConcurrentActivityTaskExecutions: 4 }),
   };

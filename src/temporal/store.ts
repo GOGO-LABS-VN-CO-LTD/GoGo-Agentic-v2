@@ -210,6 +210,16 @@ export class GoalOrder {
   }
   async timer(anchor: Anchor, wait: WaitRef) { return (await this.recoveryTimer(anchor, wait)).kind === 'applied' ? 'ok' : 'blocked'; }
   async stall(anchor: Anchor) { await this.#ordered(anchor, 'stall'); }
+  // I6c-3 step 3: the claimed planning step's claim input, from the Goal this workflow key binds: its path, the logical Run
+  // (`goal-<key>`, as the create projected it) and the pinned create cursor. The claim definer verifies all of it again
+  // (create lineage, step token, route, phase); null when the key binds no open Goal.
+  async claimedCreate(input: GoalRef, create: Cursor): Promise<{ path: GoalPath; logicalRunId: string; createCursor: { sequence: number; token: string } } | null> {
+    const ref = goalRefSchema.parse(input);
+    const token = create.token;
+    if (token === null) return null;
+    return this.#run(ref, (_sql, path) => Promise.resolve({ path, logicalRunId: `goal-${ref.goal}`, createCursor: { sequence: create.sequence, token } }),
+      () => null, 'metadata');
+  }
   async pauseForReconciliation(anchor: Anchor) {
     return (await this.#ordered(anchor, 'reconcile')).kind === 'applied' ? 'ok' : 'blocked';
   }

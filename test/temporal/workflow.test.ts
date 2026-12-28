@@ -10,7 +10,7 @@ import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { WorkflowHandle } from '@temporalio/client';
 import { restoreCancellation } from '../../src/temporal/activities.ts';
 import { REDRIVE_SIGNAL, WAKE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
-import type { ControlActivities, Incident, Pending, ReasoningActivities, RecoveryActivities, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
+import type { ClaimedActivities, ControlActivities, Incident, Pending, ReasoningActivities, RecoveryActivities, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { namespace } from '../integration/temporal-fixture.ts';
@@ -414,6 +414,197 @@ void test('Workflow behavior on the pinned Temporal server', {
     const safeTerminate = async (run: Pick<Awaited<ReturnType<typeof startWith>>, 'describe' | 'terminate'>) => {
       if ((await run.describe()).status.name === 'RUNNING') await run.terminate();
     };
+
+    // I6c-3 step 3, groups 1 and 2 (#574, tgp1b-i6c-design.md §3): the claimed planning steps on the pinned server, with
+    // the step activity faked. Group 1: a park at handoff, schedule, verdict and publish holds across duplicate wakes, a
+    // continue-as-new and a worker restart; the step is never asked again. Group 2: the readback of a reconciliation park
+    // (pending, then observed after a pause and resume; lost; malformed) and a cancel at a park.
+    const claimedCreate = { sequence: 1, token: '1'.repeat(64) };
+    const claimedSealed = {
+      claim: { attemptId: `tgp-attempt-${'c'.repeat(64)}`, planId: `plan-${'2'.repeat(64)}`, grantId: `grant-${'3'.repeat(64)}`,
+        grantSetDigest: '4'.repeat(64) },
+      candidateDigest: '5'.repeat(64), candidateRevision: 3, requestDigests: ['d'.repeat(64)],
+      publish: { commandId: `cmd-${'7'.repeat(64)}`, requestHash: '8'.repeat(64), expectedRevision: 2 },
+    };
+    const claimedSlot = { slot: 'correctness', requestDigest: 'd'.repeat(64) };
+    const claimedToken = (sequence: number) => sequence.toString(16).padStart(64, '0');
+    type ClaimedReply = Awaited<ReturnType<ClaimedActivities['claimedPlanningStep']>>;
+    type ClaimedAsk = Parameters<ClaimedActivities['claimedPlanningStep']>[1];
+    const claimedWorker = (id: string, script: (ask: ClaimedAsk) => ClaimedReply, controls: Pending['control'][]) => {
+      const asks: string[] = [];
+      const activities = {
+        ...recoveryReceipts, ...unusedReconciliation, ...unusedRecovery,
+        poll: ({ cursor }) => {
+          const control = controls[cursor.sequence - 1];
+          return Promise.resolve(control
+            ? { kind: 'event', sequence: cursor.sequence + 1, fingerprint: claimedToken(cursor.sequence + 1), control }
+            : { kind: 'idle' });
+        },
+        commit: ({ pending }) => Promise.resolve({ kind: 'ok', cursor: { sequence: pending.sequence, token: claimedToken(pending.sequence) } }),
+        admit: () => Promise.resolve('blocked'),
+        timer: () => Promise.resolve('blocked'),
+        stall: () => Promise.resolve(),
+        cancelWaiter: () => Promise.resolve(),
+        claimedPlanningStep: (_ref, ask) => {
+          asks.push(ask.kind);
+          return Promise.resolve(script(ask));
+        },
+      } satisfies Partial<ControlActivities & RecoveryActivities & ReasoningActivities> & ClaimedActivities;
+      const create = () => Worker.create({ ...workerOptions, workflowsPath: testWorkflowsPath, taskQueue: id,
+        interceptors: { workflowModules: [fileURLToPath(new URL('./force-rollover.ts', import.meta.url))] }, activities });
+      return { asks, create };
+    };
+    const claimedStart = (id: string) => client.workflow.start(TEST_GOAL_WORKFLOW_TYPE, { workflowId: id, taskQueue: id, args: [{
+      goal: base.goal, reasoningQueue: id, testTiming: { ...fastControlRetry, pollMs: fastPollMs },
+      continuation: { ...base, reasoningQueue: id, planning: 'claimed', cursor: claimedCreate, wake: 1 } satisfies Snapshot,
+    }] });
+    const settle = (signal: AbortSignal) => delay(4 * fastPollMs, undefined, { signal });
+
+    const claimedParks: [string, ClaimedReply, (ask: ClaimedAsk) => ClaimedReply | null, string[]][] = [
+      ['handoff', { kind: 'parked', stage: 'handoff', code: 'claimed_handoff_conflict' }, () => null, ['synthesize', 'seal']],
+      ['schedule', { kind: 'parked', stage: 'schedule', code: 'claimed_schedule_direct_input' }, () => null, ['synthesize', 'seal', 'critique']],
+      ['verdict', { kind: 'parked', stage: 'verdict', code: 'claimed_attester_requests', ...claimedSlot }, () => null,
+        ['synthesize', 'seal', 'critique']],
+      ['publish', { kind: 'parked', stage: 'publish', code: 'claimed_review_direct_input' }, ask => ask.kind === 'critique' ? { kind: 'reviewed' } : null,
+        ['synthesize', 'seal', 'critique', 'publish']],
+    ];
+    for (const [stage, park, extra, expected] of claimedParks) {
+      await t.test(`#574 claimed ${stage} park holds across duplicate wakes, continue-as-new and a worker restart`, async st => {
+        const id = `claimed-park-${stage}`;
+        const parkAt = expected.at(-1);
+        const { asks, create } = claimedWorker(id, ask => {
+          if (ask.kind === parkAt) return park;
+          if (ask.kind === 'synthesize') return { kind: 'synthesized', attemptId: claimedSealed.claim.attemptId };
+          if (ask.kind === 'seal') return { kind: 'sealed', sealed: claimedSealed };
+          return extra(ask) ?? assert.fail(`unexpected claimed step ${ask.kind}`);
+        }, []);
+        const signal = AbortSignal.any([st.signal, AbortSignal.timeout(60_000)]);
+        const { kind, ...parked } = park;
+        assert.equal(kind, 'parked');
+        let run: Awaited<ReturnType<typeof claimedStart>> | undefined;
+        try {
+          await (await create()).runUntil(async () => {
+            run = await claimedStart(id);
+            const snapshot = await waitFor(run, signal, s => s.claimedPlanning?.park !== null && s.claimedPlanning?.park !== undefined);
+            assert.deepEqual(snapshot.claimedPlanning?.park, parked);
+            assert.deepEqual(asks, expected);
+            // Duplicate wakes: nothing is asked again.
+            await run.signal(WAKE_SIGNAL, 2);
+            await run.signal(WAKE_SIGNAL, 2);
+            await settle(signal);
+            assert.deepEqual(asks, expected);
+            // Continue-as-new: the successor carries the park and asks nothing.
+            await run.signal(WAKE_SIGNAL, -1);
+            const { handle } = await waitForSuccessor(client.workflow.getHandle(id, run.firstExecutionRunId), signal);
+            const successor = await waitFor(handle, signal, s => !!s.claimedPlanning);
+            assert.deepEqual(successor.claimedPlanning, snapshot.claimedPlanning);
+            await settle(signal);
+            assert.deepEqual(asks, expected);
+          });
+          // Restart: a new worker replays the history and asks nothing.
+          await (await create()).runUntil(async () => {
+            const latest = client.workflow.getHandle(id);
+            await latest.signal(WAKE_SIGNAL, 3);
+            const restarted = await waitFor(latest, signal, s => s.wake >= 3);
+            assert.deepEqual(restarted.claimedPlanning?.park, parked);
+            await settle(signal);
+            assert.deepEqual(asks, expected);
+          });
+        } finally {
+          if (run) await safeTerminate(client.workflow.getHandle(id));
+        }
+      });
+    }
+
+    await t.test('#574 claimed readback: pending holds, a pause defers it, observed reopens the critique; lost, malformed and cancel stop', async st => {
+      const signal = AbortSignal.any([st.signal, AbortSignal.timeout(90_000)]);
+      const reconcile = { kind: 'parked', stage: 'critic', code: 'claimed_planning_reconciliation_required', ...claimedSlot } as const;
+      const published = { kind: 'published', commandId: claimedSealed.publish.commandId, eventId: `event-${'9'.repeat(64)}`,
+        receiptDigest: 'a'.repeat(64) } as const;
+      // `readback` answers the reconciliation park's readback; until it says otherwise the outcome is still pending.
+      const scripted = (readback: () => ClaimedReply) => {
+        let reconciled = false;
+        return (ask: ClaimedAsk): ClaimedReply => {
+          if (ask.kind === 'synthesize') return { kind: 'synthesized', attemptId: claimedSealed.claim.attemptId };
+          if (ask.kind === 'seal') return { kind: 'sealed', sealed: claimedSealed };
+          if (ask.kind === 'critique') return reconciled ? { kind: 'reviewed' } : reconcile;
+          if (ask.kind === 'readback') {
+            const reply = readback();
+            if (reply.kind === 'resolved') reconciled = true;
+            return reply;
+          }
+          return published;
+        };
+      };
+      // Pending (asked again after the poll interval, never advancing), then a pause while parked: no readback while paused.
+      // After resume the readback is observed: the critique reopens (the attested slot is skipped) and the attempt publishes.
+      let observed = false;
+      const controls: Pending['control'][] = [];
+      const readback = claimedWorker('claimed-readback', scripted(() => observed ? { kind: 'resolved', ...claimedSlot } : reconcile), controls);
+      await (await readback.create()).runUntil(async () => {
+        const run = await claimedStart('claimed-readback');
+        try {
+          await waitFor(run, signal, () => readback.asks.filter(kind => kind === 'readback').length >= 2);
+          // Still pending re-asks once per poll interval, never in a hot loop.
+          const pendingAsks = readback.asks.length;
+          await settle(signal);
+          assert.ok(readback.asks.length - pendingAsks <= 6, `pending readback asked ${readback.asks.length - pendingAsks} times in ${4 * fastPollMs}ms`);
+          const pendingState = await run.query<Snapshot>(STATE_QUERY);
+          assert.deepEqual(pendingState.claimedPlanning?.park, (({ kind, ...park }) => { void kind; return park; })(reconcile));
+          controls.push({ kind: 'stop' });
+          await run.signal(WAKE_SIGNAL, 2);
+          const paused = await waitFor(run, signal, s => s.phase === 'paused');
+          assert.equal(paused.claimedPlanning?.park?.code, reconcile.code);
+          await settle(signal);
+          const whilePaused = readback.asks.length;
+          await settle(signal);
+          assert.equal(readback.asks.length, whilePaused);
+          observed = true;
+          controls.push({ kind: 'resume' });
+          await run.signal(WAKE_SIGNAL, 3);
+          const done = await waitFor(run, signal, s => !!s.claimedPlanning?.published);
+          assert.equal(done.phase, 'intake');
+          assert.equal(done.claimedPlanning?.park, null);
+          assert.deepEqual(readback.asks.slice(whilePaused), ['readback', 'critique', 'publish']);
+          await settle(signal);
+          assert.equal(readback.asks.at(-1), 'publish');
+        } finally { await safeTerminate(run); }
+      });
+      // Lost: the unavailable park replaces it and no readback is asked again. Malformed: the attempt ends.
+      for (const [id, reply, ended] of [
+        ['claimed-readback-lost', { kind: 'parked', stage: 'critic', code: 'claimed_critic_unavailable', ...claimedSlot }, false],
+        ['claimed-readback-malformed', { kind: 'invalid_input', code: 'malformed_plan_critique' }, true],
+      ] as const) {
+        const worker = claimedWorker(id, scripted(() => reply), []);
+        await (await worker.create()).runUntil(async () => {
+          const run = await claimedStart(id);
+          try {
+            const snapshot = await waitFor(run, signal, s => ended ? !!s.claimedPlanning?.ended
+              : s.claimedPlanning?.park?.code === 'claimed_critic_unavailable');
+            if (ended) assert.deepEqual(snapshot.claimedPlanning?.ended, { code: 'malformed_plan_critique' });
+            await run.signal(WAKE_SIGNAL, 2);
+            await settle(signal);
+            assert.deepEqual(worker.asks, ['synthesize', 'seal', 'critique', 'readback']);
+          } finally { await safeTerminate(run); }
+        });
+      }
+      // Cancel at a park: the Goal cancels and no claimed step runs after the cancel.
+      const cancelControls: Pending['control'][] = [];
+      const cancel = claimedWorker('claimed-cancel', scripted(() => reconcile), cancelControls);
+      await (await cancel.create()).runUntil(async () => {
+        const run = await claimedStart('claimed-cancel');
+        try {
+          await waitFor(run, signal, s => s.claimedPlanning?.park?.code === reconcile.code);
+          cancelControls.push({ kind: 'cancel' }, { kind: 'finish_cancel' });
+          await run.signal(WAKE_SIGNAL, 2);
+          const cancelled = await waitFor(run, signal, s => s.phase === 'cancelling' || s.phase === 'cancelled');
+          assert.equal(cancelled.claimedPlanning?.park?.code, reconcile.code);
+          const after = cancel.asks.length;
+          await settle(signal);
+          assert.equal(cancel.asks.length, after);
+        } finally { await safeTerminate(run); }
+      });
+    });
 
     await t.test('Pre-claim reasoning failures spend four immutable logical invocations', async st => {
       const id = 'reasoning-no-claim-retries';

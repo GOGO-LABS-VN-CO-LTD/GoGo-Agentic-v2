@@ -47,10 +47,10 @@ async function run() {
   const identity = process.env.V2_REASONING_IDENTITY;
   const pool = postgresPool(required('V2_REASONING_APP_DB'), 4);
   try {
-    const { scope, order, runtime, environmentId } = await reasoningRuntime(deployment, ports, pool);
+    const { scope, order, runtime, environmentId, claimed } = await reasoningRuntime(deployment, ports, pool);
     const connection = await NativeConnection.connect({ address });
     try {
-      const worker = await createGoalWorker({ connection, namespace, scope, buildId, order, identity, environmentId }, runtime);
+      const worker = await createGoalWorker({ connection, namespace, scope, buildId, order, identity, environmentId, claimed }, runtime);
       await runGoalWorkers([worker]);
     } finally { await connection.close(); }
   } finally { await pool.end(); }

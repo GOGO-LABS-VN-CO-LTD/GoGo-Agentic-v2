@@ -186,7 +186,7 @@ export function recordClaimedFailure(state: ClaimedPlanning, ask: ClaimedStepAsk
   if (state.ended || state.published || state.retry?.exhausted) return state;
   const key = claimedAskKey(ask);
   const failures = (state.retry?.ask === key ? state.retry.failures : 0) + 1;
-  if (failures < budget.attempts) {
+  if (failures > 0) {
     return { ...state, retry: { ask: key, failures,
       eligibleAt: now + Math.min(budget.initialDelayMs * 2 ** (failures - 1), budget.maxDelayMs) } };
   }

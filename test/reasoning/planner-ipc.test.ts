@@ -815,7 +815,9 @@ void test('#574 I6d supervisor service: the worker critic port gets status and I
   const base = { pin: service.pin, pool: cliDbPool(critic, db), environmentId, launcherManifestId: critic.tool.manifestId,
     spawn: spawnFor(critic), journalDirectory: service.exits, scopes: [gogo], report: () => undefined };
   // No sealer: the service stays down before recovery or listening.
-  await assert.rejects(startCliSupervisor({ ...base, sealers: [] }), /claimed_cli_supervisor_sealer_required/u);
+  // (Should it start anyway, it is closed so a failed assertion leaves no listener behind.)
+  await assert.rejects(startCliSupervisor({ ...base, sealers: [] }).then(async started => { await started.close(); return started; }),
+    /claimed_cli_supervisor_sealer_required/u);
   const server = await startCliSupervisor({ ...base, sealers: [boxSealer()] });
   t.after(() => server.close());
   assert.equal(telegramProductionAdapters.criticDispatch, telegramCriticDispatchAdapter);

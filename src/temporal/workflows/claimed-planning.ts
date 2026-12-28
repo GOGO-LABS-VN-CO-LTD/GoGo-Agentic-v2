@@ -32,7 +32,7 @@ export type ClaimedPublication = { commandId: string; eventId: string; receiptDi
 // the exact asked step (its identity, failures, next eligible time; `exhausted` on a readback whose park is kept).
 export type ClaimedSynthesisRef = { attemptId: string; planId: string; grantId: string; grantSetDigest: string; turnId: string;
   invocationId: string };
-export type ClaimedRetry = { ask: string; failures: number; eligibleAt: number; exhausted?: true };
+export type ClaimedRetry = { ask: string; failures: number; eligibleAt: number; exhausted?: true; incident?: typeof claimedRetryExhausted };
 export type ClaimedPlanning = { attemptId: string | null; park: ClaimedPark | null; create?: Cursor; sealed?: ClaimedSealed;
   reviewed?: true; published?: ClaimedPublication; ended?: { code: string }; synthesis?: ClaimedSynthesisRef; checkAt?: number;
   retry?: ClaimedRetry };
@@ -191,7 +191,7 @@ export function recordClaimedFailure(state: ClaimedPlanning, ask: ClaimedStepAsk
       eligibleAt: now + Math.min(budget.initialDelayMs * 2 ** (failures - 1), budget.maxDelayMs) } };
   }
   const retry: ClaimedRetry = { ask: key, failures, eligibleAt: now, exhausted: true };
-  if (state.park) return { ...state, retry };
+  if (state.park) return { ...state, retry: { ...retry, incident: claimedRetryExhausted } };
   const stage = ask.kind === 'critique' || ask.kind === 'readback' ? 'review' : ask.kind === 'publish' ? 'publish' : 'handoff';
   return { ...state, retry, park: { stage, code: claimedRetryExhausted } };
 }

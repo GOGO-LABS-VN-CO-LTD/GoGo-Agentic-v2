@@ -8,7 +8,7 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1339,
+      "minimum": 1340,
       "skipped": 53,
       "conditionalCases": []
     },
@@ -219,7 +219,7 @@
       "kind": "tap",
       "script": "test:temporal-workflow:it",
       "title": "Workflow behavior on the pinned Temporal server",
-      "minimum": 24
+      "minimum": 27
     },
     {
       "slot": "integration-temporal-brain",

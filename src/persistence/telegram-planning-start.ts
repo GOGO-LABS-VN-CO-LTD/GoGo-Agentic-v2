@@ -296,8 +296,11 @@ export class ClaimedPlanningStore {
     const expected = ClaimedAuthor.parse({ replyDigest, outputDigest, observationDigest,
       invocationId: usage.invocation.invocationId, providerRequestId: usage.providerRequestId });
     if (settled.author && canonicalDigest(settled.author) !== canonicalDigest(expected)) return deny('claimed_planning_author_mismatch');
-    const ok = await this.#run(async sql => (await sql.query('SELECT v2.record_telegram_planning_author($1,$2::jsonb) AS ok',
-      [this.turn.turnId, JSON.stringify(expected)])).rows[0]?.ok);
+    const ok = await this.broker.run(this.context, access, async sql => (await sql.query('SELECT v2.record_telegram_planning_author($1,$2::jsonb) AS ok',
+      [this.turn.turnId, JSON.stringify(expected)])).rows[0]?.ok).catch((error: unknown) => {
+      if (error instanceof Error && error.message === 'claimed_planning_author_fenced') return deny(error.message);
+      throw error;
+    });
     if (ok !== true) return deny('claimed_planning_author_mismatch');
     return { replyDigest, usage };
   }

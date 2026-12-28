@@ -103,6 +103,19 @@ export async function prepareClaimedSynthesis({ admin, claims, worker, workerBro
   return { turn: ready.turn, turnDigest: ready.turnDigest };
 }
 
+// Move the fixture clock relative to this committed dispatch, preserving its actual lease duration.
+export async function ageClaimedLease(admin: ConnectionPool, scope: string, turnId: string, elapsedSeconds: 120 | 180) {
+  await withConnection(admin, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL session_replication_role = replica');
+    const changed = await sql.query(`UPDATE v2.telegram_planning_starts
+      SET started_at = statement_timestamp() - $3 * interval '1 second',
+          lease_expires_at = statement_timestamp() - $3 * interval '1 second' + (lease_expires_at - started_at)
+      WHERE scope_id = $1 AND turn_id = $2 AND dispatch_state = 'dispatched' AND observation IS NULL
+        AND lease_expires_at - started_at = interval '180 seconds'`, [scope, turnId, elapsedSeconds]);
+    assert.equal(changed.rowCount, 1);
+  }));
+}
+
 // TGP-P1b budget (#574, tgp1b-budget.md §1, tgp1b-cap.md) against real roles, on two live claimed attempts of one route:
 // the worker writes no finance row and runs no trusted definer; a start aborted before the reservation leaves nothing;
 // two Goals race the route window's last planner reservation and exactly one start commits; a second start of a
@@ -458,9 +471,11 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
     invocationId: live.turn.invocation.invocationId });
   const readBack = (live: Live & { turn: ClaimedTurn }, liveStore: ClaimedPlanningStore, synthesis = invocationOf(live)) =>
     claimedSynthesisReadback({ planning: attempts, turns: synthesisTurns, synthesis: { store: () => liveStore } }, synthesis);
+  // Advance the persisted 180 s lease to the activity timeout boundary, then reopen through worker ports.
+  await ageClaimedLease(admin, scope, winner.turn.turnId, 120);
   const inLease = await readBack(winner, store);
   assert.ok(inLease.kind === 'unsettled' && inLease.state === 'in_progress', JSON.stringify(inLease));
-  assert.ok(inLease.retryAfterMs > 0 && inLease.retryAfterMs <= CLAIMED_SYNTHESIS_LEASE_MS, String(inLease.retryAfterMs));
+  assert.ok(inLease.retryAfterMs > 0 && inLease.retryAfterMs <= 60_000, String(inLease.retryAfterMs));
   assert.deepEqual(inLease.synthesis, invocationOf(winner));
   assert.deepEqual(await ledger(), both);
   // 0133 (NULL-safe digest): an envelope whose digest is missing or JSON null raises 22023 and writes nothing.
@@ -476,6 +491,9 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
     JSON.stringify(envelope));
     assert.deepEqual(await winnerWrites(), { observations: 0, receipts: 0 });
   }
+  await ageClaimedLease(admin, scope, winner.turn.turnId, 180);
+  assert.deepEqual(await readBack(winner, store), { kind: 'unsettled', state: 'reconciliation', synthesis: invocationOf(winner) });
+  assert.deepEqual([await dispatchState(winner), posts, await winnerWrites(), await ledger()], ['dispatched', 1, { observations: 0, receipts: 0 }, both]);
   await store.observe({ output, receipt, billedUsd: 0.05 });
   // Row 7, observation first: the sealed observation is the fact; the reconciler never closes the start over it.
   assert.equal(await reconciler.reconcile(winner.turn, proof(winner, 'observed')), 'observed');
@@ -517,6 +535,16 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   assert.equal(canonicalDigest((await store.settle())?.usage), canonicalDigest(settled.usage));
   // Row 6: the author is sealed only for a verified served model equal to the pinned route.
   await assert.rejects(store.author(canonicalDigest(output), settled, productionCriticRoute), denied('claimed_planning_author_unavailable'));
+  // Revoke after verification and settlement, immediately before entering the real author transaction.
+  const fenced = await claimedSynthesisReadback({ planning: attempts, turns: synthesisTurns, synthesis: { store: () => ({
+    settle: () => store.settle(), author: async (...args) => {
+      assert.equal(await revokeTelegramPlanningDirectInput(race, binding, 'direct-input-1'), true);
+      return store.author(...args);
+    },
+  }) } }, invocationOf(winner));
+  assert.deepEqual(fenced, { kind: 'parked', code: 'claimed_planning_author_fenced' });
+  assert.equal((await store.settle())?.author, undefined);
+  await restoreAuthorization();
   // tgp1b-storage.md commit 2: on the pinned planner route the authorship is sealed (the handoff writer requires it), with
   // the digest of the reply the claimed path seals (runClaimedSynthesis: canonicalDigest of the settled output).
   assert.equal((await store.author(canonicalDigest(output), settled, productionPlannerRoute)).replyDigest, canonicalDigest(output));

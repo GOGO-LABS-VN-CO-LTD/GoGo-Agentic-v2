@@ -192,7 +192,7 @@ async function synthesize(ports: ClaimedStepPorts, create: PlanningClaimInput, s
 // claims nothing, starts and dispatches nothing and writes no handoff: the attempt's live fence, then the stored synthesis
 // turn (another turn or invocation than the one asked moves nothing: its identity is answered back), then its settlement
 // from the stored terminal fact. Still in its lease or still unobserved: unsettled again. A verified succeeded settlement
-// with output finishes the idempotent authorship and the attempt advances to the seal; a failed, absent or lost-output
+// with output finishes the idempotent authorship and the attempt advances to the seal; a failed or lost-output
 // settlement is `claimed_synthesis_failed` (terminal). A refusal (a revoked or expired fence) parks with its code.
 // Structurally read-only: the fence check, the stored turn and its store's settlement and idempotent authorship; no claim,
 // start, dispatch or handoff port is reachable from here.
@@ -208,7 +208,7 @@ async function synthesisReadback(ports: ClaimedSynthesisReadbackPorts, synthesis
     grantSetDigest: synthesis.grantSetDigest };
   await ports.planning.verify(claim, signal);
   const turn = await ports.turns.read(claim, 'synthesis');
-  if (!turn) return { kind: 'parked', code: 'claimed_synthesis_failed' };
+  if (!turn) return { kind: 'unsettled', state: 'reconciliation', synthesis };
   const stored = synthesisRef(claim, turn);
   if (stored.turnId !== synthesis.turnId || stored.invocationId !== synthesis.invocationId) {
     return { kind: 'unsettled', state: 'reconciliation', synthesis: stored };
@@ -222,8 +222,9 @@ async function synthesisReadback(ports: ClaimedSynthesisReadbackPorts, synthesis
     if (unsettled) return unsettled;
     throw error;
   }
-  // Nothing ever started for this turn: no output can arrive, and the readback starts nothing.
-  if (!settled || settled.usage.outcome !== 'succeeded' || settled.output === null) return { kind: 'parked', code: 'claimed_synthesis_failed' };
+  // A missing start row does not prove that an identified invocation was never dispatched.
+  if (!settled) return { kind: 'unsettled', state: 'reconciliation', synthesis };
+  if (settled.usage.outcome !== 'succeeded' || settled.output === null) return { kind: 'parked', code: 'claimed_synthesis_failed' };
   // The same authorship as the synthesis's own seal (claimed-planning.ts seal): idempotent, refused on another author.
   await store.author(canonicalDigest(settled.output), settled, productionPlannerRoute);
   return { kind: 'synthesized', attemptId: synthesis.attemptId };

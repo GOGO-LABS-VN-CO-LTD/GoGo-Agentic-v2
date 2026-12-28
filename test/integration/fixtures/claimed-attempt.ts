@@ -149,12 +149,13 @@ export async function assembleClaimedAttempt(attempt: ClaimedAttempt, store: Pic
 // broker, which must be the attester login: v2_app + v2_critique_writer) writes the schedule and every verdict. `compose`
 // builds a fresh worker composition each call (a restart); `critic.review` rebuilds the requests from the worker's
 // challenger export and refuses any that are not the sealed digests.
-export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, facts, directory, attestor, afterDerive, run }: {
+export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, facts, directory, attestor, afterDerive, run, afterLaunch }: {
   turns: TelegramPlanningTurns; facts: NonNullable<Awaited<ReturnType<TelegramPlanningTurns['facts']>>>; directory: string;
   attestor: ConstructorParameters<typeof PostgresCritiqueLedger>[1];
   // The attester's test seam between its derivation and the recheck (claimed-attester.ts).
   afterDerive?: () => Promise<void>;
   // The CLI session's exit in place of the clear reply (a case's unavailable or unreported critic).
+  afterLaunch?: () => Promise<void>;
   run?: CliSpawn }) {
   const { admin, workerBroker, worker, binding, claims, receipt } = attempt;
   const { planning, policy } = claimedAttemptPorts(attempt);
@@ -169,9 +170,10 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
   const opener = testCritiqueObservationOpener(ring, binding.environmentId, claims.scope);
   // The critic's reply: one clear review per asked discipline, citing the first exported item (its own bytes are the
   // canary a journal check looks for: CritiqueReply has no free-text field).
-  const spawn: CliSpawn = input => {
+  const spawn: CliSpawn = async input => {
     const { sessionId, prompt } = input;
     sessions.push(sessionId);
+    await afterLaunch?.();
     if (run) return run(input);
     const asked = Prompt.parse(JSON.parse(prompt));
     return Promise.resolve({ receipt: { raw: { source: 'claude_result' as const, eventId: sessionId, usage: { input_tokens: 4, output_tokens: 2 } },

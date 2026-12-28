@@ -1,3 +1,6 @@
+import { MockActivityEnvironment } from '@temporalio/testing';
+import { GoalOrder } from '../../src/temporal/store.ts';
+import { claimedActivities } from '../../src/temporal/activities.ts';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,7 +17,7 @@ import { claimTelegramPlanning } from '../../src/persistence/telegram-planning-c
 import { TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import { claimedPublishCommand, publishClaimedCandidate } from '../../src/reasoning/claimed-critique.ts';
-import { claimedCritiqueStep, claimedPublishStep, claimedSeal, claimedSynthesisReadback, claimedSynthesize, rebuildClaimedAttempt, verifySealed }
+import { claimedCritiqueStep, claimedPublishStep, claimedReadbackStep, runClaimedStep, claimedSeal, claimedSynthesisReadback, claimedSynthesize, rebuildClaimedAttempt, verifySealed }
   from '../../src/reasoning/claimed-step.ts';
 import { claimedSealedSchema } from '../../src/temporal/workflows/schema.ts';
 import type { ClaimedStepPorts } from '../../src/reasoning/claimed-step.ts';
@@ -25,7 +28,7 @@ import { claimedAttemptPorts, claimedCriticHarness, claimedStepFixture, claimedW
 import type { ClaimedAttempt } from './fixtures/claimed-attempt.ts';
 import { telegramProductionLaneFixture, telegramText } from './fixtures/telegram-lane.ts';
 import { commissionTelegramPlanning, projectGoalCreate } from './fixtures/telegram-planning-lane.ts';
-import { prepareClaimedSynthesis } from './telegram-planning-start.ts';
+import { ageClaimedLease, prepareClaimedSynthesis } from './telegram-planning-start.ts';
 import { revokeTelegramPlanningDirectInput } from '../../src/persistence/telegram-planning-manifest.ts';
 import { blockedBy, holderPid, holdInTransaction, pending } from './fixtures/lock-barrier.ts';
 import { telegramSnapshotTestKey } from './telegram-planning-turns.ts';
@@ -124,9 +127,24 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
   // The launcher supervisor and a fresh worker composition per call (a restart), from the reusable fixture.
   const directory = mkdtempSync(join(tmpdir(), 'tgp-publish-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const harness = await claimedCriticHarness(attempt, { turns, facts, directory, attestor: fixtureBroker(attester, journal, true) });
+  let afterLaunch: (() => Promise<void>) | undefined;
+  const harness = await claimedCriticHarness(attempt, { turns, facts, directory, afterLaunch: async () => { await afterLaunch?.(); }, attestor: fixtureBroker(attester, journal, true) });
   const { sessions, criticTurn, compose } = harness;
   const step = (change: Partial<ClaimedStepPorts> = {}) => claimedStepFixture(attempt, observationKey, harness, change);
+  // A new projected create enters the installed activity with its own authority. Stop at the missing snapshot after claim.
+  await lane.run([telegramText(2, '/goal-new@ProjectBot Kiểm tra yêu cầu mới', 602)]);
+  const freshGoal = lane.goal(602);
+  const freshCreate = await projectGoalCreate(admin, freshGoal);
+  const goalKeys = [scope, freshGoal.goalId];
+  const ref = z.object({ goal: z.string(), lineage: z.uuid() }).parse(await one(
+    'SELECT workflow_key AS goal, workflow_lineage AS lineage FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2', goalKeys));
+  const claimRows = () => one('SELECT count(*)::int AS n FROM v2.telegram_planning_attempts WHERE scope_id=$1 AND goal_id=$2', goalKeys);
+  assert.equal((await claimRows())?.n, 0);
+  const order = new GoalOrder(workerBroker.transactions, worker, goal.scope, claimedWorkerCommands(attempt));
+  const activity = claimedActivities(order, (input, ask, stop) => runClaimedStep(step(), input, ask, stop));
+  const result = await new MockActivityEnvironment().run(activity.claimedPlanningStep, ref, { kind: 'synthesize' as const, create: freshCreate.createCursor });
+  assert.deepEqual(result, { kind: 'parked', stage: 'handoff', code: 'snapshot_missing' });
+  assert.equal((await claimRows())?.n, 1);
   const criticInvocations = first.requestDigests.map(requestDigest => criticTurn(requestDigest).invocation.invocationId);
   const effects = async () => z.object({ starts: z.int(), sessions: z.int(), verdicts: z.int(), plans: z.int(), inbox: z.int(),
     handoffs: z.int(), bound: z.string().nullable() }).parse(await one(`SELECT
@@ -193,6 +211,20 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
   }));
   const blockSecond = (turn: ClaimedTurn) => turn.requestDigest === first.requestDigests[1] ? setExportExpiry("issued_at + interval '1 millisecond'")
     : Promise.resolve();
+  afterLaunch = async () => {
+    afterLaunch = undefined;
+    const ask = { attemptId: claimRef.attemptId, slot: first.requests[0]!.slot, requestDigest: first.requestDigests[0]! };
+    const parked = { kind: 'parked', stage: 'critic', code: 'claimed_planning_reconciliation_required', slot: ask.slot, requestDigest: ask.requestDigest };
+    const turnId = criticTurn(ask.requestDigest).turnId;
+    await ageClaimedLease(admin, scope, turnId, 120);
+    assert.deepEqual(await claimedCritiqueStep(step(), attempt.create, sealed), parked);
+    assert.deepEqual(await claimedReadbackStep(step(), attempt.create, sealed, ask), parked);
+    await ageClaimedLease(admin, scope, turnId, 180);
+    assert.deepEqual(await claimedReadbackStep(step(), attempt.create, sealed, ask), parked);
+    assert.deepEqual(await claimedPublishStep(step(), attempt.create, sealed), { kind: 'parked', stage: 'publish', code: 'critique_unattested' });
+    assert.deepEqual(await effects(), { ...fresh, starts: 1, sessions: 1 });
+    assert.equal(sessions.length, 1);
+  };
   const blocked = compose(first.requestDigests, first.challenger, blockSecond);
   await assert.rejects(blocked.critic.review(worker, first.candidate, first.critique, signal),
     (error: unknown) => error instanceof Error && error.message === 'claimed_critique_grant_expired');

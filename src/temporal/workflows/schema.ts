@@ -3,6 +3,7 @@ import { ApplicationFailure, patched } from '@temporalio/workflow';
 import { GoalStateSchema } from '../../contracts/domain.ts';
 import { digest, id, revision } from '../../contracts/scope.ts';
 import { blockReasons } from './protocol.ts';
+import { claimedRetryExhausted } from './claimed-planning.ts';
 import type { ClaimedCritiqueReply, ClaimedPark, ClaimedPlanning, ClaimedReadbackAsk, ClaimedReadbackReply, ClaimedSealed, ClaimedStepAsk, ClaimedSynthesisRef,
   ClaimedStepReply } from './claimed-planning.ts';
 import type { ClaimedActivities, ControlActivities, GoalRef, Incident, Operation, ReasoningActivities, Recovery, RecoveryActivities, Snapshot } from './protocol.ts';
@@ -136,7 +137,8 @@ const claimedPublicationFields = { commandId: id, eventId: id, receiptDigest: di
 export const claimedSynthesisRefSchema = z.strictObject({ attemptId: id, planId: id, grantId: id, grantSetDigest: digest, turnId: id,
   invocationId: id }) satisfies z.ZodType<ClaimedSynthesisRef>;
 const claimedRetrySchema = z.strictObject({ ask: z.string().min(1).max(1024), failures: z.int().min(1).max(4),
-  eligibleAt: z.int().nonnegative(), exhausted: z.literal(true).exactOptional() });
+  eligibleAt: z.int().nonnegative(), exhausted: z.literal(true).exactOptional(), incident: z.literal(claimedRetryExhausted).exactOptional() })
+  .refine(retry => !retry.incident || (retry.exhausted && retry.failures === 4), 'invalid_claimed_retry_incident');
 export const claimedPlanningSchema = z.strictObject({ attemptId: id.nullable(), park: claimedParkSchema.nullable(),
   create: cursorSchema.exactOptional(), sealed: claimedSealedSchema.exactOptional(), reviewed: z.literal(true).exactOptional(),
   published: z.strictObject(claimedPublicationFields).exactOptional(), ended: z.strictObject({ code: claimedCode }).exactOptional(),

@@ -369,6 +369,7 @@ void test('#574 claimed transport failures spend four invocations per exact ask,
     const last = recordClaimedFailure(state, ask, 40_000, budget);
     assert.equal(last.retry?.exhausted, true);
     assert.equal(last.retry?.failures, 4);
+    assert.equal(last.retry?.incident, exhausted === 'kept' ? claimedRetryExhausted : undefined);
     assert.deepEqual(last.park, exhausted === 'kept' ? start.park : exhausted, kind);
     if (exhausted === 'kept') assert.deepEqual(kind === 'readback' ? last.park : last.synthesis, kind === 'readback' ? reconcile : synthesisRef);
     // No fifth ask, no further failure counted, no reply applied.

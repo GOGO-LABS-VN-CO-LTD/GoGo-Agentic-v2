@@ -156,7 +156,7 @@ void test('#574 claimed publish: a committed publish is recovered from its bound
 // I6c-3 step 4 (tgp1b-step3-gaps-decision.md 3, 5): the pre-seal synthesis readback over its read-only ports. The fence
 // first, then the stored turn (another invocation answers its identity and reads nothing further), then the settlement; one
 // idempotent authorship only for a verified succeeded settlement with output.
-void test('#574 claimed synthesis readback: fence, exact invocation, settlement, one authorship; never a start', async () => {
+void test('#574 claimed synthesis readback: fence, exact invocation, settlement, one authorship; never a start', async t => {
   const synthesis = { attemptId: `tgp-attempt-${'c'.repeat(64)}`, planId: `plan-${'2'.repeat(64)}`, grantId: `grant-${'3'.repeat(64)}`,
     grantSetDigest: '4'.repeat(64), turnId: `tgp-turn-${'a'.repeat(64)}`, invocationId: `tgp-invocation-${'b'.repeat(64)}` };
   const output = { plan: 'candidate' };
@@ -198,9 +198,12 @@ void test('#574 claimed synthesis readback: fence, exact invocation, settlement,
     assert.equal(reply.state, 'reconciliation');
     assert.deepEqual(reply.synthesis, { ...synthesis, turnId: turn.turnId, invocationId: turn.invocation.invocationId });
   }
-  // No stored turn, an absent start, a failed or lost-output settlement: definitive failure, no authorship.
-  assert.deepEqual(await run({ turn: null }), { reply: { kind: 'parked', code: 'claimed_synthesis_failed' }, calls: ['verify', 'read:synthesis'] });
-  for (const settled of [null, { usage: { outcome: 'failed' }, output: null }, { usage: { outcome: 'succeeded' }, output: null },
+  await t.test('missing turn or start keeps the pinned invocation in reconciliation', async () => {
+    const pending = { kind: 'unsettled', state: 'reconciliation', synthesis };
+    assert.deepEqual(await run({ settle: () => Promise.resolve(undefined) }), { reply: pending, calls: ['verify', 'read:synthesis', 'settle'] });
+    assert.deepEqual(await run({ turn: null }), { reply: pending, calls: ['verify', 'read:synthesis'] });
+  });
+  for (const settled of [{ usage: { outcome: 'failed' }, output: null }, { usage: { outcome: 'succeeded' }, output: null },
     { usage: { outcome: 'failed' }, output }]) {
     assert.deepEqual(await run({ settle: () => Promise.resolve(settled) }),
       { reply: { kind: 'parked', code: 'claimed_synthesis_failed' }, calls: ['verify', 'read:synthesis', 'settle'] }, JSON.stringify(settled));

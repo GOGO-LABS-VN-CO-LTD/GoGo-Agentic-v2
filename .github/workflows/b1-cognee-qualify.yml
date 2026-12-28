@@ -1,0 +1,91 @@
+name: B1 integration-cognee qualification (tmp, never merged)
+# #576 Astra delta review item 6: one protected-VM run of integration-cognee on the final B1 head. This file exists
+# only on branch tmp/b1-cognee-qualify and runs only on a push to it. No secrets, read-only token.
+on:
+  push:
+    branches: [tmp/b1-cognee-qualify-8c2310a]
+permissions:
+  contents: read
+concurrency:
+  group: b1-cognee-qualify
+  cancel-in-progress: false
+jobs:
+  qualify:
+    runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
+    # Download (330 s cap) + one guest boot (protected 30-minute cap) + setup; same order as the guest-like VM legs.
+    timeout-minutes: 60
+    env:
+      PROTECTED_SHA: 960ac414566b4a73da69cb79df256d000af2f42f
+      CANDIDATE_SHA: 8c2310a06b4ffc3531b0ee4e65bf9a44bdb9e9aa
+      IMAGE_SHA256: de5278fbfe1cec186b701fd9fb8b8496a4abedc1a8be8ee51e148979719ed776
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: qualifier
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PROTECTED_SHA }}
+          path: protected
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check the pinned revisions and image
+        run: |
+          test "$(git -C protected rev-parse HEAD)" = "$PROTECTED_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(jq -r .sha256 protected/tools/trusted-admission/guest-image.json)" = "$IMAGE_SHA256"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.2
+      - name: Install protected dependencies
+        run: npm --prefix protected ci --ignore-scripts --no-audit --no-fund
+      # Verbatim from the protected ci-guest-like.yml KVM step (960ac414).
+      - name: Prepare KVM
+        id: g5-kvm
+        run: |
+          test -s protected/tools/trusted-admission/guest-image.json
+          test -c /dev/kvm || { echo 'Missing KVM device /dev/kvm' >&2; exit 1; }
+          sudo apt-get update
+          # The runner's rolling apt mirror can drop superseded versions. An exact pin needs a snapshot.
+          sudo apt-get install -y --no-install-recommends acl qemu-system-x86 qemu-utils xorriso
+          dpkg-query -W qemu-system-x86 qemu-utils
+          sudo chown root:root /dev/kvm
+          sudo setfacl --set "u::rw,u:$(id -un):rw,g::---,m::rw,o::---" /dev/kvm
+          if ! node - /dev/kvm <<'NODE'
+          const { closeSync, constants, openSync } = require('node:fs');
+          try {
+            closeSync(openSync(process.argv[2], constants.O_RDWR));
+          } catch (error) {
+            console.error(`/dev/kvm O_RDWR failed: ${error.code}: ${error.message}`);
+            process.exitCode = 1;
+          }
+          NODE
+          then
+            id >&2
+            exit 1
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Boot integration-cognee in the protected guest
+        env:
+          GUEST_LIKE_KVM_READY: ${{ steps.g5-kvm.outputs.ready }}
+        run: |
+          set -o pipefail
+          mkdir -p evidence
+          # qualifier/qualify/*.mts imports ../../protected/tools/*: the verdict code is protected 960ac414.
+          node qualifier/qualify/b1-cognee-qualify.mts protected candidate "$CANDIDATE_SHA" 2>&1 | tee evidence/qualify.log
+          grep -Fx "integration-cognee qcow2_sha256=$IMAGE_SHA256" evidence/qualify.log
+          grep -Fx "[integration-cognee] receipt admission-v1 $CANDIDATE_SHA 0" evidence/qualify.log
+          grep -Fx 'integration-cognee PASS' evidence/qualify.log
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: b1-cognee-qualify
+          path: evidence/qualify.log
+          if-no-files-found: ignore
+          retention-days: 30

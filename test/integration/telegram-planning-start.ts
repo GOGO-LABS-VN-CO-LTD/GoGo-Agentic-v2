@@ -23,6 +23,7 @@ import { buildClaimedTurn, TelegramPlanningTurns } from '../../src/persistence/t
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { planningTestTurnContext } from '../fixtures/telegram-planning-manifest.ts';
+import { claimedSynthesisReadback } from '../../src/reasoning/claimed-step.ts';
 import { prepareClaimedSynthesis as prepareClaimedTurn } from '../../src/reasoning/claimed-evidence.ts';
 import { provision } from './pg-fixture.ts';
 import { telegramPlanningFenceCases } from './telegram-planning-fence.ts';
@@ -449,6 +450,19 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   const store = new ClaimedPlanningStore(workerBroker.transactions, worker, winner.turn,
     new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',
     new ClaimedReceiptVerifier(admin, environmentId, readback));
+  // I6c-3 step 4 (tgp1b-step3-gaps-decision.md 3, 5): the pre-seal synthesis readback over the same store, on its read-only
+  // ports. While the lease is live and nothing is observed: in progress, with the lease's remaining time; no start, no
+  // ledger row (one physical start: the start above).
+  const synthesisTurns = new TelegramPlanningTurns(workerBroker.transactions, worker, () => binding);
+  const invocationOf = (live: Live & { turn: ClaimedTurn }) => ({ ...live.claimRef, turnId: live.turn.turnId,
+    invocationId: live.turn.invocation.invocationId });
+  const readBack = (live: Live & { turn: ClaimedTurn }, liveStore: ClaimedPlanningStore, synthesis = invocationOf(live)) =>
+    claimedSynthesisReadback({ planning: attempts, turns: synthesisTurns, synthesis: { store: () => liveStore } }, synthesis);
+  const inLease = await readBack(winner, store);
+  assert.ok(inLease.kind === 'unsettled' && inLease.state === 'in_progress', JSON.stringify(inLease));
+  assert.ok(inLease.retryAfterMs > 0 && inLease.retryAfterMs <= CLAIMED_SYNTHESIS_LEASE_MS, String(inLease.retryAfterMs));
+  assert.deepEqual(inLease.synthesis, invocationOf(winner));
+  assert.deepEqual(await ledger(), both);
   // 0133 (NULL-safe digest): an envelope whose digest is missing or JSON null raises 22023 and writes nothing.
   const winnerWrites = async () => (await withConnection(admin, async sql => (await sql.query(`SELECT
     (SELECT count(*)::int FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2 AND observation IS NOT NULL) AS observations,
@@ -485,6 +499,10 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
     await assert.rejects(store.settle(), denied('claimed_planning_reconciliation_required'));
   }
   assert.deepEqual(await ledger(), both);
+  // Dispatched and observed, its readback not agreeing yet: the synthesis readback holds it for reconciliation (unsettled,
+  // the same invocation), never a terminal park; nothing is started.
+  assert.deepEqual(await readBack(winner, store), { kind: 'unsettled', state: 'reconciliation', synthesis: invocationOf(winner) });
+  assert.deepEqual(await ledger(), both);
   // The independent readback of the bound request, agreeing with the observation, settles once. Row 5: dispatch won,
   // so the invocation settles even while its attempt's grant has expired (restored after).
   generations.set(requestId, { kind: 'terminal', receipt, billedUsd: 0.05 });
@@ -506,6 +524,15 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   assert.deepEqual(await ledger(), winnerSettled);
   // Settled: a retry of the start is refused and starts nothing.
   await assert.rejects(start(winner), denied('claimed_planning_started'));
+  assert.deepEqual(await ledger(), winnerSettled);
+  // The late verified output, read back: the idempotent authorship holds and the attempt advances (twice: a duplicate
+  // readback across a continue-as-new). Another invocation than the stored one answers the stored identity and settles
+  // nothing. No start, no ledger row.
+  for (let read = 0; read < 2; read++) {
+    assert.deepEqual(await readBack(winner, store), { kind: 'synthesized', attemptId: winner.claimRef.attemptId });
+  }
+  const wrongInvocation = { ...invocationOf(winner), invocationId: second.turn.invocation.invocationId };
+  assert.deepEqual(await readBack(winner, store, wrongInvocation), { kind: 'unsettled', state: 'reconciliation', synthesis: invocationOf(winner) });
   assert.deepEqual(await ledger(), winnerSettled);
 
   // Row 5, start won but control before dispatch: the other Goal's start committed (pending); its attempt's grant then
@@ -535,6 +562,9 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   assert.equal(await dispatchState(loser), 'absent');
   const after = { ...both, settled: 2 };
   assert.deepEqual(await ledger(), after);
+  // Proven undispatched after the lease: the synthesis readback's definitive failure (terminal), and it starts nothing.
+  assert.deepEqual(await readBack(loser, loserStore), { kind: 'parked', code: 'claimed_synthesis_failed' });
+  assert.deepEqual(await ledger(), after);
   // Neither start ever runs again.
   await assert.rejects(start(loser), denied('claimed_planning_started'));
   assert.deepEqual(await ledger(), after);
@@ -553,6 +583,11 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   return async () => {
     await assert.rejects(start(second), (error: unknown) => error instanceof Error
       && ['planning_grant_revoked', 'claimed_planning_grant', 'claimed_planning_started'].includes(error.message));
+    assert.deepEqual(await ledger(), afterCritique);
+    // Revoked before authorship: the synthesis readback is refused at the live fence (a terminal park with the refusal's
+    // code), before any turn or settlement read; it writes nothing.
+    const revoked = await readBack(second, second === winner ? store : loserStore);
+    assert.ok(revoked.kind === 'parked' && revoked.code !== 'claimed_synthesis_failed', JSON.stringify(revoked));
     assert.deepEqual(await ledger(), afterCritique);
   };
 }

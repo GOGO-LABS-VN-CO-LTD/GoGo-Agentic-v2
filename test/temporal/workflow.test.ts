@@ -8,7 +8,9 @@ import { gogo } from '../contracts/fixtures.ts';
 import { test } from 'node:test';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { WorkflowHandle } from '@temporalio/client';
-import { restoreCancellation } from '../../src/temporal/activities.ts';
+import { claimedActivities, restoreCancellation } from '../../src/temporal/activities.ts';
+import type { ClaimedStepRunner } from '../../src/temporal/activities.ts';
+import type { WorkflowTestTiming } from '../../src/temporal/workflows/timing.ts';
 import { REDRIVE_SIGNAL, WAKE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
 import type { ClaimedActivities, ControlActivities, Incident, Pending, ReasoningActivities, RecoveryActivities, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
@@ -430,7 +432,9 @@ void test('Workflow behavior on the pinned Temporal server', {
     const claimedToken = (sequence: number) => sequence.toString(16).padStart(64, '0');
     type ClaimedReply = Awaited<ReturnType<ClaimedActivities['claimedPlanningStep']>>;
     type ClaimedAsk = Parameters<ClaimedActivities['claimedPlanningStep']>[1];
-    const claimedWorker = (id: string, script: (ask: ClaimedAsk) => ClaimedReply, controls: Pending['control'][]) => {
+    // `step` replaces the scripted fake with another activity (the production claimedActivities in the disabled case).
+    const claimedWorker = (id: string, script: (ask: ClaimedAsk) => ClaimedReply, controls: Pending['control'][],
+      step?: ClaimedActivities['claimedPlanningStep']) => {
       const asks: string[] = [];
       const activities = {
         ...recoveryReceipts, ...unusedReconciliation, ...unusedRecovery,
@@ -446,9 +450,9 @@ void test('Workflow behavior on the pinned Temporal server', {
         timer: () => Promise.resolve('blocked'),
         stall: () => Promise.resolve(),
         cancelWaiter: () => Promise.resolve(),
-        claimedPlanningStep: (_ref, ask) => {
+        claimedPlanningStep: (ref, ask) => {
           asks.push(ask.kind);
-          return Promise.resolve(script(ask));
+          return step ? step(ref, ask) : Promise.resolve().then(() => script(ask));
         },
       } satisfies Partial<ControlActivities & RecoveryActivities & ReasoningActivities> & ClaimedActivities;
       const create = () => Worker.create({ ...workerOptions, workflowsPath: testWorkflowsPath, taskQueue: id,
@@ -457,8 +461,9 @@ void test('Workflow behavior on the pinned Temporal server', {
     };
     // `fresh`: started as the production ingress starts it (`planning` on the start input, no snapshot); otherwise a
     // continuation already at the create's cursor.
-    const claimedStart = (id: string, fresh = false) => client.workflow.start(TEST_GOAL_WORKFLOW_TYPE, { workflowId: id, taskQueue: id, args: [{
-      goal: base.goal, reasoningQueue: id, testTiming: { ...fastControlRetry, pollMs: fastPollMs },
+    const claimedStart = (id: string, fresh = false, testTiming: WorkflowTestTiming = { ...fastControlRetry, pollMs: fastPollMs }) =>
+      client.workflow.start(TEST_GOAL_WORKFLOW_TYPE, { workflowId: id, taskQueue: id, args: [{
+      goal: base.goal, reasoningQueue: id, testTiming,
       ...(fresh ? { planning: 'claimed' as const }
         : { continuation: { ...base, reasoningQueue: id, planning: 'claimed', cursor: claimedCreate, wake: 1 } satisfies Snapshot }),
     }] });
@@ -611,6 +616,212 @@ void test('Workflow behavior on the pinned Temporal server', {
           await settle(signal);
           assert.equal(cancel.asks.length, after);
         } finally { await safeTerminate(run); }
+      });
+    });
+
+    // I6c-3 step 4 (tgp1b-step3-gaps-decision.md 1): each claimed step's transport failures spend the workflow's four
+    // invocations (production delays 1/2/4 s here). Wakes during a backoff ask nothing early and leave the deadline; a
+    // continue-as-new and a worker restart after the second failure carry the exact budget; the recorded histories replay.
+    // The fourth failure records one terminal park at the step's stage and nothing is asked a fifth time. An exhausted
+    // publish parks at `publish` without a receipt (ACK unknown); the commit-before-ACK-loss recovery itself is the publish
+    // step's (test/integration/telegram-publish.ts, the bound command replayed from its inbox receipt).
+    await t.test('#574 claimed step transport failures: four invocations, durable deadline, one terminal park per step', { timeout: 240_000 }, async st => {
+      const signal = AbortSignal.any([st.signal, AbortSignal.timeout(220_000)]);
+      const transport = () => { throw ApplicationFailure.nonRetryable('fixture transport lost', 'FIXTURE_TRANSPORT'); };
+      const rolloverWorkflow = { workflowModules: [fileURLToPath(new URL('./force-rollover.ts', import.meta.url))] };
+      // The synthesis runs on the production delays (1/2/4 s); the other steps on scaled delays (the count stays four).
+      for (const [failing, stage, unit] of [['synthesize', 'handoff', 1_000], ['seal', 'handoff', 250], ['critique', 'review', 250],
+        ['publish', 'publish', 250]] as const) {
+        const id = `claimed-retry-${failing}`;
+        const at: number[] = [];
+        const { asks, create } = claimedWorker(id, ask => {
+          if (ask.kind === failing) {
+            at.push(Date.now());
+            return transport();
+          }
+          if (ask.kind === 'synthesize') return { kind: 'synthesized', attemptId: claimedSealed.claim.attemptId };
+          if (ask.kind === 'seal') return { kind: 'sealed', sealed: claimedSealed };
+          if (ask.kind === 'critique') return { kind: 'reviewed' };
+          return assert.fail(`unexpected claimed step ${ask.kind}`);
+        }, []);
+        const failures = () => asks.filter(kind => kind === failing).length;
+        const timing: WorkflowTestTiming = { controlRetry: fastControlRetry.controlRetry, pollMs: fastPollMs,
+          ...(unit === 1_000 ? {} : { invocation: { initialDelayMs: unit, maxDelayMs: 4 * unit } }) };
+        let firstRunId: string | undefined;
+        try {
+          await (await create()).runUntil(async () => {
+            const run = await claimedStart(id, false, timing);
+            firstRunId = run.firstExecutionRunId;
+            await waitFor(run, signal, s => (s.claimedPlanning?.retry?.failures ?? 0) >= 2);
+          });
+          // A worker restart after the second failure, then a continue-as-new: the successor carries the exact budget.
+          await (await create()).runUntil(async () => {
+            const latest = client.workflow.getHandle(id);
+            const before = (await latest.query<Snapshot>(STATE_QUERY)).claimedPlanning?.retry;
+            assert.ok(before);
+            await latest.signal(WAKE_SIGNAL, -1);
+            const { handle } = await waitForSuccessor(client.workflow.getHandle(id, firstRunId), signal);
+            const carried = await waitFor(handle, signal, s => !!s.claimedPlanning?.retry);
+            assert.equal(carried.claimedPlanning?.retry?.ask, before.ask);
+            assert.ok((carried.claimedPlanning?.retry?.failures ?? 0) >= before.failures);
+            // Wakes inside the last (4-unit) backoff: no early ask, the same deadline.
+            const third = await waitFor(handle, signal, s => (s.claimedPlanning?.retry?.failures ?? 0) >= 3);
+            if (!third.claimedPlanning?.retry?.exhausted) {
+              const deadline = third.claimedPlanning?.retry?.eligibleAt;
+              for (const wake of [2, 3, 4]) await handle.signal(WAKE_SIGNAL, wake);
+              const woken = await handle.query<Snapshot>(STATE_QUERY);
+              if (!woken.claimedPlanning?.retry?.exhausted) assert.equal(woken.claimedPlanning?.retry?.eligibleAt, deadline);
+            }
+            const exhausted = await waitFor(handle, signal, s => !!s.claimedPlanning?.retry?.exhausted);
+            assert.deepEqual(exhausted.claimedPlanning?.park, { stage, code: 'claimed_step_retry_exhausted' });
+            assert.equal(exhausted.claimedPlanning?.retry?.failures, 4);
+            await handle.signal(WAKE_SIGNAL, 9);
+            await settle(signal);
+            // No fifth ask, and each ask waited out its whole backoff (restart and rollover only add to it).
+            assert.equal(failures(), 4, failing);
+            const gaps = at.slice(1).map((time, index) => time - at[index]!);
+            [1, 2, 4].forEach((units, index) => assert.ok(gaps[index]! >= units * unit - 50, `${failing} gap ${index}: ${gaps[index]}`));
+            const final = await handle.query<Snapshot>(STATE_QUERY);
+            assert.equal(final.claimedPlanning?.published, undefined);
+            assert.equal(final.claimedPlanning?.ended, undefined);
+            // The recorded histories of both runs replay with the current bundle.
+            for (const runId of [firstRunId!, (await handle.describe()).runId]) {
+              await Worker.runReplayHistory({ workflowsPath: testWorkflowsPath, interceptors: rolloverWorkflow },
+                await client.workflow.getHandle(id, runId).fetchHistory());
+            }
+          });
+        } finally {
+          if (firstRunId) await safeTerminate(client.workflow.getHandle(id));
+        }
+      }
+    });
+
+    // Publish committed, its ACK lost twice: the third ask answers from the bound command's receipt (the step's recovery);
+    // the attempt records the one publication and the budget clears. Nothing is asked after it.
+    await t.test('#574 claimed publish ACK lost after commit: the receipt answers within the budget, one publication', async st => {
+      const signal = AbortSignal.any([st.signal, AbortSignal.timeout(60_000)]);
+      const publication = { commandId: claimedSealed.publish.commandId, eventId: `event-${'9'.repeat(64)}`, receiptDigest: 'a'.repeat(64) };
+      let lost = 0;
+      const id = 'claimed-publish-ack-lost';
+      const { asks, create } = claimedWorker(id, ask => {
+        if (ask.kind === 'synthesize') return { kind: 'synthesized', attemptId: claimedSealed.claim.attemptId };
+        if (ask.kind === 'seal') return { kind: 'sealed', sealed: claimedSealed };
+        if (ask.kind === 'critique') return { kind: 'reviewed' };
+        if (ask.kind === 'publish' && lost++ < 2) throw ApplicationFailure.nonRetryable('fixture ACK lost', 'FIXTURE_TRANSPORT');
+        if (ask.kind === 'publish') return { kind: 'published', ...publication };
+        return assert.fail(`unexpected claimed step ${ask.kind}`);
+      }, []);
+      await (await create()).runUntil(async () => {
+        const run = await claimedStart(id, false, { controlRetry: fastControlRetry.controlRetry, pollMs: fastPollMs,
+          invocation: { initialDelayMs: 100, maxDelayMs: 400 } });
+        try {
+          const published = await waitFor(run, signal, s => !!s.claimedPlanning?.published);
+          assert.deepEqual(published.claimedPlanning?.published, publication);
+          assert.equal(published.claimedPlanning?.retry, undefined);
+          assert.equal(published.claimedPlanning?.park, null);
+          await run.signal(WAKE_SIGNAL, 5);
+          await settle(signal);
+          assert.deepEqual(asks, ['synthesize', 'seal', 'critique', 'publish', 'publish', 'publish']);
+        } finally { await safeTerminate(run); }
+      });
+    });
+
+    // I6c-3 step 4 (tgp1b-step3-gaps-decision.md 2): the production activity without the claimed step bundle parks the
+    // create at `handoff / claimed_planning_disabled`. Installing the bundle (a worker with a runner), restarting, a pause and
+    // resume, and duplicate wakes do not reactivate it: zero runner calls. A fresh claimed create on the installed worker
+    // reaches the claim (its synthesize step runs).
+    await t.test('#574 claimed planning disabled stays parked after the bundle is installed; a fresh create reaches the claim', async st => {
+      const signal = AbortSignal.any([st.signal, AbortSignal.timeout(60_000)]);
+      const order = { claimedCreate: (ref: { goal: string }, create: { sequence: number; token: string | null }) => Promise.resolve({
+        path: { scope: gogo, goalId: 'goal-1' }, logicalRunId: `goal-${ref.goal}`, createCursor: create }) } as never;
+      const runnerCalls: string[] = [];
+      const runner: ClaimedStepRunner = (_create, ask) => {
+        runnerCalls.push(ask.kind);
+        return Promise.resolve({ kind: 'parked', stage: 'handoff', code: 'claimed_handoff_conflict' });
+      };
+      const controls: Pending['control'][] = [];
+      const id = 'claimed-disabled';
+      const absent = claimedWorker(id, () => assert.fail('the production activity answers'), controls, claimedActivities(order).claimedPlanningStep);
+      let run: Awaited<ReturnType<typeof claimedStart>> | undefined;
+      try {
+        await (await absent.create()).runUntil(async () => {
+          run = await claimedStart(id);
+          const parked = await waitFor(run, signal, s => !!s.claimedPlanning?.park);
+          assert.deepEqual(parked.claimedPlanning, { attemptId: null, park: { stage: 'handoff', code: 'claimed_planning_disabled' }, create: claimedCreate });
+        });
+        const installed = claimedWorker(id, () => assert.fail('the production activity answers'), controls,
+          claimedActivities(order, runner).claimedPlanningStep);
+        await (await installed.create()).runUntil(async () => {
+          const latest = client.workflow.getHandle(id);
+          controls.push({ kind: 'stop' });
+          await latest.signal(WAKE_SIGNAL, 2);
+          await waitFor(latest, signal, s => s.phase === 'paused');
+          controls.push({ kind: 'resume' });
+          await latest.signal(WAKE_SIGNAL, 3);
+          await latest.signal(WAKE_SIGNAL, 3);
+          const resumed = await waitFor(latest, signal, s => s.phase === 'intake' && s.wake >= 3);
+          await settle(signal);
+          assert.deepEqual(resumed.claimedPlanning?.park, { stage: 'handoff', code: 'claimed_planning_disabled' });
+          assert.deepEqual(installed.asks, []);
+          assert.deepEqual(runnerCalls, []);
+        });
+        const freshId = 'claimed-disabled-fresh';
+        const fresh = claimedWorker(freshId, () => assert.fail('the production activity answers'), [], claimedActivities(order, runner).claimedPlanningStep);
+        await (await fresh.create()).runUntil(async () => {
+          const freshRun = await claimedStart(freshId, true);
+          try {
+            await waitFor(freshRun, signal, s => !!s.claimedPlanning?.park);
+            assert.deepEqual(runnerCalls, ['synthesize']);
+          } finally { await safeTerminate(freshRun); }
+        });
+      } finally {
+        if (run) await safeTerminate(client.workflow.getHandle(id));
+      }
+    });
+
+    // I6c-3 step 4 (tgp1b-step3-gaps-decision.md 3, 5): a synthesis whose activity lost its result while the lease is live is
+    // never started again. In progress: the readback waits for the lease check; reconciliation: the park holds across a
+    // continue-as-new; the verified late output seals; no critique runs before the seal.
+    await t.test('#574 claimed synthesis readback: one start, lease check, reconciliation across continue-as-new, then seal', async st => {
+      const signal = AbortSignal.any([st.signal, AbortSignal.timeout(90_000)]);
+      const synthesis = { ...claimedSealed.claim, turnId: `tgp-turn-${'a'.repeat(64)}`, invocationId: `tgp-invocation-${'b'.repeat(64)}` };
+      const readbacks: ClaimedReply[] = [
+        { kind: 'unsettled', state: 'reconciliation', synthesis },
+        { kind: 'unsettled', state: 'reconciliation', synthesis: { ...synthesis, invocationId: `tgp-invocation-${'e'.repeat(64)}` } },
+      ];
+      let verified = false;
+      const asked: { kind: string; at: number }[] = [];
+      const id = 'claimed-synthesis-readback';
+      const { asks, create } = claimedWorker(id, ask => {
+        asked.push({ kind: ask.kind, at: Date.now() });
+        if (ask.kind === 'synthesize') return { kind: 'unsettled', state: 'in_progress', retryAfterMs: 1_500, synthesis };
+        if (ask.kind === 'synthesis_readback') {
+          assert.deepEqual(ask.synthesis, synthesis);
+          return readbacks.shift() ?? (verified ? { kind: 'synthesized', attemptId: synthesis.attemptId }
+            : { kind: 'unsettled', state: 'reconciliation', synthesis });
+        }
+        if (ask.kind === 'seal') return { kind: 'parked', stage: 'handoff', code: 'claimed_handoff_conflict' };
+        return assert.fail(`unexpected claimed step ${ask.kind}`);
+      }, []);
+      await (await create()).runUntil(async () => {
+        const run = await claimedStart(id);
+        try {
+          const parked = await waitFor(run, signal, s => s.claimedPlanning?.park?.code === 'claimed_planning_reconciliation_required');
+          assert.deepEqual(parked.claimedPlanning?.synthesis, synthesis);
+          assert.ok(asked[1]!.at - asked[0]!.at >= 1_400, 'the readback waited for the lease check');
+          await waitFor(run, signal, () => asks.filter(kind => kind === 'synthesis_readback').length >= 3);
+          await run.signal(WAKE_SIGNAL, -1);
+          const { handle } = await waitForSuccessor(client.workflow.getHandle(id, run.firstExecutionRunId), signal);
+          const carried = await waitFor(handle, signal, s => !!s.claimedPlanning);
+          assert.deepEqual(carried.claimedPlanning?.synthesis, synthesis);
+          assert.equal(carried.claimedPlanning?.attemptId, null);
+          verified = true;
+          const sealedPark = await waitFor(handle, signal, s => s.claimedPlanning?.park?.code === 'claimed_handoff_conflict');
+          assert.equal(sealedPark.claimedPlanning?.attemptId, synthesis.attemptId);
+          assert.equal(asks.filter(kind => kind === 'synthesize').length, 1);
+          assert.ok(!asks.includes('critique'));
+          assert.equal(asks.indexOf('seal'), asks.length - 1);
+        } finally { await safeTerminate(client.workflow.getHandle(id)); }
       });
     });
 

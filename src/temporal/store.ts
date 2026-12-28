@@ -217,7 +217,7 @@ export class GoalOrder {
     const ref = goalRefSchema.parse(input);
     const token = create.token;
     if (token === null) return null;
-    return this.#run(ref, (_sql, path) => Promise.resolve({ path, logicalRunId: `goal-${ref.goal}`, createCursor: { sequence: create.sequence, token } }),
+    return this.#run(ref, (_sql, path) => Promise.resolve(path && null),
       () => null, 'metadata');
   }
   async pauseForReconciliation(anchor: Anchor) {

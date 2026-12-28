@@ -401,6 +401,8 @@ void test('#574 I6d planner verifier service: verifies through its socket while 
   const service = startPlannerVerifier({ pool: db.pool, environmentId, scopes: [gogo], providers, forbiddenKeyPaths: [join(directory, 'share')],
     sink: alert => Promise.resolve(alert.alertId), intervalMs: 50, signal: stop.signal, report: event => events.push(event.code),
     fetcher: provider.fetcher, receiptPin: { ...certs.trust, ...certs.broker, workerUri, path } });
+  // However the test ends, the service is stopped (a failed assertion must not leave the poll running).
+  t.after(() => { stop.abort(); return service.catch(() => undefined); });
   const client = createReceiptVerifyClient({ ...certs.trust, ...certs.worker, verifierUri, path });
   let verified = false;
   for (let attempt = 0; attempt < 40 && !verified; attempt++) {

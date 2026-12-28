@@ -55,19 +55,29 @@ export function createProductionBrain(ports: BrainPorts, collector: ContextColle
   });
 }
 
-// The production composition root of the reasoning Activity. Every turn (builder, critique slot, resume, handoff and
-// scheduled turn) passes the live Brain gate. The root builds the store and Brain with one protected collector,
-// and builds the durable audit from the reasoning worker's broker and context.
-export function createProductionReasoning(config: Omit<ReasoningConfig, 'brain' | 'store'> & {
+type ProductionReasoningConfig = Omit<ReasoningConfig, 'brain' | 'store'> & {
   brainPorts: BrainPorts; brainOptions?: Parameters<typeof createProductionBrain>[3];
   context: StoreArgs[1]; encryption: StoreArgs[3]; keyId: StoreArgs[4]; commands: StoreArgs[5]; artifactAccess: GoalArtifactAccess;
   auditTimeoutMs?: number; routes?: RouteRegistry;
-}): Promise<RunReasoning> {
+};
+
+// The production composition root of the reasoning Activity. Every turn (builder, critique slot, resume, handoff and
+// scheduled turn) passes the live Brain gate. The root builds the store and Brain with one protected collector,
+// and builds the durable audit from the reasoning worker's broker and context.
+export function createProductionReasoning(config: ProductionReasoningConfig): Promise<RunReasoning> {
+  return createProductionReasoningRuntime(config).run;
+}
+
+// TGP-P1b I6d slice 5: the same root, also answering its one Brain gate, so the worker's claimed planning step (synthesis
+// and every critic slot) resolves and durably audits each turn through exactly the gate, audit sink and collector the
+// reasoning Activity uses. There is no second gate.
+export function createProductionReasoningRuntime(config: ProductionReasoningConfig): Readonly<{ run: Promise<RunReasoning>; brain: BrainTurns }> {
   if ('store' in config || 'collector' in config) throw new Error('reasoning_external_store');
   const { brainPorts, brainOptions, auditTimeoutMs, context, encryption, keyId, commands, artifactAccess, routes = loadRouteRegistry(), ...reasoning } = config;
   const collector = goalArtifactCollector(reasoning.broker, encryption.open.bind(encryption), artifactAccess);
   const store = new ReasoningStore(reasoning.broker, context, collector, encryption, keyId, commands, routes);
   const audit = new PostgresBrainAudit(reasoning.broker, context, auditTimeoutMs);
   const brain = createProductionBrain(brainPorts, collector, audit, brainOptions);
-  return createReasoningActivity({ ...reasoning, store, brain });
+  const run = createReasoningActivity({ ...reasoning, store, brain });
+  return Object.freeze({ run, brain });
 }

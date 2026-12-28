@@ -1,26 +1,22 @@
-import type { NativeConnection } from '@temporalio/worker';
 import { createBrainAuthority } from '../brain/authority.ts';
 import { createBrainExecutions, createWorkerCredentialIssuer, reasoningSegmentOrder } from '../brain/executions.ts';
-import { id, ProductSchema, sameScope } from '../contracts/scope.ts';
+import { ProductSchema, sameScope } from '../contracts/scope.ts';
 import { PostgresBrainSnapshots } from '../persistence/brain-snapshots.ts';
 import { PolicyGate, PrincipalBroker } from '../persistence/policy.ts';
 import { claimedPlanningComposition } from '../reasoning/claimed-evidence.ts';
 import { checkClaimedStepDeployment, claimedStepPorts, runClaimedStep } from '../reasoning/claimed-step.ts';
 import type { ClaimedStepRunner } from '../temporal/activities.ts';
 import type { ConnectionPool } from '../persistence/postgres.ts';
-import { createProductionReasoning } from '../reasoning/root.ts';
+import { createProductionReasoningRuntime } from '../reasoning/root.ts';
 import { GoalOrder } from '../temporal/store.ts';
-import { createGoalWorker } from '../temporal/worker.ts';
 import type { ReasoningWorkerDeployment } from './reasoning-worker-config.ts';
 import type { BrainRoutes } from '../brain/activity.ts';
 import type { CredentialProvider } from '../brain/adapter.ts';
 import type { BrainRegistrations } from '../brain/authority.ts';
 
-// The reasoning worker's composition, shared by the standalone entry (reasoning-worker.ts, which binds the real G8 route
-// factory and therefore exports nothing, #576 F-01) and the production Telegram entry (TGP-P1, #574).
-export type ReasoningWorkerHost = {
-  pool: ConnectionPool; connection: NativeConnection; namespace: string; buildId: string; identity?: string | undefined;
-};
+// The reasoning worker's composition, used by the standalone entry (reasoning-worker.ts, which binds the real G8 route
+// factory and therefore exports nothing, #576 F-01). I6d slice 5: the production Telegram profile runs that same entry as
+// its separate reasoning process (telegram-reasoning-preload.ts); no other entry composes a reasoning worker.
 // The real G8 Brain inputs (#576/#577): routes, credentials and the verified inventory digest a credentialed Brain call
 // needs. `registrations` left out means the database registry (brain/registrations.ts).
 export type ReasoningBrainPorts = { routes: BrainRoutes; credentials: CredentialProvider; registrations?: BrainRegistrations;
@@ -70,12 +66,8 @@ export async function reasoningRuntime(deployment: ReasoningWorkerDeployment, po
   // TGP-P1b I6c (tgp1b-i6c-design.md §2): the claimed evidence factory and the worker Commands share one composition.
   const { commands, evidence: claimedEvidence } = claimedPlanningComposition({ broker: service, worker: context, policy, intake,
     authority: deployment.commands, ports: deployment.claimedPlanning });
-  // I6c-3 step 2: the claimed step ports over the same composition (absent bundle: no claimed path).
-  const claimedSteps = deployment.claimedSteps && claimedEvidence && deployment.claimedPlanning
-    ? claimedStepPorts({ broker: service as unknown as PrincipalBroker<unknown>, worker: context, binding: deployment.claimedPlanning.binding, evidence: claimedEvidence,
-      commands, steps: deployment.claimedSteps }) : undefined;
   const order = new GoalOrder(broker, context, scope, commands);
-  const runtime = await createProductionReasoning({ ...reasoning, broker, context, commands,
+  const production = createProductionReasoningRuntime({ ...reasoning, broker, context, commands,
     artifactAccess: { ...artifactAccess, policy }, effectPolicy: { gate, grant: effectGrant },
     brainPorts: {
       executions: createBrainExecutions({ principals, credentials, assignments,
@@ -87,18 +79,13 @@ export async function reasoningRuntime(deployment: ReasoningWorkerDeployment, po
       routes: brain.routes, credentials: brain.credentials,
     },
   });
+  const runtime = await production.run;
+  // I6c-3 step 2: the claimed step ports over the same composition (absent bundle: no claimed path). I6d slice 5: their
+  // per-turn Brain gate and durable audit are the reasoning Activity's own (production.brain), never a second gate.
+  const claimedSteps = deployment.claimedSteps && claimedEvidence && deployment.claimedPlanning
+    ? claimedStepPorts({ broker: service as unknown as PrincipalBroker<unknown>, worker: context, binding: deployment.claimedPlanning.binding, evidence: claimedEvidence,
+      commands, steps: deployment.claimedSteps, brain: production.brain }) : undefined;
   // I6c-3 step 3: the claimed planning step activity's runner over these ports (absent bundle: a disabled park).
   const claimed: ClaimedStepRunner | undefined = claimedSteps && ((create, ask, signal) => runClaimedStep(claimedSteps, create, ask, signal));
   return { scope, order, runtime, environmentId: service.environmentId, claimedEvidence, claimedSteps, claimed };
-}
-
-// TGP-P1 (#574): the production Telegram entry composes this same long-lived reasoning worker in-process, with
-// real Brain ports only (Owner OD-5/C1, 2026-11-23); the standalone entry binds its own real ports (#577).
-export async function createReasoningGoalWorker(deployment: ReasoningWorkerDeployment, host: ReasoningWorkerHost,
-  brain: ReasoningBrainPorts) {
-  const ports = reasoningWorkerPorts(deployment, brain);
-  const buildId = id.parse(host.buildId);
-  const { scope, order, runtime, environmentId, claimed } = await reasoningRuntime(deployment, ports, host.pool);
-  return createGoalWorker({ connection: host.connection, namespace: host.namespace, scope, buildId, order,
-    identity: host.identity, environmentId, claimed }, runtime);
 }

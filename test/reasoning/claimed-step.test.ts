@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { DomainDenial } from '../../src/contracts/scope.ts';
@@ -6,7 +7,7 @@ import { ClaimedTurnInProgress } from '../../src/persistence/telegram-planning-s
 import { reasoningWorkerPorts } from '../../src/entry/reasoning-worker-runtime.ts';
 import type { ReasoningWorkerDeployment } from '../../src/entry/reasoning-worker-config.ts';
 import { claimedAttesterTransportFailure, claimedPublishStep, CLAIMED_ATTESTER_ATTEMPTS, checkClaimedStepDeployment, claimedSynthesisReadback,
-  retryingAttester, verifySealed } from '../../src/reasoning/claimed-step.ts';
+  retryingAttester, verifySealed, ClaimedBrainUnavailable, claimedBrainTurn, claimedRefusal, claimedStepPorts } from '../../src/reasoning/claimed-step.ts';
 import type { ClaimedRebuilt, ClaimedStepDeployment, ClaimedStepPorts } from '../../src/reasoning/claimed-step.ts';
 import type { ClaimedSealed } from '../../src/temporal/workflows/claimed-planning.ts';
 import { claimedSealedSchema } from '../../src/temporal/workflows/schema.ts';
@@ -221,4 +222,49 @@ void test('#574 claimed synthesis readback: fence, exact invocation, settlement,
   assert.deepEqual(refused, { kind: 'parked', code: 'claimed_planning_author_mismatch' });
   // A transport failure is no reply: it reaches the workflow's budget.
   await assert.rejects(run({ settle: () => Promise.reject(new Error('connection reset')) }), /connection reset/);
+});
+
+// I6d slice 5 (tgp1b-i6d-design.md row 5): each claimed provider turn passes the worker's one Brain gate over the stored
+// turn's own refs before its start or dispatch. Only `none` proceeds; `unavailable` (the audit write failed) is a retry of
+// the step and never a park; any other outcome is the terminal `claimed_brain_evidence` refusal.
+void test('#574 I6d claimed Brain turn: stored refs only, `none` proceeds, a failed audit retries, Brain evidence parks', async () => {
+  const goal = { scope: product, goalId: 'goal-1' };
+  const ref = (evidenceId: string) => ({ scope: product, brain: 'telegram-intake', ref: { evidenceId, revision: 1, digest: 'a'.repeat(64) } });
+  const turn = { role: 'challenger', requestDigest: 'b'.repeat(64), invocation: { invocationId: 'tgp-invocation-1' },
+    input: ref('input'), evidence: [ref('file-1'), ref('file-2')] } as unknown as Parameters<typeof claimedBrainTurn>[2];
+  const signal = new AbortController().signal;
+  const seen: unknown[] = [];
+  const gate = (outcome: unknown) => ({ brain: ((asked: unknown) => { seen.push(asked); return Promise.resolve(outcome); }) as ClaimedStepPorts['brain'] });
+  assert.equal(await claimedBrainTurn(gate({ kind: 'none' }), goal, turn, signal), undefined);
+  assert.deepEqual(seen, [{ path: goal, role: 'challenger', critiqueRequestDigest: 'b'.repeat(64), deliveryAttemptId: 'tgp-invocation-1',
+    evidence: [ref('input'), ref('file-1'), ref('file-2')] }]);
+  const synthesis = { ...turn, role: 'synthesis', requestDigest: undefined } as typeof turn;
+  await claimedBrainTurn(gate({ kind: 'none' }), goal, synthesis, signal);
+  assert.equal((seen[1] as { critiqueRequestDigest: unknown }).critiqueRequestDigest, null);
+  await assert.rejects(claimedBrainTurn(gate({ kind: 'context_recovery_required', snapshotDigest: 'c'.repeat(64), reason: 'unavailable',
+    receipts: [] }), goal, turn, signal), (error: unknown) => error instanceof ClaimedBrainUnavailable && !(error instanceof DomainDenial)
+    && claimedRefusal(error) === undefined);
+  for (const outcome of [{ kind: 'denied', snapshotDigest: 'c'.repeat(64), receipts: [] },
+    { kind: 'context_recovery_required', snapshotDigest: 'c'.repeat(64), reason: 'invalid', receipts: [] },
+    { kind: 'ok', snapshotDigest: 'c'.repeat(64), evidence: [], receipts: [] }]) {
+    await assert.rejects(claimedBrainTurn(gate(outcome), goal, turn, signal),
+      (error: unknown) => error instanceof DomainDenial && claimedRefusal(error) === 'claimed_brain_evidence', outcome.kind);
+  }
+  // The claimed step ports have no default gate.
+  const steps = { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn } }, receipts: { verify: fn },
+    plannerDispatch: fn, criticDispatch: fn, attester: { attesterUri: 'urn:gogo:attester', cert: 'cert', key: 'key' } } as never;
+  assert.throws(() => claimedStepPorts({ broker: { transactions: {} } as never, worker: context, binding: () => ({}) as never,
+    evidence: {} as never, commands: { execute: fn as never }, steps, brain: undefined as never }), { message: 'claimed_step_port_required:brain' });
+});
+
+// I6d slice 5: the worker composes its claimed step ports with the reasoning Activity's own gate (the production root's
+// createProductionReasoningRuntime), never a second gate or a stand-in.
+void test('#574 I6d the reasoning runtime hands its one production Brain gate to the claimed step ports', async () => {
+  const source = await readFile(new URL('../../src/entry/reasoning-worker-runtime.ts', import.meta.url), 'utf8');
+  const production = /const (\w+) = createProductionReasoningRuntime\(/u.exec(source)?.[1];
+  assert.ok(production, 'the runtime builds the production reasoning root');
+  const calls = [...source.matchAll(/claimedStepPorts\(\{([^}]*(?:\}[^)][^}]*)*)\}\)/gu)].map(match => match[1]!);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!, new RegExp(`\\bbrain: ${production}\\.brain\\b`, 'u'));
+  assert.equal(source.match(/createBrainTurns|createProductionBrain|NO_BRAIN/gu), null);
 });

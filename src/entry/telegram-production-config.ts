@@ -19,7 +19,6 @@ import type { TelegramBotTransport } from '../telegram/get-updates.ts';
 import type { TelegramHttps } from '../telegram/host-transport.ts';
 import type { OwnerNoticeReceiver } from '../temporal/worker.ts';
 import type { ReasoningWorkerDeployment } from './reasoning-worker-config.ts';
-import type { ReasoningBrainPorts } from './reasoning-worker-runtime.ts';
 import { ManagedTelegramBotSchema } from './telegram-config.ts';
 import type { ManagedTelegramBot } from './telegram-config.ts';
 import { ProductionPlanningProvidersSchema } from './production-planning.ts';
@@ -177,9 +176,10 @@ export type TelegramProductionDeployment = {
     intakeReaders: readonly TelegramIntakeReader[];
     notifyWorkflow: OwnerNoticeReceiver;
   };
+  // I6d slice 5: the reasoning process's deployment, installed by its own preload (telegram-reasoning-preload.ts). Its
+  // `brain` member is the G8 binding the reasoning entry verifies (routes, credentials, inventory pin); this process
+  // holds no Brain port.
   reasoning: ReasoningWorkerDeployment;
-  // Real G8 Brain ports (OD-5/C1, 2026-11-23): never C1 closed ports. Missing ports keep the service down.
-  brain?: ReasoningBrainPorts;
 };
 
 // I6d slice 1: what the doctor may learn about another service's key file. Metadata and an access probe only: the doctor

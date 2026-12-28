@@ -1,4 +1,11 @@
 import { MockActivityEnvironment } from '@temporalio/testing';
+import { randomBytes } from 'node:crypto';
+import type { BrainExecutionResolver } from '../../src/brain/activity.ts';
+import type { ContextCollector } from '../../src/context/collection.ts';
+import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
+import { PostgresBrainSnapshots } from '../../src/persistence/brain-snapshots.ts';
+import type { ClaimedDispatch } from '../../src/persistence/telegram-planning-trusted.ts';
+import { createProductionBrain } from '../../src/reasoning/root.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import { claimedActivities } from '../../src/temporal/activities.ts';
 import assert from 'node:assert/strict';
@@ -17,8 +24,8 @@ import { claimTelegramPlanning } from '../../src/persistence/telegram-planning-c
 import { TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
 import { claimedPublishCommand, publishClaimedCandidate } from '../../src/reasoning/claimed-critique.ts';
-import { claimedCritiqueStep, claimedPublishStep, claimedReadbackStep, runClaimedStep, claimedSeal, claimedSynthesisReadback, claimedSynthesize, rebuildClaimedAttempt, verifySealed }
-  from '../../src/reasoning/claimed-step.ts';
+import { claimedCritiqueStep, claimedPublishStep, claimedReadbackStep, runClaimedStep, claimedSeal, claimedSynthesisReadback, claimedSynthesize, rebuildClaimedAttempt, verifySealed,
+  ClaimedBrainUnavailable, claimedBrainTurn } from '../../src/reasoning/claimed-step.ts';
 import { claimedSealedSchema } from '../../src/temporal/workflows/schema.ts';
 import type { ClaimedStepPorts } from '../../src/reasoning/claimed-step.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
@@ -80,6 +87,37 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
   const invocation = { ...claimRef, turnId: prepared.turn.turnId, invocationId: prepared.turn.invocation.invocationId };
   const starts = async () => Number((await one('SELECT count(*)::int AS n FROM v2.telegram_planning_starts WHERE scope_id = $1',
     [scope]))?.n);
+  // I6d slice 5 (tgp1b-i6d-design.md row 5): the worker's one Brain gate (the production root's createProductionBrain: the
+  // real snapshot resolver and durable audit on the worker's membership) on the claimed turns. The turn holds the direct
+  // intake input and two snapshot files, every one a `direct` origin (0109, 0116). Every Brain-only port counts its calls
+  // and fails: the claimed path never reaches them.
+  assert.equal(attempt.turn.evidence.length, 2);
+  const brainCalls = { executions: 0, policy: 0, credentials: 0, routes: 0, collector: 0 };
+  const never = (port: keyof typeof brainCalls) => () => { brainCalls[port] += 1; return Promise.reject(new Error(`brain_${port}_unused`)); };
+  const executions: BrainExecutionResolver = { resolve: never('executions') };
+  const collector = { use: never('collector') } as unknown as ContextCollector;
+  const gateOf = (audit: ConstructorParameters<typeof PostgresBrainAudit>[0]) => createProductionBrain({ executions, policy: never('policy'),
+    snapshots: new PostgresBrainSnapshots(workerBroker.transactions, worker), credentials: never('credentials'), routes: never('routes') },
+  collector, new PostgresBrainAudit(audit, worker));
+  const gate = gateOf(workerBroker.transactions);
+  const downAudit = gateOf({ run: () => Promise.reject(new Error('audit store down')) });
+  const activityEnvironment = new MockActivityEnvironment();
+  const audits = async () => (await withConnection(admin, sql => sql.query(`SELECT participant_id, outcome, delivery_attempt_id
+    FROM v2.brain_turn_records WHERE scope_id = $1 AND goal_id = $2 ORDER BY participant_id`, [scope, goal.goalId]))).rows
+    .map(row => z.object({ participant_id: z.string(), outcome: z.string(), delivery_attempt_id: z.string() }).parse(row))
+    .map(row => [row.participant_id, row.outcome, row.delivery_attempt_id]);
+  // RED: the audit write fails, so the synthesis turn is never started or dispatched; the step fails (a retry), never parks.
+  let synthesisDispatches = 0;
+  const countingDispatch: ClaimedDispatch = () => { synthesisDispatches += 1; return Promise.reject(new Error('no synthesis dispatch here')); };
+  const unstarted = claimedStepFixture(attempt, randomBytes(32));
+  await assert.rejects(activityEnvironment.run(() => claimedSynthesize(claimedStepFixture(attempt, randomBytes(32), undefined,
+    { brain: downAudit, synthesis: { store: unstarted.synthesis.store, dispatch: countingDispatch } }), attempt.create)),
+  (error: unknown) => error instanceof ClaimedBrainUnavailable);
+  assert.deepEqual([synthesisDispatches, await starts(), await audits()], [0, 0, []]);
+  // The synthesis turn's own refs through the same gate on the worker's audit: one durable `none` row.
+  await activityEnvironment.run(() => claimedBrainTurn({ brain: gate }, attempt.create.path, attempt.turn, signal));
+  assert.deepEqual(await audits(), [['builder:synthesis', 'none', invocation.invocationId]]);
+  assert.deepEqual(brainCalls, { executions: 0, policy: 0, credentials: 0, routes: 0, collector: 0 });
   const { observationKey } = await settleClaimedSynthesis(attempt, async key => {
     assert.equal(await starts(), 1);
     const again = await claimedSynthesize(claimedStepFixture(attempt, key), attempt.create);
@@ -271,9 +309,31 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
   assert.equal(again.candidate.canonicalBytes, first.candidate.canonicalBytes);
   assert.deepEqual(again.requestDigests, first.requestDigests);
   assert.deepEqual(await turns.handoff(claimRef, again.candidate.plan, again.requestDigests), handoff);
-  // The production module's critique step (a fresh worker) runs the remaining slots: reviewed, status only.
-  assert.deepEqual(await claimedCritiqueStep(step(), attempt.create, sealed), { kind: 'reviewed' });
+  // I6d slice 5 RED: the audit write fails before the next critic slot: no critic start, no CLI session; a retry, not a park.
+  await assert.rejects(activityEnvironment.run(() => claimedCritiqueStep(step({ brain: downAudit }), attempt.create, sealed)),
+    (error: unknown) => error instanceof ClaimedBrainUnavailable);
+  assert.deepEqual(await effects(), afterBlock);
+  assert.equal(sessions.length, 1);
+  // The production module's critique step (a fresh worker) runs the remaining slots: reviewed, status only. I6d slice 5:
+  // through the worker's gate, each critic slot it starts is resolved and audited `none` first (the first slot was run
+  // before, by the harness); every key the evidence asks for is recorded: the snapshot key only, never the intake key.
+  const intakeKey = lane.intakeCommission.keyId;
+  const opened: string[] = [];
+  const recording = { ...attempt, decrypt: ((keyId, ciphertext, binding) => { opened.push(keyId); return attempt.decrypt(keyId, ciphertext, binding); }) as ArtifactDecryptor };
+  const gated = () => claimedStepFixture(recording, observationKey, harness, { brain: gate });
+  assert.deepEqual(await activityEnvironment.run(() => claimedCritiqueStep(gated(), attempt.create, sealed)), { kind: 'reviewed' });
   assert.deepEqual(await effects(), { ...afterBlock, starts: 4, sessions: 4, verdicts: 4 });
+  const criticAudits = first.requestDigests.slice(1).map(requestDigest => [`critic:${requestDigest}`, 'none', criticTurn(requestDigest).invocation.invocationId]);
+  assert.deepEqual(await audits(), [['builder:synthesis', 'none', invocation.invocationId], ...criticAudits]
+    .sort((a, b) => a[0]! < b[0]! ? -1 : 1));
+  // The claimed readback of a reviewed slot settles from storage: no gate, no new audit row, no intake key.
+  const readbackAsk = { attemptId: claimRef.attemptId, slot: first.requests[1]!.slot, requestDigest: first.requestDigests[1]! };
+  assert.deepEqual(await activityEnvironment.run(() => claimedReadbackStep(gated(), attempt.create, sealed, readbackAsk)),
+    { kind: 'resolved', slot: readbackAsk.slot, requestDigest: readbackAsk.requestDigest });
+  assert.equal((await audits()).length, 4);
+  assert.ok(opened.length > 0);
+  assert.deepEqual(opened.filter(keyId => keyId === intakeKey), []);
+  assert.deepEqual(brainCalls, { executions: 0, policy: 0, credentials: 0, routes: 0, collector: 0 });
   assert.deepEqual(await claimedCritiqueStep(step(), attempt.create, sealed), { kind: 'reviewed' });
   assert.deepEqual(await effects(), { ...afterBlock, starts: 4, sessions: 4, verdicts: 4 });
   // Each attested verdict carries the readback fields of its own slot, derived by the attester from durable rows (its

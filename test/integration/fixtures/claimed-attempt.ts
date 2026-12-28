@@ -266,5 +266,8 @@ export function claimedStepFixture(attempt: ClaimedAttempt, observationKey: Buff
     planning: new TelegramPlanningAttempts(workerBroker.transactions, worker, () => binding),
     synthesis: { store, dispatch: () => assert.fail('the rebuild never dispatches synthesis') },
     critic: { store: harness?.criticStore ?? unused, dispatch: harness?.transport ?? unused },
-    attester: harness?.attester ?? { schedule: unused, verdict: unused }, ledger: harness?.ledger ?? { read: unused }, ...change };
+    attester: harness?.attester ?? { schedule: unused, verdict: unused }, ledger: harness?.ledger ?? { read: unused },
+    // Outside a Temporal Activity: a `none` Brain stand-in. The production gate and its durable audit run through
+    // reasoningRuntime in the I6d slice 5 case (telegram-claimed-evidence-factory.ts).
+    brain: () => Promise.resolve({ kind: 'none' as const }), ...change };
 }

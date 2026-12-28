@@ -1,6 +1,8 @@
+import type { BrainTurns } from '../brain/activity.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { DomainDenial, deny } from '../contracts/scope.ts';
+import type { GoalPath } from '../contracts/scope.ts';
 import { productionCriticRoute, productionPlannerRoute } from '../entry/production-planning.ts';
 import type { Event } from '../contracts/domain.ts';
 import { EventSchema } from '../contracts/domain.ts';
@@ -54,8 +56,10 @@ import { completeCritic, runClaimedCritic, runClaimedSynthesis } from './claimed
 // the critique export). Pins are checked independently of replay equality (tgp1b-step2-decision.md "Pin drift"): the
 // prompt by re-preparing the synthesis turn (another rendered prompt or manifest parks `turn_context_changed` before any
 // later step), the signed planner and critic models against the live binding (resolveClaimedPlanBindings), the served
-// planner model in the settlement (buildClaimedPlanningAuthority). The claimed path makes no Brain call, so no inventory
-// pin is read here; the worker's startup refuses a missing or foreign inventory pin before polling (reasoning-worker-brain).
+// planner model in the settlement (buildClaimedPlanningAuthority). I6d slice 5: every provider turn (the synthesis and each
+// critic slot) first passes the worker's one Brain gate (claimedBrainTurn) over the stored turn's own refs; the claimed
+// path searches nothing, so the expected outcome is a durably audited `none`, and the worker's startup refuses a missing
+// or foreign inventory pin before polling (reasoning-worker-brain).
 export type ClaimedStepPorts = Readonly<{
   worker: TenantContext;
   broker: PrincipalBroker<unknown>;
@@ -71,7 +75,27 @@ export type ClaimedStepPorts = Readonly<{
   attester: ClaimedCritiqueAttesterPort;
   ledger: Pick<CritiqueLedger, 'read'>;
   commands: Pick<Commands, 'execute'>;
+  // I6d slice 5: the reasoning Activity's own Brain gate and durable audit (createProductionReasoningRuntime), never a second one.
+  brain: BrainTurns;
 }>;
+
+// I6d slice 5 (tgp1b-i6d-design.md row 5): the per-turn Brain resolution and durable audit of one claimed provider turn,
+// before its start or dispatch (so before any reservation or provider call). The evidence is the stored turn's own refs
+// (direct intake input and snapshot files): nothing is exported or opened again here. Only an audited `none` lets the turn
+// proceed. A turn the gate answers `context_recovery_required` / `unavailable` (the audit write failed, or a port is
+// down) is a retryable failure of the step, never a park; any other outcome (`ok`, `denied`, `invalid`) would mean the
+// claimed turn carries Brain evidence it cannot use, and parks for good at `claimed_brain_evidence`.
+export class ClaimedBrainUnavailable extends Error {
+  constructor() { super('claimed_brain_unavailable'); this.name = 'ClaimedBrainUnavailable'; }
+}
+export async function claimedBrainTurn(ports: Pick<ClaimedStepPorts, 'brain'>, goal: GoalPath, turn: ClaimedTurn, signal: AbortSignal) {
+  const outcome = await ports.brain({ path: goal, role: turn.role, critiqueRequestDigest: turn.requestDigest ?? null,
+    deliveryAttemptId: turn.invocation.invocationId, evidence: [turn.input, ...turn.evidence] }, signal);
+  signal.throwIfAborted();
+  if (outcome.kind === 'none') return;
+  if (outcome.kind === 'context_recovery_required' && outcome.reason === 'unavailable') throw new ClaimedBrainUnavailable();
+  deny('claimed_brain_evidence');
+}
 
 export type ClaimedStepPark = { kind: 'parked'; code: string };
 export type ClaimedUnsettled = Extract<ClaimedStepReply, { kind: 'unsettled' }>;
@@ -174,6 +198,7 @@ async function synthesize(ports: ClaimedStepPorts, create: PlanningClaimInput, s
   if (claim.kind === 'parked') return claim;
   const ready = await prepared(ports, claim, signal);
   if (ready.kind === 'parked') return ready;
+  await claimedBrainTurn(ports, claim.goal, ready.turn, signal);
   let outcome: Awaited<ReturnType<typeof runClaimedSynthesis>>;
   try {
     outcome = await runClaimedSynthesis({ broker: ports.broker.transactions, policy: policyOf(ports), context: ports.worker,
@@ -321,14 +346,14 @@ async function downstream(ports: ClaimedStepPorts, create: PlanningClaimInput, s
 }
 
 function critic(ports: ClaimedStepPorts, rebuilt: ClaimedRebuilt) {
-  const { receipt, claims, facts, requestDigests, challenger } = rebuilt;
+  const { receipt, claims, facts, requestDigests, challenger, goal } = rebuilt;
   const turn = (requestDigest: string) => buildClaimedTurn({ receipt, claims, facts, slot: criticSlot(requestDigest), requestDigest,
     route: productionCriticRoute });
   const dispatch = claimedCritiqueDispatch({ worker: ports.worker, sealed: requestDigests, reader: challenger, turn,
     prepare: (bound, stop) => ports.turns.prepare(bound, stop),
-    critique: (bound, prompt, stop) => runClaimedCritic({ broker: ports.broker.transactions, policy: policyOf(ports), context: ports.worker,
+    critique: async (bound, prompt, stop) => (await claimedBrainTurn(ports, goal, bound, stop), runClaimedCritic({ broker: ports.broker.transactions, policy: policyOf(ports), context: ports.worker,
       planning: ports.planning, turn: bound, turnDigest: canonicalDigest(bound), route: productionCriticRoute, leaseMs: CLAIMED_SYNTHESIS_LEASE_MS,
-      signal: stop }, { start: startClaimedPlanningTurn, store: ports.critic.store(bound), dispatch: ports.critic.dispatch }, prompt),
+      signal: stop }, { start: startClaimedPlanningTurn, store: ports.critic.store(bound), dispatch: ports.critic.dispatch }, prompt)),
     settle: async bound => {
       const settled = await ports.critic.store(bound).settleCritic();
       return settled && completeCritic(settled, productionCriticRoute);
@@ -441,11 +466,12 @@ export function checkClaimedStepDeployment(steps: ClaimedStepDeployment | undefi
 // The worker's claimed-step ports, composed once the worker identity is resolved (reasoningRuntime).
 export function claimedStepPorts(input: Readonly<{ broker: PrincipalBroker<unknown>; worker: TenantContext;
   binding: () => PlanningClaimsBinding; evidence: ClaimedEvidenceFactory; commands: Pick<Commands, 'execute'>;
-  steps: ClaimedStepDeployment }>): ClaimedStepPorts {
-  const { broker, worker, binding, evidence, commands, steps } = input;
+  steps: ClaimedStepDeployment; brain: BrainTurns }>): ClaimedStepPorts {
+  const { broker, worker, binding, evidence, commands, steps, brain } = input;
+  if (typeof brain !== 'function') throw new Error('claimed_step_port_required:brain');
   const store = (turn: ClaimedTurn) => new ClaimedPlanningStore(broker.transactions, worker, turn, steps.observation.encryption,
     steps.observation.keyId, steps.receipts);
-  return { worker, broker, binding, evidence, commands, turns: new Turns(broker.transactions, worker, binding),
+  return { worker, broker, binding, evidence, commands, brain, turns: new Turns(broker.transactions, worker, binding),
     planning: new Attempts(broker.transactions, worker, binding),
     synthesis: { store, dispatch: steps.plannerDispatch }, critic: { store, dispatch: steps.criticDispatch },
     attester: createCritiqueAttesterClient(steps.attester, worker), ledger: new PostgresCritiqueLedger(broker.transactions) };

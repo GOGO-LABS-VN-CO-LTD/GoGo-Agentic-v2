@@ -22,6 +22,8 @@ const run = promisify(execFile);
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const entry = join(root, 'src/entry/telegram-production.ts');
 const preload = join(root, 'src/entry/telegram-production-preload.ts');
+const reasoningEntry = join(root, 'src/entry/reasoning-worker.ts');
+const reasoningPreload = join(root, 'src/entry/telegram-reasoning-preload.ts');
 
 const plannerRoute = productionPlannerRoute;
 const providers = (overrides: Record<string, unknown> = {}) => ({
@@ -149,6 +151,17 @@ void test('#574 TGP-P1b the release entry runs its preload and stops at the inst
   // With it, the preload loads the release's managed loader (I6d F-04); with no commissioned config installed beside
   // it, the loader refuses in the preload and the entry never runs.
   const preloaded = await entryRun(['--import', 'tsx', '--import', preload, entry, 'doctor']);
+  assert.equal(preloaded.code, 1);
+  assert.deepEqual(parsed(preloaded.lines), [{ status: 'blocked', code: 'telegram_production_config_required' }]);
+});
+
+// I6d slice 5: the profile's reasoning process is the standalone reasoning entry under its own release preload. Without
+// it the entry has no deployment; with it, the preload loads the same managed loader as the Telegram entry, and with no
+// commissioned config installed it refuses in the preload: the reasoning entry never evaluates.
+void test('#574 I6d the reasoning release pairs its preload with the standalone reasoning entry', async () => {
+  const bare = await entryRun(['--import', 'tsx', reasoningEntry]);
+  assert.notEqual(bare.code, 0);
+  const preloaded = await entryRun(['--import', 'tsx', '--import', reasoningPreload, reasoningEntry]);
   assert.equal(preloaded.code, 1);
   assert.deepEqual(parsed(preloaded.lines), [{ status: 'blocked', code: 'telegram_production_config_required' }]);
 });

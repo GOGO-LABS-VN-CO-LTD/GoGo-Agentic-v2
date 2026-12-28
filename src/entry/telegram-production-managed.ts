@@ -13,7 +13,8 @@ import { requireTelegramClaimedBundle } from './telegram-production-installation
 // stub, so a release without one refuses with the port it lacks, before any poll, worker or provider call.
 // I6d slice 2: the claimed planning bundle is composed from one adapter per member, so a member no slice has shipped yet
 // refuses by its own name; the `reasoning` adapter supplies the rest of the reasoning deployment.
-export const telegramProductionManagedPorts = ['https', 'control', 'reasoning', 'brain', 'claimedPlanning', 'observation',
+// I6d slice 5: no `brain` port; the reasoning process binds its own G8 ports from `reasoning.brain`.
+export const telegramProductionManagedPorts = ['https', 'control', 'reasoning', 'claimedPlanning', 'observation',
   'receipts', 'plannerDispatch', 'criticDispatch', 'attester'] as const;
 export type TelegramProductionManagedPort = (typeof telegramProductionManagedPorts)[number];
 
@@ -22,7 +23,6 @@ export type TelegramProductionAdapters = Readonly<{
   https?: Adapter<TelegramProductionDeployment['https']>;
   control?: Adapter<TelegramProductionDeployment['control']>;
   reasoning?: Adapter<TelegramProductionDeployment['reasoning']>;
-  brain?: Adapter<NonNullable<TelegramProductionDeployment['brain']>>;
   claimedPlanning?: Adapter<ClaimedPlanPorts>;
   observation?: Adapter<ClaimedStepDeployment['observation']>;
   receipts?: Adapter<ClaimedReceiptVerification>;
@@ -73,8 +73,7 @@ export async function loadManagedTelegramProduction(input: Readonly<{ configFile
     plannerDispatch: await ports.plannerDispatch(config), criticDispatch: await ports.criticDispatch(config),
     attester: await ports.attester(config) };
   const deployment: TelegramProductionDeployment = { config, https: await ports.https(config), control: await ports.control(config),
-    reasoning: { ...await ports.reasoning(config), claimedPlanning: await ports.claimedPlanning(config), claimedSteps },
-    brain: await ports.brain(config) };
+    reasoning: { ...await ports.reasoning(config), claimedPlanning: await ports.claimedPlanning(config), claimedSteps } };
   // The validation path: the complete claimed bundle (F-01 attester CA included). The installation and the doctor
   // repeat their own checks on what this returns.
   requireTelegramClaimedBundle(deployment.reasoning);

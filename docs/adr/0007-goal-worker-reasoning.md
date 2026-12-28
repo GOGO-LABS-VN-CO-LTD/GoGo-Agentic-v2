@@ -52,6 +52,14 @@ Inventory pin không nằm trong `deployment.brain`: entry chỉ đọc `/etc/go
 owner/mode của root; test worker-entry đổi module đọc pin bằng resolve hook trong process con, ngoài `src`.
 Doctor kiểm custody qua broker chưa có: broker IPC chỉ có opcode đổi ticket, chưa có probe custody.
 
+TGP-P1b I6d slice 5 (#574): profile Telegram production chạy reasoning thành process riêng,
+`node --import telegram-reasoning-preload.js reasoning-worker.js`. Preload nạp cùng deployment đã commission, so môi
+trường, Product, role policy, địa chỉ và namespace Temporal, reasoning build ID với config, rồi cấu hình worker bằng
+đúng `deployment.reasoning` (kể cả `brain`); vì vậy các kiểm tra ở trên, inventory pin gồm cả, chạy trước pool và poll.
+Entry Telegram chỉ còn control worker, không giữ Brain port. Bước claimed planning (synthesis và từng critic slot) đi
+qua đúng Brain gate và audit của reasoning Activity (`createProductionReasoningRuntime`) trước khi start hay dispatch:
+chỉ `none` đã ghi audit mới đi tiếp; ghi audit lỗi là retry, Brain evidence khác là park `claimed_brain_evidence`.
+
 Chỉ [turn `none`](../../src/brain/activity.ts#L115) có snapshot rỗng và tất cả evidence refs
 có provenance `direct` khớp digest được đi tiếp. Cấm `NO_BRAIN`, hạ Brain-derived thành
 `direct` hoặc fallback sang model khi Brain gate từ chối. Search thật vẫn theo

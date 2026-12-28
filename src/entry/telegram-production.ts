@@ -16,7 +16,6 @@ import { GoalOrder } from '../temporal/store.ts';
 import { goalWorkerOptions, runGoalWorkers } from '../temporal/worker.ts';
 import { telegramIntakeArtifact } from '../planning/telegram-intake-evidence.ts';
 import { directIntakeProvisioner } from '../context/direct-intake.ts';
-import { createReasoningGoalWorker } from './reasoning-worker-runtime.ts';
 import { telegramOnce } from './telegram.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
 import type { TelegramProductionDoctorHost } from './telegram-production-doctor.ts';
@@ -71,14 +70,14 @@ export function telegramProductionLanes(host: TelegramProductionHost,
   return { once: { ...once, host: { ...gate, intakeRoute: route, bound: lane } }, lane };
 }
 
-// Long-lived workers of this profile: control (workflows + control activities) and reasoning, on the profile's own
-// namespace and queues. Planning and authority ports come from the installation module, never from this entry.
+// The long-lived worker of this process: control (workflows + control activities), on the profile's own namespace and
+// queues. Planning and authority ports come from the installation module, never from this entry. I6d slice 5: reasoning
+// runs as its own process, the standalone reasoning worker entry under `telegram-reasoning-preload.ts`, with this same
+// commissioned `deployment.reasoning`; this entry composes no reasoning worker and holds no Brain port.
 export async function createTelegramProductionWorkers(host: TelegramProductionHost, deployment: TelegramProductionDeployment,
   connection: NativeConnection) {
   const { config, pool, journal } = host;
-  const { control, reasoning, brain } = deployment;
-  // Real Brain ports only (OD-5/C1, 2026-11-23). There is no closed-port fallback on this path.
-  if (typeof brain?.routes !== 'function' || typeof brain.credentials !== 'function') throw new Error('telegram_production_brain_unbound');
+  const { control, reasoning } = deployment;
   if (reasoning.policy.environmentId !== config.environmentId || !sameScope(reasoning.scope, config.scope)
       || rolePolicyDigest(reasoning.policy.rolePolicy) !== rolePolicyDigest(config.rolePolicy)) {
     throw new Error('telegram_production_isolation');
@@ -97,12 +96,10 @@ export async function createTelegramProductionWorkers(host: TelegramProductionHo
   const commands = new Commands(service.transactions, { gate: new PolicyGate(service), grant: control.grant },
     control.goalArtifacts, control.commands);
   const order = new GoalOrder(service.transactions, context, config.scope, commands);
-  const { namespace, controlBuildId, reasoningBuildId, identity } = config.temporal;
+  const { namespace, controlBuildId, identity } = config.temporal;
   const controlWorker = await Worker.create(goalWorkerOptions({ connection, namespace, environmentId: config.environmentId,
     scope: config.scope, buildId: controlBuildId, order, identity: identity && identity + '-control', notifyWorkflow: control.notifyWorkflow }));
-  const reasoningWorker = await createReasoningGoalWorker(reasoning, { pool, connection, namespace, buildId: reasoningBuildId,
-    identity: identity && identity + '-reasoning' }, brain);
-  return [controlWorker, reasoningWorker] as const;
+  return [controlWorker] as const;
 }
 
 const pollCodes = new Set(['telegram_poll_busy', 'telegram_gate_closed', 'telegram_reply_unconfirmed', 'telegram_poll_response_unresolved',

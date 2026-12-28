@@ -170,7 +170,7 @@ const namespaceRow = z.object({ namespaceInfo: z.object({ name: z.string() }) })
 // The commissioned config is the deployment manifest: its database, login, namespace, custody root and pins are
 // checked against what the host actually reaches. `deployment` adds the worker identity, planning and Brain ports.
 export async function doctorTelegramProduction(host: TelegramProductionDoctorHost,
-  deployment?: Pick<TelegramProductionDeployment, 'control' | 'brain' | 'reasoning'>) {
+  deployment?: Pick<TelegramProductionDeployment, 'control' | 'reasoning'>) {
   const { config, route, bot, pool, journal } = host;
   if (!await custodyIsolated(config).catch(() => false)) refuse('telegram_production_isolation');
   const policyDigest = rolePolicyDigest(config.rolePolicy);
@@ -243,7 +243,7 @@ export async function doctorTelegramProduction(host: TelegramProductionDoctorHos
     if (rows[0]?.allowed !== true) throw new Error('planning');
   }, 'telegram_production_planning_authority');
   if (deployment) {
-    const { control, brain } = deployment;
+    const { control, reasoning } = deployment;
     // I6d slice 1: the claimed bundle the installation required, and the private keys the worker must not read.
     await check(() => Promise.resolve().then(() => requireTelegramClaimedBundle(deployment.reasoning)), 'telegram_production_claimed_bundle');
     if (!await keyCustodyHeld(config, host.keyCustody).catch(() => false)) refuse('telegram_production_key_custody');
@@ -262,8 +262,11 @@ export async function doctorTelegramProduction(host: TelegramProductionDoctorHos
     if (!['resolvePlanDigests', 'resolveDecision', 'resolveReplan'].every(name => typeof commands[name] === 'function')) {
       refuse('telegram_production_planning_authority');
     }
-    const ports = brain as Record<string, unknown> | undefined;
-    if (typeof ports?.routes !== 'function' || typeof ports.credentials !== 'function') refuse('telegram_production_brain_unbound');
+    // I6d slice 5: the reasoning process's G8 binding is present; that process verifies it in full at its own startup
+    // (verifiedBrainConfig: routes, credentials, the root-owned inventory pin for this environment). This process holds
+    // no Brain port.
+    const binding = (reasoning as { brain?: unknown }).brain;
+    if (typeof binding !== 'object' || binding === null) refuse('telegram_production_brain_unbound');
     // TGP-P1b: planner and critic commissioned with independent families, and the privacy/DPA review recorded.
     const providers = await check(() => new Promise<ReturnType<typeof requireProductionPlanningProviders>>(done =>
       done(requireProductionPlanningProviders(config.planning))), 'telegram_production_planning_providers');

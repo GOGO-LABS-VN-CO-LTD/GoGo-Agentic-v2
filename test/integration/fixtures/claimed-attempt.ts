@@ -95,7 +95,10 @@ export async function settleClaimedSynthesis(attempt: ClaimedAttempt, afterStart
   const planner: PlannerTurn = () => { posts += 1; return Promise.resolve({ ok: true, receipt, proposal: output, billedMicros: 50_000 }); };
   const outcome = await new ClaimedPlannerDispatch(admin, binding.environmentId, planner).dispatch(turn, started.leaseId, claimedPromptOf(turn));
   assert.equal(outcome.kind, 'answered');
-  const readback: ProviderRequestReadback = id => Promise.resolve(id === requestId ? { kind: 'terminal', receipt, billedUsd: 0.05 } : { kind: 'missing' });
+  const billing = { billingPeriod: '2026-12', sessionId: null,
+    evidence: { evidenceId: requestId, revision: 1, digest: canonicalDigest(receipt) } };
+  const readback: ProviderRequestReadback = id => Promise.resolve(id === requestId
+    ? { kind: 'terminal', receipt, billedUsd: 0.05, billing } : { kind: 'missing' });
   const store = new ClaimedPlanningStore(workerBroker.transactions, worker, turn, new ArtifactEncryption(() => Promise.resolve(observationKey)),
     'claimed-observation-key', new ClaimedReceiptVerifier(admin, binding.environmentId, readback));
   await store.observe({ output, receipt, billedUsd: 0.05 });

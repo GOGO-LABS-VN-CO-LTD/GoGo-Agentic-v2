@@ -124,6 +124,17 @@ async function harness(t: TestContext, readDelayMs = 0, scopes: readonly Scope[]
 
 const reconciliation = (error: unknown) => error instanceof DomainDenial && error.message === 'claimed_planning_reconciliation_required';
 
+void test('provider-billed readback without a billing period requires reconciliation before any receipt write', async () => {
+  const requestId = 'gen-fake-1';
+  const db = verifierPool(() => requestId);
+  const receipt = { raw: { source: 'provider', eventId: requestId, sourceVersion: 'openrouter-chat-v1', usage: { input_tokens: 10 } },
+    served: turn.invocation.requested, servedSource: 'provider_reported', providerRequestId: requestId } as const;
+  const observation = { output: { candidate: {} }, receipt, billedUsd: 0.05 };
+  const verifier = new ClaimedReceiptVerifier(db.pool, environmentId, () => Promise.resolve({ kind: 'terminal', receipt, billedUsd: 0.05 }));
+  await assert.rejects(verifier.verify(turn, canonicalDigest(observation), observation), reconciliation);
+  assert.equal(db.records.length, 0);
+});
+
 void test('#574 I6d receipt verifier IPC: the commissioned worker gets one verified receipt for an agreeing generation', { timeout: 20_000 }, async t => {
   const h = await harness(t);
   await h.client.verify(turn, h.envelope, h.observation);

@@ -133,7 +133,7 @@ export class ClaimedPlannerDispatch {
 // The authenticated readback of one provider request on the billing account's own credential (OpenRouter: the
 // generation by ID). A port: the transport lives with the verifier's process, never in the worker.
 // `billing`: the authenticated billing evidence of that generation (reference, billing period, session it carried), when
-// the readback has it; required to record a stop proof or a billing adjustment, never for the receipt comparison.
+// the readback has it; required for a provider-billed settlement, a stop proof or a billing adjustment.
 export type ClaimedBilling = Readonly<{ evidence: EvidenceRef; billingPeriod: string; sessionId: string | null }>;
 export type ProviderRequestReadback = (providerRequestId: string, signal: AbortSignal) => Promise<
   | { kind: 'terminal'; receipt: CliReceipt; billedUsd?: number; billing?: ClaimedBilling }
@@ -166,10 +166,12 @@ export class ClaimedReceiptVerifier implements ClaimedReceiptVerification {
         || receipt.providerRequestId !== observation.receipt.providerRequestId
         || canonicalDigest(receipt.served) !== canonicalDigest(observation.receipt.served)
         || read.billedUsd !== observation.billedUsd) return deny('claimed_planning_reconciliation_required');
-    // F-05: the billing period is the authenticated generation's, never the retry's clock.
-    const recordedAt = new Date().toISOString();
+    const billingPeriod = read.billing?.billingPeriod;
+    if (receipt.raw.source === 'provider' && read.billedUsd !== undefined && !billingPeriod) {
+      return deny('claimed_planning_reconciliation_required');
+    }
     const record = settlement(turn.invocation, receipt, observation.output !== null && read.billedUsd !== undefined, read.billedUsd,
-      recordedAt, read.billing?.billingPeriod ?? recordedAt.slice(0, 7));
+      undefined, billingPeriod);
     const ok: unknown = await provision(this.pool, 'v2_planner_verifier', turn, this.environmentId, async sql => (await sql.query(
       'SELECT v2.record_telegram_planning_receipt($1,$2,$3::jsonb) AS ok',
       [turn.turnId, envelopeDigest, JSON.stringify(record)])).rows[0]?.ok);

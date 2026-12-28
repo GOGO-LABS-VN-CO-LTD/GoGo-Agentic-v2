@@ -521,9 +521,11 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   // Bound, but the readback has nothing yet (404), answers with another turn's real generation, or bills another amount
   // or served model than the sealed observation: parked, nothing recorded.
   await assert.rejects(store.settle(), denied('claimed_planning_reconciliation_required'));
+  const billing = { billingPeriod: '2026-12', sessionId: null,
+    evidence: { evidenceId: requestId, revision: 1, digest: canonicalDigest(receipt) } };
   for (const answer of [{ receipt: { ...receipt, providerRequestId: 'gen-other' }, billedUsd: 0.05 }, { receipt, billedUsd: 0.07 },
     { receipt: { ...receipt, served: { ...receipt.served, model: 'openai/gpt-6.2-mini' } }, billedUsd: 0.05 }]) {
-    generations.set(requestId, { kind: 'terminal', ...answer });
+    generations.set(requestId, { kind: 'terminal', billing, ...answer });
     await assert.rejects(store.settle(), denied('claimed_planning_reconciliation_required'));
   }
   assert.deepEqual(await ledger(), both);
@@ -533,7 +535,7 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   assert.deepEqual(await ledger(), both);
   // The independent readback of the bound request, agreeing with the observation, settles once. Row 5: dispatch won,
   // so the invocation settles even while its attempt's grant has expired (restored after).
-  generations.set(requestId, { kind: 'terminal', receipt, billedUsd: 0.05 });
+  generations.set(requestId, { kind: 'terminal', receipt, billedUsd: 0.05, billing });
   const winnerExpiry = await exportGrant(winner);
   await setGrantExpiry(winner, "issued_at + interval '1 millisecond'");
   const settled = await store.settle();

@@ -416,7 +416,10 @@ void test('#574 I6d planning-manifest signer: Owner key only, confirmed digest, 
   await refused(sign({ key: ownerKeys.key, pub: issuer.pub }), 'issuer public key');
   await refused(sign({ key: issuer.key, pub: ownerKeys.pub }), 'issuer private key');
   // An expired window, and an unconfirmed digest.
-  await refused(sign(ownerKeys, await f.file('expired-claims.json', JSON.stringify({ ...claims, notAfter: expiry(-1) }))), 'expired');
+  // The expired claims are confirmed with their own digest, so only the window refuses them.
+  const expired = { ...claims, notAfter: expiry(-1) };
+  await refused(sign(ownerKeys, await f.file('expired-claims.json', JSON.stringify(expired)),
+    sha256(telegramPlanningManifestBytes(expired))), 'expired');
   await refused(sign(ownerKeys, input, 'wrong-digest'), 'unconfirmed');
   const result = sign(ownerKeys);
   assert.equal(result.status, 0, result.stderr);

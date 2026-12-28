@@ -17,6 +17,7 @@ import type { ClaimedActivities, ControlActivities, Incident, Pending, Reasoning
 import { claimedAskKey } from '../../src/temporal/workflows/claimed-planning.ts';
 import { CLAIMED_SYNTHESIS_LEASE_MS } from '../../src/persistence/telegram-planning-start.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
+import { snapshotSchema } from '../../src/temporal/workflows/schema.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { namespace } from '../integration/temporal-fixture.ts';
 import { withTopology } from '../integration/temporal-topology.ts';
@@ -743,6 +744,9 @@ void test('Workflow behavior on the pinned Temporal server', {
             assert.ok(input?.data);
             const carried = JSON.parse(Buffer.from(input.data).toString()) as { continuation: Snapshot };
             assert.deepEqual(carried.continuation.claimedPlanning?.retry, before);
+            // The workflow start validates the continuation with a boolean check (goalStartSchema `z.custom`) and keeps the raw
+            // value, so the carried budget is also held to the snapshot schema's own output: it must come back exactly.
+            assert.deepEqual(snapshotSchema.parse(carried.continuation).claimedPlanning?.retry, before);
             try {
               const active = await waitFor(handle, signal, s => !!s.claimedPlanning?.retry);
               assert.deepEqual(active.claimedPlanning?.retry, before);

@@ -115,8 +115,13 @@ function fakePool(config: TelegramProductionConfig, facts: Facts = {}): Connecti
   };
 }
 
-function fakeHost(input: unknown, facts: Facts & { journal?: boolean; bot?: boolean; temporal?: boolean | string; keyCustody?: KeyCustodyProbe } = {}): TelegramProductionHost {
-  const config = TelegramProductionConfigSchema.parse(input);
+// `pinServed` (default on): a config without a manifest pin pins the digest of the manifest the fake serves, so each
+// manifest case tests its own check. Off, the config keeps whatever pin (or none) it was given.
+function fakeHost(input: unknown, facts: Facts & { journal?: boolean; bot?: boolean; temporal?: boolean | string; keyCustody?: KeyCustodyProbe;
+  pinServed?: boolean } = {}): TelegramProductionHost {
+  const parsed = TelegramProductionConfigSchema.parse(input);
+  const served = facts.pinServed === false || parsed.pins.planningManifestDigest ? null : (facts.manifest ?? manifestFor)(parsed);
+  const config = served ? { ...parsed, pins: { ...parsed.pins, planningManifestDigest: sha256(telegramPlanningManifestBytes(served.claims)) } } : parsed;
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<unknown>) => work() },
     workflowService: { describeNamespace: () => facts.temporal === false ? Promise.reject(new Error('unavailable'))
       : Promise.resolve({ namespaceInfo: { name: typeof facts.temporal === 'string' ? facts.temporal : config.temporal.namespace } }) },
@@ -193,6 +198,23 @@ void test('#574 I6d doctor refuses a partial claimed bundle and a private key th
     await assert.rejects(doctorTelegramProduction(fakeHost(configInput(), { keyCustody }), installed()),
       { message: 'telegram_production_key_custody' }, label);
   }
+  // The installed manifest pin is not the Owner-reviewed artifact (altered or reinstalled after review), or the config
+  // carries no reviewed pin: refused before the workers start.
+  const reviewed = manifestFor(parseTelegramProductionConfig(configInput()));
+  const reviewedPin = sha256(telegramPlanningManifestBytes(reviewed.claims));
+  const pinned = (manifest?: Facts['manifest']) => fakeHost(configInput(custody, { pins: { ...configInput().pins, planningManifestDigest: reviewedPin } }),
+    manifest ? { manifest } : {});
+  assert.equal((await doctorTelegramProduction(pinned(), installed())).status, 'ready');
+  for (const altered of [
+    (config: TelegramProductionConfig) => manifestFor(config, claims => {
+      claims.repositories = claims.repositories.map(repo => ({ ...repo, snapshotPaths: [...repo.snapshotPaths, 'src/extra.ts'] })); }),
+    (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.budget.capMicros += 1; }),
+    (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.revision += 1; }),
+  ]) {
+    await assert.rejects(doctorTelegramProduction(pinned(altered), installed()), { message: 'telegram_production_planning_manifest' });
+  }
+  await assert.rejects(doctorTelegramProduction(fakeHost(configInput(), { pinServed: false }), installed()),
+    { message: 'telegram_production_planning_manifest' });
   // Without the commissioned key holders the doctor does not start the workers.
   await assert.rejects(doctorTelegramProduction(fakeHost(configInput(custody, { keyCustody: undefined })), installed()),
     { message: 'telegram_production_key_custody' });
@@ -285,7 +307,11 @@ void test('#574 TGP-P1b doctor refuses without the worker command membership or 
     // tgp1b-cap.md §1: a signed window total below one full planner reservation (425984) refuses.
     (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.budget.capMicros = 425_983; }),
     (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.privacyReviewId = 'privacy-review-2'; }),
+    // I6d slice 1 "expired grant": the Owner's signed planning grant window (the only startup-checkable expiry; the
+    // grants file carries none) has ended.
     (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.notAfter = '2026-01-01T00:00:00.000Z'; }),
+    // I6d slice 1 "wrong environment": signed for another environment.
+    (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.environmentId = 'g5-pilot'; }),
     (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.routeDigest = 'd'.repeat(64); }),
     // The publish grant's grantor is not the route Owner, or its policy is another role policy.
     (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.publishGrantPolicy.grantor = { actorId: 'poll', principalId: 'poll' }; }),

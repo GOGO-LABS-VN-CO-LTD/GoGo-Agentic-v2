@@ -44,7 +44,10 @@ export const TelegramProductionConfigSchema = z.strictObject({
   scope: ProductSchema,
   rolePolicy: RolePolicySchema,
   // Pinned at commissioning. The doctor refuses to start when the release computes anything else.
-  pins: z.strictObject({ policyDigest: digest, registryDigest: digest }),
+  // I6d slice 1: `planningManifestDigest` is the digest of the exact Owner-signed planning manifest bytes the Owner
+  // reviewed off-host (`g5-owner-sign planning-manifest`). The doctor refuses unless the route's installed pin is that
+  // artifact, so a manifest altered or reinstalled after review does not start the workers.
+  pins: z.strictObject({ policyDigest: digest, registryDigest: digest, planningManifestDigest: digest.optional() }),
   bot: ManagedTelegramBotSchema,
   intake: TelegramIntakeRouteSchema.pick({ chatId: true, ownerUserId: true, repository: true, baseRef: true, allowedPaths: true }),
   senderSessionId: id,

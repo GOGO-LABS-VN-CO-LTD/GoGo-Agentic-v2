@@ -232,9 +232,9 @@ export async function doctorTelegramProduction(host: TelegramProductionHost,
     // is the route window's total and holds at least one full planner reservation; the provider config's cap is the
     // per-turn acceptance bound, a different quantity (no equality).
     await check(() => workers.transactions.run(worker, { purpose: 'command', action: 'read' }, async sql => {
-      const { claims } = await readTelegramPlanningManifest(sql, { environmentId: config.environmentId, scope: config.scope,
+      const { claims, digest } = await readTelegramPlanningManifest(sql, { environmentId: config.environmentId, scope: config.scope,
         route, planner: modelIdentity(productionPlannerRoute), critic: modelIdentity(productionCriticRoute), now: new Date() });
-      if (claims.worker.actorId !== worker.principal.subject.actorId || claims.worker.principalId !== worker.principal.subject.principalId
+      if (config.pins.planningManifestDigest === undefined || digest !== config.pins.planningManifestDigest || claims.worker.actorId !== worker.principal.subject.actorId || claims.worker.principalId !== worker.principal.subject.principalId
           || claims.budget.capMicros < reasoningApiReserveMicros(productionPlannerRoute) || providers.planner.capMicros <= 0
           || claims.privacyReviewId !== providers.privacyReviewId
           || claims.publishGrantPolicy.grantor.actorId !== routeOwner.actorId

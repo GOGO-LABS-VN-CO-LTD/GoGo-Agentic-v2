@@ -33,6 +33,7 @@ import { claimedCriticHarness, claimedStepFixture } from './fixtures/claimed-att
 import { critiqueObservationTestRing, testCritiqueObservationOpener, testCritiqueObservationSealer } from '../fixtures/critique-observation-double.ts';
 import { fixtureBroker, fixtureDeployment } from './pg-fixture.ts';
 import { testCritiqueObservationKey, testSealedBoxCodec } from '../fixtures/sealed-box-test-codec.ts';
+import { critiqueObservationPublicKey, sealedBoxCritiqueObservationSealer } from '../../src/planning/critique-observation-box.ts';
 import { handedOff, twoGoalLane } from './telegram-claimed-races.ts';
 import { claimedCritiqueStep } from '../../src/reasoning/claimed-step.ts';
 
@@ -203,30 +204,6 @@ export async function telegramCritiqueAttesterCase(t: TestContext, db: CaseDb) {
   assert.equal(await rawFrame(JSON.stringify({ ...keyed, proof: { sessionId: durable.session_id } })), 'denied');
   assert.equal(await entries(), rowsBefore);
 
-  // I6d slice 4 (tgp1b-i6d-design.md row 4): the commissioned attester, `startCritiqueAttester` on the attester login. The
-  // worker is resolved on every call from its commissioned identity (the lane's `planning-worker`, telegram-planning-lane.ts)
-  // through PrincipalBroker under v2_app; the opener is the slice-3 ring behind the codec seam (test codec). The committed
-  // schedule and verdict replay as the same receipts. The worker's membership revoked between calls: the next call
-  // resolves no worker and answers `unavailable`, zero new rows; restored, the same receipt again.
-  const commissionedSocket = join(socketDirectory, 'commissioned.sock');
-  const commissioned = await startCritiqueAttester({ pin: { ...certs.trust, ...certs.broker, workerUri: 'urn:gogo:worker',
-    path: commissionedSocket }, pool: db.attester, denials: db.journal, deployment: fixtureDeployment, scope: claimed.goal.scope,
-  worker: { externalId: 'planning-worker' }, binding: () => claimed.binding, codec: testSealedBoxCodec,
-  observationKeys: [testCritiqueObservationKey('critique-observation-v1', claimed.binding.environmentId, claimed.goal.scope)] });
-  t.after(() => commissioned.close());
-  const commissionedAttester = createCritiqueAttesterClient({ ...attesterPin, path: commissionedSocket }, claimed.worker);
-  const rowsCommissioned = await entries();
-  assert.deepEqual(await commissionedAttester.schedule(claimed.worker, attemptId), await attester.schedule(claimed.worker, attemptId));
-  assert.deepEqual(await commissionedAttester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), attested);
-  const setMember = (active: boolean) => superuser('UPDATE v2.memberships SET active = $3 WHERE scope_id = $1 AND principal_id = $2',
-    [scope, claimed.worker.principal.subject.principalId, active]);
-  assert.equal(await setMember(false), 1);
-  await assert.rejects(commissionedAttester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), /claimed_attester_unavailable/u);
-  await assert.rejects(commissionedAttester.schedule(claimed.worker, attemptId), /claimed_attester_unavailable/u);
-  assert.equal(await setMember(true), 1);
-  assert.deepEqual(await commissionedAttester.verdict(claimed.worker, attemptId, firstRequest.slot, firstDigest), attested);
-  assert.equal(await entries(), rowsCommissioned);
-
   // tgp1b-slice2-rulings.md point 2, on this settled turn over real logins: EXECUTE stays granted to v2_app and the
   // definer admits only a session login that is a member (directly or not) of v2_critique_writer. The attester login
   // under v2_app reads; the worker fixture login and the G5 worker login (bootstrap.sql `g5_exec_app`, INHERIT, member of
@@ -343,6 +320,58 @@ export async function telegramCritiqueAttesterCase(t: TestContext, db: CaseDb) {
       (error: unknown) => error instanceof Error && error.message === 'critique_attestation_binding_mismatch');
   }
   assert.deepEqual(await verdicts(), committed);
+
+  // I6d slice 4 (tgp1b-i6d-design.md row 4; review F-02): the commissioned attester, `startCritiqueAttester` on the
+  // attester login, writes Goal 602's first schedule and first verdict. That attempt's supervisor seals with the slice-3
+  // sealed-box sealer (test codec) under the key version the commissioned opener holds. The worker is resolved on every
+  // call from its commissioned identity (the lane's `planning-worker`, telegram-planning-lane.ts) through PrincipalBroker
+  // under v2_app. Replays answer the same receipts with no new rows. Review F-01: the worker's membership revoked between
+  // calls parks with `claimed_attester_worker` and zero rows; restored, the verdict commits once.
+  const observationVersion = testCritiqueObservationKey('critique-observation-v1', claimed.binding.environmentId, claimed.claims.scope);
+  const second = await attempt(602);
+  const secondReady = await handedOff(second);
+  const secondDirectory = mkdtempSync(join(tmpdir(), 'tgp-i6d-attester-'));
+  t.after(() => rmSync(secondDirectory, { recursive: true, force: true }));
+  const secondHarness = await claimedCriticHarness(second, { turns: secondReady.turns, facts: secondReady.facts, directory: secondDirectory,
+    attestor, sealers: [sealedBoxCritiqueObservationSealer(testSealedBoxCodec, critiqueObservationPublicKey(observationVersion))] });
+  const commissionedSocket = join(socketDirectory, 'commissioned.sock');
+  const commissioned = await startCritiqueAttester({ pin: { ...certs.trust, ...certs.broker, workerUri: 'urn:gogo:worker',
+    path: commissionedSocket }, pool: db.attester, denials: db.journal, deployment: fixtureDeployment, scope: second.goal.scope,
+  worker: { externalId: 'planning-worker' }, binding: () => second.binding, codec: testSealedBoxCodec, observationKeys: [observationVersion] });
+  t.after(() => commissioned.close());
+  const commissionedAttester = createCritiqueAttesterClient({ ...attesterPin, path: commissionedSocket }, second.worker);
+  const secondEntries = async () => z.coerce.number().parse((await withConnection(db.admin, sql => sql.query(`SELECT count(*) AS n
+    FROM v2.plan_critique_entries WHERE scope_id = $1 AND goal_id = $2`, [scopeKey(second.goal.scope), second.goal.goalId]))).rows[0]?.n);
+  const secondAttempt = second.claimRef.attemptId;
+  const [oneRequest, twoRequest] = secondReady.requests;
+  const [oneDigest, twoDigest] = secondReady.requestDigests;
+  assert.ok(oneRequest && twoRequest && oneDigest && twoDigest);
+  const runSlot = async (request: CritiqueRequest) => assert.deepEqual(await secondHarness.compose(secondReady.requestDigests,
+    secondReady.challenger).dispatch.run(second.worker, request, signal), { kind: 'observed' });
+  assert.equal(await secondEntries(), 0);
+  await runSlot(oneRequest);
+  const commissionedSchedule = await commissionedAttester.schedule(second.worker, secondAttempt);
+  assert.equal(commissionedSchedule.kind, 'attested', JSON.stringify(commissionedSchedule));
+  assert.equal(await secondEntries(), 1);
+  const commissionedVerdict = await commissionedAttester.verdict(second.worker, secondAttempt, oneRequest.slot, oneDigest);
+  assert.equal(commissionedVerdict.kind, 'attested', JSON.stringify(commissionedVerdict));
+  assert.equal(await secondEntries(), 2);
+  assert.deepEqual(await commissionedAttester.schedule(second.worker, secondAttempt), commissionedSchedule);
+  assert.deepEqual(await commissionedAttester.verdict(second.worker, secondAttempt, oneRequest.slot, oneDigest), commissionedVerdict);
+  assert.equal(await secondEntries(), 2);
+  await runSlot(twoRequest);
+  const setMember = (active: boolean) => superuser('UPDATE v2.memberships SET active = $3 WHERE scope_id = $1 AND principal_id = $2',
+    [scopeKey(second.goal.scope), second.worker.principal.subject.principalId, active]);
+  assert.equal(await setMember(false), 1);
+  try {
+    parked(await commissionedAttester.verdict(second.worker, secondAttempt, twoRequest.slot, twoDigest), /^claimed_attester_worker$/u);
+    parked(await commissionedAttester.schedule(second.worker, secondAttempt), /^claimed_attester_worker$/u);
+    assert.equal(await secondEntries(), 2);
+  } finally { assert.equal(await setMember(true), 1); }
+  const lateVerdict = await commissionedAttester.verdict(second.worker, secondAttempt, twoRequest.slot, twoDigest);
+  assert.equal(lateVerdict.kind, 'attested', JSON.stringify(lateVerdict));
+  assert.deepEqual(await commissionedAttester.verdict(second.worker, secondAttempt, twoRequest.slot, twoDigest), lateVerdict);
+  assert.equal(await secondEntries(), 3);
   t.diagnostic(JSON.stringify({ case: 'tgp-i6c-critique-attester', durationMs: Math.round(performance.now() - began) }));
 }
 

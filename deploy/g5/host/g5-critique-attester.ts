@@ -7,7 +7,7 @@ import type { TLSSocket } from 'node:tls';
 import { frame, frameBody, pinnedCa, pinnedPeerUri, readFrame, socketCall, statusCodes, unixPath } from '../../../src/brain/broker-ipc-wire.ts';
 import type { CaPin, TlsCredentials } from '../../../src/brain/broker-ipc-wire.ts';
 import type { TenantContext } from '../../../src/contracts/identity.ts';
-import { sameScope } from '../../../src/contracts/scope.ts';
+import { DomainDenial, sameScope } from '../../../src/contracts/scope.ts';
 import type { Scope } from '../../../src/contracts/scope.ts';
 import { ClaimedCritiqueAttester } from '../../../src/planning/claimed-attester.ts';
 import { PostgresCritiqueLedger } from '../../../src/planning/critique-ledger.ts';
@@ -33,6 +33,14 @@ import type { CritiqueAttesterRequest as AttesterRequest } from '../../../src/re
 // I6d slice 4: the service composition below (`startCritiqueAttester`); the host items above stay Owner/infra (slice 6).
 export type CritiqueAttesterPin = CaPin & TlsCredentials & Readonly<{ workerUri: string; path?: string }>;
 type Core = Pick<ClaimedCritiqueAttester, 'schedule' | 'verdict'>;
+
+// I6d slice 4 review F-01: the resolver's confirmed refusal of the commissioned worker (no active binding or membership
+// for it, or one for another deployment). The listener answers it as a park (`claimed_attester_worker`), so a revoked
+// worker parks its attempt instead of spending retries; any other resolver failure (storage, the denial gate) stays
+// `unavailable`.
+export class AttesterWorkerRefused extends Error {
+  constructor() { super('claimed_attester_worker'); }
+}
 
 // `worker` resolves the commissioned worker's verified context per request (subject and epochs as they stand now), so an
 // epoch change takes effect without a restart; a resolver failure answers `unavailable`.
@@ -79,7 +87,10 @@ export async function listenCritiqueAttester(pin: CritiqueAttesterPin, worker: (
         const result = asked.op === 'attestClaimedSchedule' ? await attester.schedule(context, asked.attemptId)
           : await attester.verdict(context, asked.attemptId, asked.slot, asked.requestDigest);
         reply = answer('ok', JSON.stringify(CritiqueAttesterReply.parse(result)));
-      } catch { reply = answer('unavailable'); }
+      } catch (error) {
+        reply = error instanceof AttesterWorkerRefused
+          ? answer('ok', JSON.stringify(CritiqueAttesterReply.parse({ kind: 'parked', code: error.message }))) : answer('unavailable');
+      }
     }
     if (socket.destroyed) return;
     socket.end(reply);
@@ -113,7 +124,11 @@ export function commissionedWorkerResolver(input: Readonly<{ pool: ConnectionPoo
   scope: Scope; worker: CommissionedWorker }>): () => Promise<TenantContext> {
   const principals = new PrincipalBroker(input.pool, input.denials, input.deployment, () => Promise.resolve({ channel: 'worker' as const,
     externalId: input.worker.externalId, sessionId: 'critique-attester-' + randomUUID() }));
-  return () => principals.resolve(undefined, input.scope);
+  return () => principals.resolve(undefined, input.scope).catch((error: unknown) => {
+    // `invalid_principal_binding` (PrincipalBindingMissing included) is a decided refusal; anything else is indeterminate.
+    if (error instanceof DomainDenial && error.message === 'invalid_principal_binding') throw new AttesterWorkerRefused();
+    throw error;
+  });
 }
 
 // The production attester: its own login's pool (authorizes under v2_app; the ledger switches to v2_critique_writer only

@@ -110,7 +110,9 @@ void test('#574 attester socket: commissioned worker only, keys only, fail close
 // `claimedIpc.attester` files and the release registers it; the client built from it reaches the attester on that
 // socket and no other. The service refuses to start without a retained key version, without an admitted codec, or with a
 // binding for another environment or Product; once started, every call resolves the commissioned worker again on the
-// attester's own login (here the login is down: each call answers `unavailable` and nothing reaches the core).
+// attester's own login, and nothing reaches the core unless it resolves. Review F-01: a confirmed refusal (no active
+// binding or membership) parks with `claimed_attester_worker`; an indeterminate lookup (the login down, the denial gate
+// not ready) stays `unavailable`, which the worker retries.
 void test('#574 I6d attester service: own pin, registered; start guards; the worker is resolved on every call', { timeout: 20_000 }, async t => {
   const { realpathSync, mkdirSync, chmodSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
@@ -153,10 +155,21 @@ void test('#574 I6d attester service: own pin, registered; start guards; the wor
   assert.deepEqual(calls, [attemptId]);
   await server.close();
 
-  // The commissioned composition. Its login's pool counts connections and refuses each.
+  // The commissioned composition. Its login's pool counts connections: down refuses each; `missing` finds no active
+  // binding for the worker; `gate` finds the denial gate not ready.
+  const { genesis } = await import('../../src/persistence/journal.ts');
   let connects = 0;
-  const pool = { connect: () => { connects += 1; return Promise.reject(new Error('login_down')); }, end: () => Promise.resolve() };
-  const denials = { head: () => Promise.reject(new Error('unused')), append: () => Promise.reject(new Error('unused')) };
+  let mode: 'down' | 'missing' | 'gate' = 'down';
+  const rows = (statement: string) => statement.includes('lock_open_gate') ? [{ ready: mode !== 'gate' }] : [];
+  const pool = { end: () => Promise.resolve(), connect: () => {
+    connects += 1;
+    if (mode === 'down') return Promise.reject(new Error('login_down'));
+    return Promise.resolve({ release: () => undefined, query: (statement: string) => {
+      const found = rows(statement);
+      return Promise.resolve({ rows: found, rowCount: found.length });
+    } });
+  } };
+  const denials = { head: () => Promise.resolve(genesis), append: () => Promise.reject(new Error('unused')) };
   const key = testCritiqueObservationKey('critique-observation-v1', fixtureDeployment.environmentId, gogo);
   const binding = { environmentId: fixtureDeployment.environmentId, scope: gogo };
   const base = { pin: { ...certs.trust, ...certs.broker, workerUri, path: socket }, pool, denials, deployment: fixtureDeployment,
@@ -176,4 +189,10 @@ void test('#574 I6d attester service: own pin, registered; start guards; the wor
   await assert.rejects(client.schedule(worker, attemptId), /claimed_attester_unavailable/u);
   await assert.rejects(client.verdict(worker, attemptId, 'qa', requestDigest), /claimed_attester_unavailable/u);
   assert.equal(connects, 2);
+  mode = 'missing';
+  assert.deepEqual(await client.verdict(worker, attemptId, 'qa', requestDigest), { kind: 'parked', code: 'claimed_attester_worker' });
+  assert.deepEqual(await client.schedule(worker, attemptId), { kind: 'parked', code: 'claimed_attester_worker' });
+  mode = 'gate';
+  await assert.rejects(client.verdict(worker, attemptId, 'qa', requestDigest), /claimed_attester_unavailable/u);
+  assert.equal(connects, 5);
 });

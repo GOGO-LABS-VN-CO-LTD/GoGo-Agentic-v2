@@ -42,6 +42,7 @@ import type { ClaimedStepPorts } from '../../../src/reasoning/claimed-step.ts';
 import type { ClaimedCritiqueAttesterPort } from '../../../src/reasoning/claimed-critique.ts';
 import { completeCritic, runClaimedCritic } from '../../../src/reasoning/claimed-planning.ts';
 import { critiqueObservationTestRing, testCritiqueObservationOpener, testCritiqueObservationSealer } from '../../fixtures/critique-observation-double.ts';
+import type { CritiqueObservationSealer } from '../../../src/planning/critique-observation-port.ts';
 import { emptyGoalIntake } from '../../fixtures/goal-artifacts.ts';
 
 // TGP-P1b (#574): one claimed attempt driven down its positive path on real roles, reusable by the publish, I6 and
@@ -152,14 +153,18 @@ export async function assembleClaimedAttempt(attempt: ClaimedAttempt, store: Pic
 // broker, which must be the attester login: v2_app + v2_critique_writer) writes the schedule and every verdict. `compose`
 // builds a fresh worker composition each call (a restart); `critic.review` rebuilds the requests from the worker's
 // challenger export and refuses any that are not the sealed digests.
-export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, facts, directory, attestor, afterDerive, run, afterLaunch }: {
+export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, facts, directory, attestor, afterDerive, run, afterLaunch,
+  sealers }: {
   turns: TelegramPlanningTurns; facts: NonNullable<Awaited<ReturnType<TelegramPlanningTurns['facts']>>>; directory: string;
   attestor: ConstructorParameters<typeof PostgresCritiqueLedger>[1];
   // The attester's test seam between its derivation and the recheck (claimed-attester.ts).
   afterDerive?: () => Promise<void>;
   // The CLI session's exit in place of the clear reply (a case's unavailable or unreported critic).
   afterLaunch?: () => Promise<void>;
-  run?: CliSpawn }) {
+  run?: CliSpawn;
+  // The supervisor's sealers in place of the test-double ring's (I6d slice 4: the slice-3 sealed-box sealer, so the
+  // commissioned attester's own opener reads the envelopes).
+  sealers?: readonly CritiqueObservationSealer[] }) {
   const { admin, workerBroker, worker, binding, claims, receipt } = attempt;
   const { planning, policy } = claimedAttemptPorts(attempt);
   const criticTurn = (requestDigest: string) => buildClaimedTurn({ receipt, claims, facts, slot: criticSlot(requestDigest), requestDigest,
@@ -184,7 +189,7 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
     output: { reviews: asked.review.map(({ discipline }) => ({ discipline, verdict: 'clear', citations: [asked.evidence[0]!.ref], objections: [] })) } });
   };
   const supervisor = new ClaimedCliDispatch(admin, binding.environmentId, sample.tool.manifestId, spawn,
-    await fileCliJournal(join(directory, 'exits')), [sealer]);
+    await fileCliJournal(join(directory, 'exits')), sealers ?? [sealer]);
   const observationKey = randomBytes(32);
   const criticStore = (turn: ClaimedTurn) => new ClaimedPlanningStore(workerBroker.transactions, worker, turn,
     new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',

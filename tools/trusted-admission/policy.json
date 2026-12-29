@@ -121,7 +121,7 @@
       "kind": "tap",
       "script": "test:temporal-lifecycle:it",
       "title": "Temporal 1.32.2 and PostgreSQL durable Goal lifecycle",
-      "minimum": 40
+      "minimum": 42
     },
     {
       "slot": "integration-temporal-pilot-dispatch-planner",

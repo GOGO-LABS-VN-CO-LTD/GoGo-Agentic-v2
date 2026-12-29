@@ -147,7 +147,7 @@ export const integrationShards = [
     gate: temporalGate,
     script: 'test:temporal-lifecycle:it',
     title: 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle',
-    minimum: 40,
+    minimum: 42,
   },
   {
     name: 'integration-temporal-pilot-dispatch-planner',

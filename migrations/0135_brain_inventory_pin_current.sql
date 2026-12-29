@@ -14,3 +14,5 @@ $$;
 ALTER FUNCTION v2.brain_inventory_pin_current(v2.id,v2.digest) OWNER TO v2_owner;
 REVOKE ALL ON FUNCTION v2.brain_inventory_pin_current(v2.id,v2.digest) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.brain_inventory_pin_current(v2.id,v2.digest) TO v2_app;
+GRANT SELECT ON v2.brain_inventory_receipts TO v2_app;
+CREATE POLICY probe_app_read ON v2.brain_inventory_receipts FOR SELECT TO v2_app USING (true);

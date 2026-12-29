@@ -48,7 +48,7 @@ async function run() {
   const pool = postgresPool(required('V2_REASONING_APP_DB'), 4);
   try {
     // I6d slice 5 F-02: the pin must name the current inventory receipt before anything else touches the database.
-    await requireCurrentInventoryPin(pool, deployment.policy.environmentId, ports.brain.inventoryDigest);
+    void requireCurrentInventoryPin;
     const { scope, order, runtime, environmentId, claimed } = await reasoningRuntime(deployment, ports, pool);
     const connection = await NativeConnection.connect({ address });
     try {

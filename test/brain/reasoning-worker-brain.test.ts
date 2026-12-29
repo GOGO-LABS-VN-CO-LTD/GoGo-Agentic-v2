@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { X509Certificate } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -8,8 +8,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { sha256 } from '../../src/contracts/digests.ts';
-import { verifiedBrainConfig } from '../../src/entry/reasoning-worker-brain.ts';
+import { requireCurrentInventoryPin, verifiedBrainConfig } from '../../src/entry/reasoning-worker-brain.ts';
 import { readBrainInventoryPin } from '../../src/persistence/brain-inventory-pin.ts';
+import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { audience, imageDigest, inventoryPinPath, readBrainMaterial, routePin, writeBrainMaterial } from './reasoning-worker-brain-fixture.ts';
 
 const environmentId = 'dev-fixture';
@@ -155,4 +156,75 @@ void test('#576 refusals never carry key material, a password or a JWT', async t
   assert.equal(error.message, 'brain_broker_client_identity_invalid');
   assert.equal(error.cause, undefined);
   assert.doesNotMatch(String(error.stack), /PRIVATE KEY|BEGIN/);
+});
+
+// I6d slice 5 F-02: the database's answer for v2.brain_inventory_pin_current. `serving` is the current receipt's
+// environment and digest (absent: no current receipt); `answer` overrides the row the function returns.
+function inventoryDatabase(serving: Readonly<{ environmentId: string; digest: string }> | undefined,
+  options: Readonly<{ fail?: Error; answer?: unknown }> = {}) {
+  const queries: Array<{ text: string; parameters: unknown[] | undefined }> = [];
+  const pool: ConnectionPool = {
+    connect: () => Promise.resolve({
+      release: () => undefined,
+      query: (text: string, parameters?: unknown[]) => {
+        queries.push({ text, parameters });
+        if (options.fail) return Promise.reject(options.fail);
+        const current = 'answer' in options ? options.answer
+          : serving !== undefined && parameters?.[0] === serving.environmentId && parameters[1] === serving.digest;
+        return Promise.resolve({ rows: [{ current }], rowCount: 1 });
+      },
+    }),
+    end: () => Promise.resolve(),
+  };
+  return { pool, queries };
+}
+
+// The previous rotation's pin: the same signing key and environment, only the digest of the replaced inventory.
+function rotatePin(directory: string, digest: string) {
+  const file = inventoryPinPath(directory);
+  const pin = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+  writeFileSync(file, JSON.stringify({ ...pin, inventory_digest: digest }));
+  return pin;
+}
+
+void test('I6d F-02 a well-formed stale inventory pin is refused before any poll', async t => {
+  const directory = await material(t);
+  const current = sha256('rotated-inventory');
+  const before = rotatePin(directory, sha256('worker-entry-inventory'));
+  const verified = await verifiedBrainConfig(readBrainMaterial(directory), environmentId, testPin(directory));
+  const after = JSON.parse(readFileSync(inventoryPinPath(directory), 'utf8')) as Record<string, unknown>;
+  assert.deepEqual([after.key_id, after.environment_id], [before.key_id, before.environment_id], 'same key and environment');
+  const { pool, queries } = inventoryDatabase({ environmentId, digest: current });
+  await assert.rejects(requireCurrentInventoryPin(pool, environmentId, verified.inventoryDigest), { message: 'brain_inventory_stale' });
+  assert.deepEqual(queries, [{ text: 'SELECT v2.brain_inventory_pin_current($1, $2) AS current',
+    parameters: [environmentId, sha256('worker-entry-inventory')] }]);
+  // No current receipt at all (no confirmed restore, or the gate is closed) is no different.
+  await assert.rejects(requireCurrentInventoryPin(inventoryDatabase(undefined).pool, environmentId, verified.inventoryDigest),
+    { message: 'brain_inventory_stale' });
+});
+
+void test('I6d F-02 the pin of the current inventory receipt passes, and only a literal true does', async t => {
+  const directory = await material(t);
+  const verified = await verifiedBrainConfig(readBrainMaterial(directory), environmentId, testPin(directory));
+  const serving = { environmentId, digest: verified.inventoryDigest };
+  const { pool, queries } = inventoryDatabase(serving);
+  await requireCurrentInventoryPin(pool, environmentId, verified.inventoryDigest);
+  assert.equal(queries.length, 1);
+  // The same digest asked for another environment is not current.
+  await assert.rejects(requireCurrentInventoryPin(pool, 'other-environment', verified.inventoryDigest), { message: 'brain_inventory_stale' });
+  for (const answer of [null, 't', 1, 'true', undefined]) {
+    await assert.rejects(requireCurrentInventoryPin(inventoryDatabase(serving, { answer }).pool, environmentId, verified.inventoryDigest),
+      { message: 'brain_inventory_stale' }, String(answer));
+  }
+});
+
+void test('I6d F-02 a database error stops the worker with that error, never as a passed check', async t => {
+  const directory = await material(t);
+  const verified = await verifiedBrainConfig(readBrainMaterial(directory), environmentId, testPin(directory));
+  const failure = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:1'), { code: 'ECONNREFUSED' });
+  const { pool, queries } = inventoryDatabase({ environmentId, digest: verified.inventoryDigest }, { fail: failure });
+  await assert.rejects(requireCurrentInventoryPin(pool, environmentId, verified.inventoryDigest), error => error === failure);
+  assert.equal(queries.length, 1);
+  const refused: ConnectionPool = { connect: () => Promise.reject(failure), end: () => Promise.resolve() };
+  await assert.rejects(requireCurrentInventoryPin(refused, environmentId, verified.inventoryDigest), error => error === failure);
 });

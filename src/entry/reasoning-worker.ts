@@ -6,7 +6,7 @@ import { createBrainCredentialProvider } from '../brain/issuance.ts';
 import { id } from '../contracts/scope.ts';
 import { postgresPool } from '../persistence/postgres.ts';
 import { createGoalWorker, runGoalWorkers } from '../temporal/worker.ts';
-import { verifiedBrainConfig } from './reasoning-worker-brain.ts';
+import { requireCurrentInventoryPin, verifiedBrainConfig } from './reasoning-worker-brain.ts';
 import { reasoningWorkerDeployment } from './reasoning-worker-config.ts';
 import type { ReasoningWorkerDeployment } from './reasoning-worker-config.ts';
 import { reasoningRuntime, reasoningWorkerPorts } from './reasoning-worker-runtime.ts';
@@ -22,7 +22,7 @@ function required(name: string): string {
 
 // #576: the real G8 binding of the standalone entry. Every input is checked here, before any pool, environment read or
 // Temporal poll.
-async function realBrainPorts(deployment: ReasoningWorkerDeployment): Promise<ReasoningBrainPorts> {
+async function realBrainPorts(deployment: ReasoningWorkerDeployment): Promise<ReasoningBrainPorts & { inventoryDigest: string }> {
   const brain = await verifiedBrainConfig(deployment.brain, deployment.policy.environmentId);
   const credentials = createBrainCredentialProvider(createBrainBrokerClient(brain.broker));
   let routes: ReturnType<typeof createCogneeBrainRoutes>;
@@ -47,6 +47,8 @@ async function run() {
   const identity = process.env.V2_REASONING_IDENTITY;
   const pool = postgresPool(required('V2_REASONING_APP_DB'), 4);
   try {
+    // I6d slice 5 F-02: the pin must name the current inventory receipt before anything else touches the database.
+    await requireCurrentInventoryPin(pool, deployment.policy.environmentId, ports.brain.inventoryDigest);
     const { scope, order, runtime, environmentId, claimed } = await reasoningRuntime(deployment, ports, pool);
     const connection = await NativeConnection.connect({ address });
     try {

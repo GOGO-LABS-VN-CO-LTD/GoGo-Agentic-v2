@@ -144,6 +144,13 @@ transaction ID prevents later minting. The TypeScript issuance path rolls the tr
 Only CI positive controls set the deployment approval. D2b owns the authenticated broker and ingress, transport and activation.
 S-09 continues to govern D1 admission.
 
+I6d slice 5 F-02 (migration 0135): before it polls, the reasoning worker entry calls
+`v2.brain_inventory_pin_current(environment, digest)` with its root-owned inventory pin. The `v2_owner` SECURITY
+DEFINER function returns true only when the gate is open and settled and the gate's receipt (the last confirmed
+restore, this incarnation) names that environment and digest. Deployment approval and a nonempty inventory are not
+part of it: they gate issuance, not staleness. `v2_app` may execute it and reads no inventory, receipt or gate row.
+Anything but true stops the entry with `brain_inventory_stale`; a database error stops it too.
+
 D2b-1 (migration 0036) binds consume to the mTLS peer: the broker passes the pinned `{workerLogin, workloadId}`
 to `consume_brain_read_ticket_v2`, which compares the ticket's login under `lock_brain_worker_binding` (`FOR SHARE`
 on the roster row); the broker can no longer execute the 0035 consume. The D2b-1 fixture proves mTLS, framing

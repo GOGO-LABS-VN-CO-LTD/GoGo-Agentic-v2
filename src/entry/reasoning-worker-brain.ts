@@ -4,6 +4,8 @@ import type { BrainBrokerClientPin } from '../brain/broker-ipc-client.ts';
 import { pinnedCa } from '../brain/broker-ipc-wire.ts';
 import type { BrainIngressClientPin } from '../brain/ingress-ipc-client.ts';
 import { readBrainInventoryPin } from '../persistence/brain-inventory-pin.ts';
+import { withConnection } from '../persistence/postgres.ts';
+import type { ConnectionPool } from '../persistence/postgres.ts';
 
 // #576: the G8 inputs of the production reasoning worker. The trusted Node preload supplies them with the rest of the
 // deployment; nothing here comes from argv or an environment value.
@@ -135,4 +137,14 @@ export async function verifiedBrainConfig(value: unknown, environmentId: string,
     broker: brain.broker as BrainBrokerClientPin, ingress: brain.ingress as BrainIngressClientPin, routes,
     inventoryDigest: pin.inventoryDigest,
   };
+}
+
+// I6d slice 5 F-02: a well-formed pin can still be stale (a previous rotation's pin keeps a valid key and the same
+// environment). Before any poll the entry asks the database whether the pin names the current inventory receipt
+// (v2.brain_inventory_pin_current, 0135): the worker learns one boolean and reads no inventory table. Only a literal
+// true passes; a database error propagates, so the entry stops without polling.
+export async function requireCurrentInventoryPin(pool: ConnectionPool, environmentId: string, inventoryDigest: string) {
+  const { rows } = await withConnection(pool, sql =>
+    sql.query('SELECT v2.brain_inventory_pin_current($1, $2) AS current', [environmentId, inventoryDigest]));
+  if (rows.length !== 1 || rows[0]?.current !== true) throw new Error('brain_inventory_stale');
 }

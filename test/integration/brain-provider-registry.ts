@@ -1443,9 +1443,28 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     assert.deepEqual(await inventoryCounts(), { rows: 2, receipts: 1 });
     await assert.rejects(run('d2-pending-open', { sqlOnly: true }), /denial_authority_unavailable/);
     await assertDormantSql();
+    // I6d slice 5 F-02 (0135): the reasoning worker's login asks one question and reads no inventory row itself.
+    const pinCurrent = async (digest: string, environment = environmentId) => (await withConnection(db.app, sql =>
+      sql.query('SELECT v2.brain_inventory_pin_current($1,$2) AS current', [environment, digest]))).rows[0]?.current;
+    assert.deepEqual((await inspect(`SELECT p.prosecdef, p.proconfig, p.provolatile, pg_get_userbyid(p.proowner) AS owner,
+        EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a
+          WHERE a.grantee=0 AND a.privilege_type='EXECUTE') AS public_execute,
+        has_function_privilege('v2_app',p.oid,'EXECUTE') AS app,
+        has_function_privilege('v2_brain_broker',p.oid,'EXECUTE') AS broker,
+        has_function_privilege('v2_brain_ingress',p.oid,'EXECUTE') AS ingress,
+        has_function_privilege('v2_recovery',p.oid,'EXECUTE') AS recovery
+      FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+      WHERE n.nspname='v2' AND p.proname='brain_inventory_pin_current'`)).rows, [{ prosecdef: true,
+      proconfig: ['search_path=pg_catalog, v2, pg_temp'], provolatile: 's', owner: 'v2_owner', public_execute: false,
+      app: true, broker: false, ingress: false, recovery: false }]);
+    for (const table of ['brain_first_issuance_inventory', 'brain_inventory_receipts', 'recovery_gate']) {
+      await withConnection(db.app, sql => assert.rejects(sql.query(`SELECT * FROM v2.${table}`), { code: '42501' }, table));
+    }
     await assert.rejects(recovery(signed.files.testPinPath, loseCommitAck(db.recovery, 3)).restore(load), /fixture_commit_ack_lost/);
     assert.deepEqual((await inspect(`SELECT is_open,restore_required,brain_inventory_proof_id IS NOT NULL AS staged
       FROM v2.recovery_gate WHERE singleton`)).rows, [{ is_open: false, restore_required: true, staged: true }]);
+    // A staged receipt behind a closed gate is not current, even for the digest it names.
+    assert.equal(await pinCurrent(inventory), false);
     await assert.rejects(run('d2-lost-stage-ack', { sqlOnly: true }), /denial_authority_unavailable/);
     await assertDormantSql();
     await assert.rejects(recovery().confirmRestore(originalProof), /recovery_inventory_proof_mismatch/);
@@ -1453,6 +1472,11 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     await assert.rejects(recovery().confirmRestore({ ...acknowledged, confirmationKey: uuid() }), /recovery_inventory_proof_mismatch/);
     await recovery().confirmRestore(acknowledged);
     await recovery().confirmRestore(acknowledged);
+    // Confirmed and open: the restored receipt's digest is current. A well-formed stale pin (a replaced inventory's
+    // digest, same environment) and the current digest for another environment are refused.
+    assert.equal(await pinCurrent(inventory), true);
+    assert.equal(await pinCurrent(sha256('d2-replaced-inventory')), false);
+    assert.equal(await pinCurrent(inventory, 'other-environment'), false);
     assert.equal(await run('d2-no-ingress', { sqlOnly: true }), undefined, 'signed mappings alone cannot activate D2');
     await assertDormantSql();
 
@@ -1460,6 +1484,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     const approveDeployment = (proof: InventoryProof) =>
       inspect('UPDATE v2.recovery_gate SET brain_issuance_proof_id=$1 WHERE singleton', [proof.proofId]);
     await approveDeployment(acknowledged);
+    assert.equal(await pinCurrent(inventory), true, 'deployment approval gates issuance, not inventory currency');
     assert.equal(await run('d2-outside-inventory', { reader: readerOutside, sqlOnly: true }), undefined);
     assert.equal(await run('d2-wrong-deployment-digest', { inventoryDigest: sha256('wrong-deployment'), sqlOnly: true }), undefined);
     assert.equal(await run('d2-old-receipt', { reuseDecision: sha256('d2-exact-brain-receipt') }), undefined,
@@ -1954,6 +1979,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       assert.equal((await commit(native, rpc.consumed, sha256(rawHandle))).rows[0]?.issued, true);
       await inspect('UPDATE v2.recovery_gate SET brain_issuance_proof_id=NULL WHERE singleton');
       try {
+        assert.equal(await pinCurrent(inventory), true, 'a pulled approval does not make the restored pin stale');
         assert.equal(await run('d2-dormant-sql', { activityId: 'dormant-issue', sqlOnly: true }), undefined);
         assert.equal((await consume('d2-worker-workload', issued.hash, issued.ticket)).rowCount, 0);
         assert.equal((await commit(native, consumed.consumed)).rows[0]?.issued, false);

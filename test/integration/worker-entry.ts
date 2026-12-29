@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { randomBytes, randomInt } from 'node:crypto';
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,7 +45,7 @@ import { gogo, grant, hash, owner, worker } from '../contracts/fixtures.ts';
 import { effectGrantRef, fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { handoffRecipients, recipientA, verifyHandoffRestart } from './handoff-bind.ts';
-import { readBrainMaterial, writeBrainMaterial } from '../brain/reasoning-worker-brain-fixture.ts';
+import { inventoryPinPath, readBrainMaterial, writeBrainMaterial } from '../brain/reasoning-worker-brain-fixture.ts';
 import { fields, namespace } from './temporal-fixture.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
 
@@ -346,6 +346,48 @@ async function startupDenial(t: TestContext, env: NodeJS.ProcessEnv, identity: k
   assert.ok(worker.stderr().includes('Error: ' + startupDenials[identity]), worker.stderr());
 }
 
+// I6d slice 5 F-02: the entry polls only when its inventory pin names the receipt of the last confirmed restore (0135).
+// The topology opens the gate without a restore, so the case points the gate at a receipt for the digest its pin names.
+// Deployment approval stays unset and the receipt has no rows, so credential issuance stays dormant. The case ends by
+// restoring the gate's earlier receipt and removing this one, so a later restore on this database sees no foreign pin.
+async function servingInventory(t: TestContext, admin: ConnectionPool, digest: string) {
+  const before = await withConnection(admin, sql => sql.query('SELECT brain_inventory_proof_id FROM v2.recovery_gate WHERE singleton'));
+  const seeded = await withConnection(admin, sql => sql.query(`WITH gate AS (SELECT registry_incarnation, watermark, head
+      FROM v2.recovery_gate WHERE singleton), receipt AS (
+      INSERT INTO v2.brain_inventory_receipts (environment_id, inventory_digest, row_count, key_id, signature, verifier_login,
+        incarnation, journal_sequence, journal_hash, challenge)
+      SELECT $1, $2, 0, $3, $4, 'worker_entry_fixture', registry_incarnation, watermark, head, gen_random_uuid() FROM gate
+      RETURNING proof_id)
+    UPDATE v2.recovery_gate SET brain_inventory_proof_id = receipt.proof_id FROM receipt WHERE singleton
+    RETURNING receipt.proof_id`, [environmentId, digest, sha256('worker-entry-receipt-key'), Buffer.alloc(64)]));
+  assert.equal(seeded.rowCount, 1);
+  t.after(() => withConnection(admin, async sql => {
+    await sql.query('UPDATE v2.recovery_gate SET brain_inventory_proof_id = $1 WHERE singleton',
+      [before.rows[0]?.brain_inventory_proof_id ?? null]);
+    await sql.query('DELETE FROM v2.brain_inventory_receipts WHERE proof_id = $1', [seeded.rows[0]?.proof_id]);
+  }));
+}
+
+const readBrainInventoryDigest = (brainDirectory: string) =>
+  (JSON.parse(readFileSync(inventoryPinPath(brainDirectory), 'utf8')) as { inventory_digest: string }).inventory_digest;
+
+// A well-formed stale pin: the same key and environment, the digest of an inventory the deployment no longer serves.
+async function staleInventoryDenial(t: TestContext, env: NodeJS.ProcessEnv, brainDirectory: string,
+  preloads: Awaited<ReturnType<typeof writePreloads>>) {
+  const file = inventoryPinPath(brainDirectory);
+  const pin = readFileSync(file, 'utf8');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(pin) as object, inventory_digest: sha256('worker-entry-replaced-inventory') }));
+  try {
+    const worker = child(t, entry, { ...env, V2_REASONING_IDENTITY: 'entry-stale-inventory', NODE_OPTIONS: nodeOptions(preloads.normal) });
+    // Bounded: a worker that accepted the stale pin would poll until killed.
+    const outcome = await Promise.race([worker.closed, delay(45_000).then(() => 'still running' as const)]);
+    assert.deepEqual(outcome, { code: 1, signal: null }, 'a stale inventory pin must stop the entry: ' + worker.stderr());
+    assert.ok(worker.stderr().includes('Error: brain_inventory_stale'), worker.stderr());
+  } finally {
+    writeFileSync(file, pin);
+  }
+}
+
 export async function workerEntryStartupCase(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), 'v2-worker-entry-startup-'));
   t.after(() => rm(directory, { force: true, recursive: true }));
@@ -507,11 +549,13 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   const recipients = handoff ? await handoffRecipients(topology.admin, ownerContext, direct.path, direct.plan,
     id => principals.resolve(id, scope), handoff !== 'missing-grant') : undefined;
   await writeFile(files.config, JSON.stringify(config), { mode: 0o600 });
+  await servingInventory(t, topology.admin, readBrainInventoryDigest(config.brainDirectory));
 
   if (!handoff && !br07) {
     for (const identity of startupDenialIdentities) await startupDenial(t, env, identity, files);
+    await staleInventoryDenial(t, env, config.brainDirectory, files);
     const deniedPollers = await reasonPollers();
-    for (const identity of startupDenialIdentities) assert.ok(!deniedPollers.includes(identity));
+    for (const identity of [...startupDenialIdentities, 'entry-stale-inventory']) assert.ok(!deniedPollers.includes(identity));
     t.diagnostic(JSON.stringify({ queue: queues.reasoning, deniedPollers, startupErrors: startupDenials }));
   }
 

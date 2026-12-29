@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
 import { access, lstat, realpath } from 'node:fs/promises';
-import type { TelegramAddress } from '../contracts/identity.ts';
+import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { Client, Connection } from '@temporalio/client';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
@@ -9,6 +9,7 @@ import type { RolePolicy } from '../contracts/policy.ts';
 import { FileDenialJournal } from '../persistence/journal.ts';
 import { PrincipalBroker } from '../persistence/policy.ts';
 import { postgresPool, scopeKey, withConnection } from '../persistence/postgres.ts';
+import type { ConnectionPool, DenialAuthority } from '../persistence/postgres.ts';
 import { resolveTelegramIntakeRoute, telegramIntakeBotBound } from '../persistence/telegram-intake.ts';
 import { TelegramPoll } from '../persistence/telegram-poll.ts';
 import { telegramHostTransport } from '../telegram/host-transport.ts';
@@ -24,8 +25,7 @@ import { readTelegramPlanningManifest, requirePlanningLaunchers } from '../persi
 import { planningWorkerPrivileges, planningWorkerPurposes } from '../planning/telegram-planning-manifest.ts';
 import { productionCriticRoute, productionPlannerRoute, productionPlanningProviderCodes, requireProductionPlanningProviders } from './production-planning.ts';
 import type { KeyCustodyProbe, TelegramProductionConfig, TelegramProductionDeployment, TelegramProductionHost } from './telegram-production-config.ts';
-import { requireTelegramClaimedBundle } from './telegram-production-installation.ts';
-import { readClaimedIpcPin } from './telegram-production-claimed-ports.ts';
+import type { ReasoningWorkerDeployment } from './reasoning-worker-config.ts';
 
 // Each refusal names the check that failed and nothing else: no DSN, token, path or Bot API text.
 export const telegramProductionDoctorCodes = Object.freeze([
@@ -166,11 +166,94 @@ const grantRow = z.object({ body: z.object({ grantId: z.string(), revision: z.nu
 const identity = new Set(['worker:service']);
 const namespaceRow = z.object({ namespaceInfo: z.object({ name: z.string() }) });
 
+// The route Owner holds an active owner membership reachable from Telegram in this Product.
+async function routeOwnerContext(pool: ConnectionPool, journal: DenialAuthority, config: TelegramProductionConfig,
+  route: TelegramProductionHost['route'], botId: string) {
+  const policyDeployment = { environmentId: config.environmentId, rolePolicy: config.rolePolicy };
+  const owners = new PrincipalBroker(pool, journal, policyDeployment, (address: TelegramAddress) => Promise.resolve({
+    channel: 'gogo_telegram', externalId: address.userId, sessionId: config.senderSessionId, telegram: address }), config.scope);
+  const ownerContext = await check(async () => {
+    const owner = await owners.resolve({ botId, chatId: route.chatId, topicId: '1', userId: route.ownerUserId }, config.scope);
+    if (owner.channel !== 'gogo_telegram' || owner.principal.role !== 'owner') throw new Error('owner');
+    return owner;
+  }, 'telegram_production_owner');
+  return { owners, ownerContext };
+}
+
+// The planning worker's assurances, run by the control doctor for its worker and by the reasoning process for its own
+// identity (I6d 5b-1, shape §3 step 3). Read-only.
+async function planningWorkerChecks<Credential>(config: TelegramProductionConfig, route: TelegramProductionHost['route'],
+  workers: PrincipalBroker<Credential>, worker: TenantContext, routeOwner: TenantContext['principal']['subject']) {
+  // TGP-P1b: planner and critic commissioned with independent families, and the privacy/DPA review recorded.
+  const providers = await check(() => new Promise<ReturnType<typeof requireProductionPlanningProviders>>(done =>
+    done(requireProductionPlanningProviders(config.planning))), 'telegram_production_planning_providers');
+  // TGP-P1b step 2 §3: one membership reads the direct intake origin and writes the Brain `none` audit (`command`),
+  // publishes (`planning`) and starts the claimed synthesis through effect.preplan_read (`dispatch` under `reason`).
+  // Read from its own membership facts.
+  await check(() => workers.transactions.run(worker, { purpose: 'command', action: 'read' }, async sql => {
+    const facts = membershipFacts.parse((await sql.query('SELECT privileges, purposes::text[] AS purposes FROM v2.policy_facts()')).rows);
+    const held = facts[0];
+    if (facts.length !== 1 || !held || planningWorkerPrivileges.some(privilege => !held.privileges.includes(privilege))
+        || planningWorkerPurposes.some(purpose => !held.purposes.includes(purpose))) {
+      throw new Error('membership');
+    }
+  }), 'telegram_production_worker_membership');
+  // TGP-P1b step 2 §2: the Owner-signed planning manifest is pinned for this route, still in its window, names this
+  // worker (I6d 5b-1: and the commissioned reasoning worker), the release's planner and critic, the privacy review the
+  // provider config carries, and a publish-grant policy whose grantor is the route's bound Owner under this profile's
+  // role policy. tgp1b-cap.md §1: the signed cap is the route window's total and holds at least one full planner
+  // reservation; the provider config's cap is the per-turn acceptance bound, a different quantity (no equality).
+  const commissioned = config.reasoning?.worker;
+  await check(() => workers.transactions.run(worker, { purpose: 'command', action: 'read' }, async sql => {
+    const { claims, digest } = await readTelegramPlanningManifest(sql, { environmentId: config.environmentId, scope: config.scope,
+      route, planner: modelIdentity(productionPlannerRoute), critic: modelIdentity(productionCriticRoute), now: new Date() });
+    const subject = worker.principal.subject;
+    if (config.pins.planningManifestDigest === undefined || digest !== config.pins.planningManifestDigest
+        || claims.worker.actorId !== subject.actorId || claims.worker.principalId !== subject.principalId
+        || (commissioned && (claims.worker.actorId !== commissioned.actorId || claims.worker.principalId !== commissioned.principalId))
+        || claims.budget.capMicros < reasoningApiReserveMicros(productionPlannerRoute) || providers.planner.capMicros <= 0
+        || claims.privacyReviewId !== providers.privacyReviewId
+        || claims.publishGrantPolicy.grantor.actorId !== routeOwner.actorId
+        || claims.publishGrantPolicy.grantor.principalId !== routeOwner.principalId
+        || claims.publishGrantPolicy.policyVersion !== config.rolePolicy.policyId) {
+      throw new Error('manifest');
+    }
+    // tgp1b-producer.md §2a: both pinned launchers registered, enabled and bound to the signed window.
+    await requirePlanningLaunchers(sql, claims);
+  }), 'telegram_production_planning_manifest');
+}
+
+// I6d 5b-1 (tgp1b-i6d5b-shape.md §3 step 3): the reasoning process's readiness, run by the entry on its validated pool
+// after the F-02 inventory pin check and before Temporal. It is the worker-only part of the control doctor, for the
+// identity this process actually resolves: the private keys it must not read, `worker:service` as the commissioned
+// reasoning worker, its membership and the signed manifest naming it. The Brain binding and claimed IPC pins were
+// verified before the pool opened.
+export function telegramReasoningReadiness(config: TelegramProductionConfig,
+  reasoning: Pick<ReasoningWorkerDeployment, 'journal' | 'verifyWorker' | 'workerCredential'>, probe: KeyCustodyProbe = hostKeyCustody) {
+  return async (pool: ConnectionPool) => {
+    const commissioned = config.reasoning;
+    if (!commissioned) refuse('telegram_production_config');
+    if (!await keyCustodyHeld(config, probe).catch(() => false)) refuse('telegram_production_key_custody');
+    const policyDeployment = { environmentId: config.environmentId, rolePolicy: config.rolePolicy };
+    const workers = new PrincipalBroker(pool, reasoning.journal, policyDeployment, reasoning.verifyWorker);
+    const worker = await check(async () => {
+      const resolved = await workers.resolve(reasoning.workerCredential, config.scope);
+      const subject = resolved.principal.subject;
+      if (!identity.has(resolved.channel + ':' + resolved.principal.role) || subject.actorId !== commissioned.worker.actorId
+          || subject.principalId !== commissioned.worker.principalId) throw new Error('worker');
+      return resolved;
+    }, 'telegram_production_worker_identity');
+    const route = telegramProductionRoute(config);
+    const { ownerContext } = await routeOwnerContext(pool, reasoning.journal, config, route, ManagedTelegramBotSchema.parse(config.bot).botId);
+    await planningWorkerChecks(config, route, workers, worker, ownerContext.principal.subject);
+  };
+}
+
 // TGP-P1 (#574) design §6 step 3: every mismatch keeps the service down. Read-only: nothing here writes.
 // The commissioned config is the deployment manifest: its database, login, namespace, custody root and pins are
 // checked against what the host actually reaches. `deployment` adds the worker identity, planning and Brain ports.
 export async function doctorTelegramProduction(host: TelegramProductionDoctorHost,
-  deployment?: Pick<TelegramProductionDeployment, 'control' | 'reasoning'>) {
+  deployment?: Pick<TelegramProductionDeployment, 'control'>) {
   const { config, route, bot, pool, journal } = host;
   if (!await custodyIsolated(config).catch(() => false)) refuse('telegram_production_isolation');
   const policyDigest = rolePolicyDigest(config.rolePolicy);
@@ -195,14 +278,7 @@ export async function doctorTelegramProduction(host: TelegramProductionDoctorHos
     if (!found || canonicalDigest(found) !== canonicalDigest(route)) throw new Error('telegram_host_route_lost');
     if (await telegramIntakeBotBound(sql, config.environmentId, bot.botId)) throw new Error('telegram_intake_bot_bound');
   }), 'telegram_host_route_lost');
-  // The route Owner holds an active owner membership reachable from Telegram in this Product.
-  const owners = new PrincipalBroker(pool, journal, policyDeployment, (address: TelegramAddress) => Promise.resolve({
-    channel: 'gogo_telegram', externalId: address.userId, sessionId: config.senderSessionId, telegram: address }), config.scope);
-  const ownerContext = await check(async () => {
-    const owner = await owners.resolve({ botId: bot.botId, chatId: route.chatId, topicId: '1', userId: route.ownerUserId }, config.scope);
-    if (owner.channel !== 'gogo_telegram' || owner.principal.role !== 'owner') throw new Error('owner');
-    return owner;
-  }, 'telegram_production_owner');
+  const { owners, ownerContext } = await routeOwnerContext(pool, journal, config, route, bot.botId);
   const routeOwner = ownerContext.principal.subject;
   // I6d slice 1 F-03: every provisioned grant reference (the Owner's Topic commands) is live in the database now, read
   // as the Owner would use it, so an expired, revoked or reissued reference keeps the service down before polling.
@@ -243,15 +319,14 @@ export async function doctorTelegramProduction(host: TelegramProductionDoctorHos
     if (rows[0]?.allowed !== true) throw new Error('planning');
   }, 'telegram_production_planning_authority');
   if (deployment) {
-    const { control, reasoning } = deployment;
-    // I6d slice 1: the claimed bundle the installation required, and the private keys the worker must not read.
-    await check(() => Promise.resolve().then(() => requireTelegramClaimedBundle(deployment.reasoning)), 'telegram_production_claimed_bundle');
+    const { control } = deployment;
+    // I6d 5b-1 (tgp1b-i6d5b-shape.md §1, §3): the claimed bundle, the four claimed IPC client pins and the Brain binding
+    // are the reasoning process's: it reads them from its own custody and verifies them at its own startup. This process
+    // never materializes them; it requires their public commission.
+    if (!config.claimedIpc) refuse('telegram_production_claimed_ipc');
+    if (!config.reasoning) refuse('telegram_production_brain_unbound');
+    // I6d slice 1: the private keys this worker must not read.
     if (!await keyCustodyHeld(config, host.keyCustody).catch(() => false)) refuse('telegram_production_key_custody');
-    // I6d slice 2: the worker IPC client pins (provider adapter, receipt verifier; slice 3 the supervisor, slice 4 the
-    // attester, each by its own CA fingerprint) proven from custody before polling.
-    await check(async () => { await readClaimedIpcPin(config, 'planner'); await readClaimedIpcPin(config, 'verifier');
-      await readClaimedIpcPin(config, 'supervisor'); await readClaimedIpcPin(config, 'attester'); },
-      'telegram_production_claimed_ipc');
     const workers = new PrincipalBroker(pool, journal, policyDeployment, control.verifyWorker);
     const worker = await check(async () => {
       const resolved = await workers.resolve(control.workerCredential, config.scope);
@@ -262,44 +337,7 @@ export async function doctorTelegramProduction(host: TelegramProductionDoctorHos
     if (!['resolvePlanDigests', 'resolveDecision', 'resolveReplan'].every(name => typeof commands[name] === 'function')) {
       refuse('telegram_production_planning_authority');
     }
-    // I6d slice 5: the reasoning process's G8 binding is present; that process verifies it in full at its own startup
-    // (verifiedBrainConfig: routes, credentials, the root-owned inventory pin for this environment). This process holds
-    // no Brain port.
-    const binding = (reasoning as { brain?: unknown }).brain;
-    if (typeof binding !== 'object' || binding === null) refuse('telegram_production_brain_unbound');
-    // TGP-P1b: planner and critic commissioned with independent families, and the privacy/DPA review recorded.
-    const providers = await check(() => new Promise<ReturnType<typeof requireProductionPlanningProviders>>(done =>
-      done(requireProductionPlanningProviders(config.planning))), 'telegram_production_planning_providers');
-    // TGP-P1b step 2 §3: one membership reads the direct intake origin and writes the Brain `none` audit (`command`),
-    // publishes (`planning`) and starts the claimed synthesis through effect.preplan_read (`dispatch` under `reason`).
-    // Read from its own membership facts.
-    await check(() => workers.transactions.run(worker, { purpose: 'command', action: 'read' }, async sql => {
-      const facts = membershipFacts.parse((await sql.query('SELECT privileges, purposes::text[] AS purposes FROM v2.policy_facts()')).rows);
-      const held = facts[0];
-      if (facts.length !== 1 || !held || planningWorkerPrivileges.some(privilege => !held.privileges.includes(privilege))
-          || planningWorkerPurposes.some(purpose => !held.purposes.includes(purpose))) {
-        throw new Error('membership');
-      }
-    }), 'telegram_production_worker_membership');
-    // TGP-P1b step 2 §2: the Owner-signed planning manifest is pinned for this route, still in its window, names this
-    // worker, the release's planner and critic, the privacy review the provider config carries, and a publish-grant
-    // policy whose grantor is the route's bound Owner under this profile's role policy. tgp1b-cap.md §1: the signed cap
-    // is the route window's total and holds at least one full planner reservation; the provider config's cap is the
-    // per-turn acceptance bound, a different quantity (no equality).
-    await check(() => workers.transactions.run(worker, { purpose: 'command', action: 'read' }, async sql => {
-      const { claims, digest } = await readTelegramPlanningManifest(sql, { environmentId: config.environmentId, scope: config.scope,
-        route, planner: modelIdentity(productionPlannerRoute), critic: modelIdentity(productionCriticRoute), now: new Date() });
-      if (config.pins.planningManifestDigest === undefined || digest !== config.pins.planningManifestDigest || claims.worker.actorId !== worker.principal.subject.actorId || claims.worker.principalId !== worker.principal.subject.principalId
-          || claims.budget.capMicros < reasoningApiReserveMicros(productionPlannerRoute) || providers.planner.capMicros <= 0
-          || claims.privacyReviewId !== providers.privacyReviewId
-          || claims.publishGrantPolicy.grantor.actorId !== routeOwner.actorId
-          || claims.publishGrantPolicy.grantor.principalId !== routeOwner.principalId
-          || claims.publishGrantPolicy.policyVersion !== config.rolePolicy.policyId) {
-        throw new Error('manifest');
-      }
-      // tgp1b-producer.md §2a: both pinned launchers registered, enabled and bound to the signed window.
-      await requirePlanningLaunchers(sql, claims);
-    }), 'telegram_production_planning_manifest');
+    await planningWorkerChecks(config, route, workers, worker, routeOwner);
   }
   await check(() => host.verifyBot(), 'telegram_bot_identity');
   await check(async () => {

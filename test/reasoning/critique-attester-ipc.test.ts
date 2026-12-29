@@ -119,7 +119,7 @@ void test('#574 I6d attester service: own pin, registered; start guards; the wor
   const { listenCritiqueAttester, startCritiqueAttester } = await import('../../deploy/g5/host/g5-critique-attester.ts');
   const { createCritiqueAttesterClient } = await import('../../src/reasoning/critique-attester-client.ts');
   const { telegramAttesterAdapter } = await import('../../src/entry/telegram-production-claimed-ports.ts');
-  const { telegramProductionAdapters } = await import('../../src/entry/telegram-production-deployment.mts');
+  const { telegramReasoningAdapters } = await import('../../src/entry/telegram-production-deployment.mts');
   const { fixtureDeployment } = await import('../integration/pg-fixture.ts');
   const { gogo } = await import('../contracts/fixtures.ts');
   const { testCritiqueObservationKey, testSealedBoxCodec } = await import('../fixtures/sealed-box-test-codec.ts');
@@ -136,7 +136,7 @@ void test('#574 I6d attester service: own pin, registered; start guards; the wor
   const config = { forbiddenRoots: [join(directory, 'share')], claimedIpc: { attester: { caFile: join(custody, 'ca.crt'),
     caFingerprint: certs.trust.caFingerprint, certFile: join(custody, 'worker.crt'), keyFile: join(custody, 'worker.key'),
     peerUri: attesterUri, socket } } } as unknown as Parameters<typeof telegramAttesterAdapter>[0];
-  assert.equal(telegramProductionAdapters.attester, telegramAttesterAdapter);
+  assert.equal(telegramReasoningAdapters.attester, telegramAttesterAdapter);
   const pin = await telegramAttesterAdapter(config);
   assert.ok(Buffer.isBuffer(pin.ca));
   assert.deepEqual([pin.caFingerprint, pin.attesterUri, pin.path], [certs.trust.caFingerprint, attesterUri, socket]);

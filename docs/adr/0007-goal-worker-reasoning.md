@@ -60,6 +60,19 @@ Entry Telegram chỉ còn control worker, không giữ Brain port. Bước claim
 qua đúng Brain gate và audit của reasoning Activity (`createProductionReasoningRuntime`) trước khi start hay dispatch:
 chỉ `none` đã ghi audit mới đi tiếp; ghi audit lỗi là retry, Brain evidence khác là park `claimed_brain_evidence`.
 
+I6d slice 5b-1 (#574): một config công khai, hai loader. Module release export loader control (default, cần `https`,
+`control`) và loader `reasoning` (cần `plannerDispatch`, `receipts`, `criticDispatch`, `attester`, `claimedPlanning`,
+`observation`, `reasoning`); thiếu port nào thì từ chối `telegram_production_port_required:<port>` trước khi adapter
+nào chạy. Bản release chưa có factory control và ba factory reasoning cuối, nên cả hai process đều dừng ở loader. Config
+có mục `reasoning` strict: định danh worker, tham chiếu secret (credential, DSN, khoá Brain client, khoá artifact theo
+mục đích), URI peer, socket, route pin, runtime, launcher; mọi file nằm dưới custody root riêng của UID reasoning (cùng
+claimed IPC pin). Preload reasoning đọc custody đó bằng reader file host (0600, thư mục 0700, đúng UID, không link);
+DSN cho pool là DSN đọc từ custody (F-03 chuyển về đây), DSN trong env bị từ chối `telegram_reasoning_database_binding`.
+Sau F-02, entry chạy readiness của Telegram: khoá ngoài tầm đọc, `worker:service` đúng worker reasoning đã commission,
+membership và manifest đã ký tên worker đó. Control doctor không đọc gì của reasoning nữa, chỉ đòi mục `claimedIpc` và
+`reasoning` có trong config, và manifest phải ghi đúng worker reasoning; `serve` từ chối
+`telegram_production_reasoning_unready` sau doctor vì chưa có kênh báo readiness của reasoning.
+
 Chỉ [turn `none`](../../src/brain/activity.ts#L115) có snapshot rỗng và tất cả evidence refs
 có provenance `direct` khớp digest được đi tiếp. Cấm `NO_BRAIN`, hạ Brain-derived thành
 `direct` hoặc fallback sang model khi Brain gate từ chối. Search thật vẫn theo

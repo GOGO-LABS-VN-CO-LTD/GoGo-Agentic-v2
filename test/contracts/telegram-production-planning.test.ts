@@ -14,6 +14,7 @@ import { CLI_ROUTES, modelIdentity, ROUTES } from '../../src/reasoning/routes.ts
 import { openPlannerProvider, productionCriticRoute, productionPlannerRoute, ProductionPlanningProvidersSchema,
   requireProductionPlanningProviders, verifiedPlannerTurn } from '../../src/entry/production-planning.ts';
 import { runTelegramProductionCli } from '../../src/entry/telegram-production.ts';
+import { installTelegramReasoning } from '../../src/entry/telegram-reasoning-installation.ts';
 import { installTelegramProduction } from '../../src/entry/telegram-production-installation.ts';
 import { attesterOtherCa, attesterTestPin, caFingerprintOf } from '../fixtures/attester-pin.ts';
 import { gogo } from './fixtures.ts';
@@ -180,8 +181,9 @@ void test('#574 TGP-P1b an installed deployment configures the entry once; a fai
   const claimedSteps = { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn } }, receipts: { verify: fn },
     plannerDispatch: fn, criticDispatch: fn, attester: attesterTestPin };
   const reasoning = { claimedPlanning: { binding: () => undefined, open: fn }, claimedSteps };
-  const deployment = { config, https: () => Promise.reject(new Error('no Bot API')), control, reasoning };
-  // An absent or partial claimed bundle configures nothing: ingress starts every Goal on the claimed path.
+  const deployment = { config, https: () => Promise.reject(new Error('no Bot API')), control };
+  // An absent or partial claimed bundle configures nothing: ingress starts every Goal on the claimed path. I6d 5b-1: the
+  // bundle is the reasoning process's, required by its installation before anything else is read.
   for (const partial of [{}, { claimedSteps }, { claimedPlanning: reasoning.claimedPlanning },
     { ...reasoning, claimedPlanning: { binding: () => undefined } }, { ...reasoning, claimedSteps: { ...claimedSteps, criticDispatch: undefined } },
     { ...reasoning, claimedSteps: { ...claimedSteps, attester: { ...attesterTestPin, key: undefined } } },
@@ -190,7 +192,7 @@ void test('#574 TGP-P1b an installed deployment configures the entry once; a fai
     { ...reasoning, claimedSteps: { ...claimedSteps, attester: { ...attesterTestPin, caFingerprint: undefined } } },
     { ...reasoning, claimedSteps: { ...claimedSteps, attester: { ...attesterTestPin, caFingerprint: caFingerprintOf(attesterOtherCa) } } },
     { ...reasoning, claimedSteps: { ...claimedSteps, observation: { keyId: '', encryption: { seal: fn } } } }]) {
-    await assert.rejects(installTelegramProduction(() => ({ ...deployment, reasoning: partial }) as never),
+    await assert.rejects(installTelegramReasoning(() => ({ config, reasoning: partial }) as never, {}),
       { message: 'telegram_production_claimed_bundle' }, JSON.stringify(Object.keys(partial)));
   }
   // The intake key and the commissioned readers are part of the installed deployment: absent, empty or duplicated,

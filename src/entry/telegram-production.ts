@@ -5,8 +5,6 @@ import type { Client } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import type { Goal } from '../contracts/domain.ts';
 import type { TenantContext } from '../contracts/identity.ts';
-import { rolePolicyDigest } from '../contracts/policy.ts';
-import { sameScope } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import { Commands } from '../persistence/commands.ts';
 import type { CommandAuthority } from '../persistence/commands.ts';
@@ -72,16 +70,14 @@ export function telegramProductionLanes(host: TelegramProductionHost,
 
 // The long-lived worker of this process: control (workflows + control activities), on the profile's own namespace and
 // queues. Planning and authority ports come from the installation module, never from this entry. I6d slice 5: reasoning
-// runs as its own process, the standalone reasoning worker entry under `telegram-reasoning-preload.ts`, with this same
-// commissioned `deployment.reasoning`; this entry composes no reasoning worker and holds no Brain port.
+// runs as its own process, the standalone reasoning worker entry under `telegram-reasoning-preload.ts`; I6d 5b-1: from
+// its own loader of the same commissioned config, which checks its environment, Product and policy against that config.
+// This entry composes no reasoning worker, holds no Brain port and requires only the public reasoning commission.
 export async function createTelegramProductionWorkers(host: TelegramProductionHost, deployment: TelegramProductionDeployment,
   connection: NativeConnection) {
   const { config, pool, journal } = host;
-  const { control, reasoning } = deployment;
-  if (reasoning.policy.environmentId !== config.environmentId || !sameScope(reasoning.scope, config.scope)
-      || rolePolicyDigest(reasoning.policy.rolePolicy) !== rolePolicyDigest(config.rolePolicy)) {
-    throw new Error('telegram_production_isolation');
-  }
+  const { control } = deployment;
+  if (!config.reasoning) throw new Error('telegram_production_isolation');
   const ports: [object, string[]][] = [[control, ['verifyWorker', 'grant', 'notifyWorkflow']],
     [control.commands, ['resolvePlanDigests', 'resolveDecision', 'resolveReplan']],
     [control.goalArtifacts.encryption, ['seal']], [control.goalArtifacts, ['resolve']]];
@@ -142,8 +138,19 @@ export async function relayTelegramProduction(lane: Pick<TelegramProductionLane,
   }
 }
 
+// I6d 5b-1 (tgp1b-i6d5b-shape.md §4): ingress stays closed until both service identities pass readiness. The reasoning
+// process proves its readiness at its own startup; this release has no channel that carries that result to this process
+// yet, so serving refuses after the doctor, before any Temporal connection, worker or poll.
+export const telegramReasoningReadinessCode = 'telegram_production_reasoning_unready';
+
 async function serve(host: TelegramProductionDoctorHost, deployment: TelegramProductionDeployment, report: (line: object) => void) {
   report(await doctorTelegramProduction(host, deployment));
+  throw new Error(telegramReasoningReadinessCode);
+}
+
+// The serving loop, reached once a reasoning readiness channel exists (5b-2 / slice 6).
+export async function serveTelegramProductionReady(host: TelegramProductionDoctorHost, deployment: TelegramProductionDeployment,
+  report: (line: object) => void) {
   const connection = await NativeConnection.connect({ address: host.config.temporal.address });
   try {
     const workers = await createTelegramProductionWorkers(host, deployment, connection);
@@ -169,7 +176,7 @@ async function serve(host: TelegramProductionDoctorHost, deployment: TelegramPro
   } finally { await connection.close(); }
 }
 
-const publicCodes = new Set<string>([...telegramProductionDoctorCodes, 'telegram_production_config_required',
+const publicCodes = new Set<string>([...telegramProductionDoctorCodes, 'telegram_production_config_required', telegramReasoningReadinessCode,
   'telegram_production_required', 'telegram_production_worker_identity', 'telegram_poll_cursor_conflict', 'goal_worker_failed']);
 
 export async function runTelegramProductionCli(argv: readonly string[], write: (line: string) => void = line => process.stdout.write(line + '\n')) {

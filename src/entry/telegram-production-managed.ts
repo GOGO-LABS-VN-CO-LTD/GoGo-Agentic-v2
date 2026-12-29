@@ -3,26 +3,29 @@ import { open } from 'node:fs/promises';
 import type { ClaimedPlanPorts } from '../persistence/telegram-planning-authority.ts';
 import type { ClaimedDispatch, ClaimedReceiptVerification } from '../persistence/telegram-planning-trusted.ts';
 import type { ClaimedStepDeployment } from '../reasoning/claimed-step.ts';
-import type { TelegramProductionConfig, TelegramProductionDeployment } from './telegram-production-config.ts';
+import type { TelegramProductionConfig, TelegramProductionDeployment, TelegramReasoningDeployment } from './telegram-production-config.ts';
 import { parseTelegramProductionConfig } from './telegram-production-doctor.ts';
 import { requireTelegramClaimedBundle } from './telegram-production-installation.ts';
 
-// I6d slice 1 F-04 (tgp1b-i6d-design.md): the managed loader of the production Telegram profile. It reads the
-// commissioned config file installed beside the release module, composes the deployment from the commissioned port
-// adapters and validates it before the entry runs. Each adapter is one slice's concrete port (2-5); none ships as a
-// stub, so a release without one refuses with the port it lacks, before any poll, worker or provider call.
-// I6d slice 2: the claimed planning bundle is composed from one adapter per member, so a member no slice has shipped yet
-// refuses by its own name; the `reasoning` adapter supplies the rest of the reasoning deployment.
-// I6d slice 5: no `brain` port; the reasoning process binds its own G8 ports from `reasoning.brain`.
-export const telegramProductionManagedPorts = ['https', 'control', 'reasoning', 'claimedPlanning', 'observation',
-  'receipts', 'plannerDispatch', 'criticDispatch', 'attester'] as const;
-export type TelegramProductionManagedPort = (typeof telegramProductionManagedPorts)[number];
+// I6d slice 1 F-04 (tgp1b-i6d-design.md): the managed loaders of the production Telegram profile. Each reads the
+// commissioned config file installed beside the release module, composes its process's deployment from the commissioned
+// port adapters and validates it before the entry runs. No adapter ships as a stub, so a release without one refuses with
+// the port it lacks, before any custody read, poll, worker or provider call.
+// I6d 5b-1 (tgp1b-i6d5b-shape.md §1): one config, two typed loaders. The control process needs only its Bot API transport
+// and control worker; the reasoning process needs the claimed planning bundle and the reasoning deployment. Neither
+// loader requires, builds or reads the other process's adapters. Each list is checked whole before any adapter runs.
+export const telegramControlManagedPorts = ['https', 'control'] as const;
+export const telegramReasoningManagedPorts = ['plannerDispatch', 'receipts', 'criticDispatch', 'attester', 'claimedPlanning',
+  'observation', 'reasoning'] as const;
+export type TelegramProductionManagedPort = (typeof telegramControlManagedPorts)[number] | (typeof telegramReasoningManagedPorts)[number];
 
 type Adapter<T> = (config: TelegramProductionConfig) => T | Promise<T>;
-export type TelegramProductionAdapters = Readonly<{
+export type TelegramControlAdapters = Readonly<{
   https?: Adapter<TelegramProductionDeployment['https']>;
   control?: Adapter<TelegramProductionDeployment['control']>;
-  reasoning?: Adapter<TelegramProductionDeployment['reasoning']>;
+}>;
+export type TelegramReasoningAdapters = Readonly<{
+  reasoning?: Adapter<TelegramReasoningDeployment['reasoning']>;
   claimedPlanning?: Adapter<ClaimedPlanPorts>;
   observation?: Adapter<ClaimedStepDeployment['observation']>;
   receipts?: Adapter<ClaimedReceiptVerification>;
@@ -63,19 +66,31 @@ export async function readManagedTelegramConfig(file: URL | string, uid: number 
   } finally { await handle.close(); }
 }
 
-export async function loadManagedTelegramProduction(input: Readonly<{ configFile: URL | string; adapters: TelegramProductionAdapters;
-  uid?: number | undefined }>): Promise<TelegramProductionDeployment> {
-  const config = await readManagedTelegramConfig(input.configFile, 'uid' in input ? input.uid : process.getuid?.());
-  const missing = telegramProductionManagedPorts.find(name => typeof input.adapters[name] !== 'function');
+function requirePorts<T extends object>(adapters: T, names: readonly (keyof T & string)[]) {
+  const missing = names.find(name => typeof adapters[name] !== 'function');
   if (missing) throw new Error(`telegram_production_port_required:${missing}`);
-  const ports = input.adapters as Required<TelegramProductionAdapters>;
+  return adapters as Required<T>;
+}
+
+type LoadInput<T> = Readonly<{ configFile: URL | string; adapters: T; uid?: number | undefined }>;
+
+export async function loadManagedTelegramControl(input: LoadInput<TelegramControlAdapters>): Promise<TelegramProductionDeployment> {
+  const config = await readManagedTelegramConfig(input.configFile, 'uid' in input ? input.uid : process.getuid?.());
+  const ports = requirePorts(input.adapters, telegramControlManagedPorts);
+  return { config, https: await ports.https(config), control: await ports.control(config) };
+}
+
+export async function loadManagedTelegramReasoning(input: LoadInput<TelegramReasoningAdapters>): Promise<TelegramReasoningDeployment> {
+  const config = await readManagedTelegramConfig(input.configFile, 'uid' in input ? input.uid : process.getuid?.());
+  // The reasoning process runs only from its commission.
+  if (!config.reasoning) throw new Error('telegram_production_config');
+  const ports = requirePorts(input.adapters, telegramReasoningManagedPorts);
   const claimedSteps: ClaimedStepDeployment = { observation: await ports.observation(config), receipts: await ports.receipts(config),
     plannerDispatch: await ports.plannerDispatch(config), criticDispatch: await ports.criticDispatch(config),
     attester: await ports.attester(config) };
-  const deployment: TelegramProductionDeployment = { config, https: await ports.https(config), control: await ports.control(config),
+  const deployment: TelegramReasoningDeployment = { config,
     reasoning: { ...await ports.reasoning(config), claimedPlanning: await ports.claimedPlanning(config), claimedSteps } };
-  // The validation path: the complete claimed bundle (F-01 attester CA included). The installation and the doctor
-  // repeat their own checks on what this returns.
+  // The validation path: the complete claimed bundle (F-01 attester CA included). The installation repeats it.
   requireTelegramClaimedBundle(deployment.reasoning);
   return deployment;
 }

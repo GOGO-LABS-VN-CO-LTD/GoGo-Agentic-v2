@@ -4,7 +4,7 @@ import type { CommandAuthority, GoalArtifactIntake } from '../persistence/comman
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { ClaimedPlanPorts } from '../persistence/telegram-planning-authority.ts';
 import type { CredentialVerifier } from '../persistence/policy.ts';
-import type { DenialAuthority, DeploymentPolicy } from '../persistence/postgres.ts';
+import type { ConnectionPool, DenialAuthority, DeploymentPolicy } from '../persistence/postgres.ts';
 import type { ClaimedStepDeployment } from '../reasoning/claimed-step.ts';
 import type { createProductionReasoning } from '../reasoning/root.ts';
 import type { ReasoningWorkerBrain } from './reasoning-worker-brain.ts';
@@ -33,6 +33,13 @@ export type ReasoningWorkerDeployment = {
     artifactAccess: Omit<ReasoningConfig['artifactAccess'], 'policy'>;
     effectGrant: IngressPolicy['grant'];
   };
+  // I6d 5b-1 (tgp1b-i6d5b-shape.md §2, F-03): set only by an installation that read and validated the DSN from its own
+  // protected custody (the Telegram reasoning preload). Present, the entry opens its pool from exactly this value and
+  // never from its environment.
+  database?: Readonly<{ dsn: string }>;
+  // I6d 5b-1 (shape §3 step 3): the installation's readiness on the opened pool, after the F-02 inventory pin check and
+  // before the worker resolves its runtime, connects to Temporal or polls. Any refusal keeps the worker down.
+  readiness?: (pool: ConnectionPool) => Promise<void>;
 };
 
 let binding: ReasoningWorkerDeployment | undefined;

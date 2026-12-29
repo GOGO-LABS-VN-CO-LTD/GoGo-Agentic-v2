@@ -819,7 +819,7 @@ const boxSealer = () => sealedBoxCritiqueObservationSealer(testSealedBoxCodec, c
 
 void test('#574 I6d supervisor service: the worker critic port gets status and IDs; only the attester opener reads the run', { timeout: 20_000 }, async t => {
   const { startCliSupervisor, fileCliJournal } = await import('../../deploy/g5/host/g5-cli-supervisor.ts');
-  const { telegramCriticDispatchAdapter, telegramProductionAdapters } = await import('../../src/entry/telegram-production-claimed-ports.ts')
+  const { telegramCriticDispatchAdapter, telegramReasoningAdapters } = await import('../../src/entry/telegram-production-claimed-ports.ts')
     .then(async ports => ({ ...ports, ...await import('../../src/entry/telegram-production-deployment.mts') }));
   const critic = criticTurn();
   const service = await supervisorService(t);
@@ -832,7 +832,7 @@ void test('#574 I6d supervisor service: the worker critic port gets status and I
     /claimed_cli_supervisor_sealer_required/u);
   const server = await startCliSupervisor({ ...base, sealers: [boxSealer()] });
   t.after(() => server.close());
-  assert.equal(telegramProductionAdapters.criticDispatch, telegramCriticDispatchAdapter);
+  assert.equal(telegramReasoningAdapters.criticDispatch, telegramCriticDispatchAdapter);
   const dispatch = await telegramCriticDispatchAdapter(service.config);
   const answer = await dispatch(critic, leaseId, 'Critique this plan', AbortSignal.timeout(10_000));
   assert.ok(answer.kind === 'observed' && answer.turnId === critic.turnId, JSON.stringify(answer));

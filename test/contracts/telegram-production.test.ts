@@ -23,16 +23,19 @@ import type { KeyCustodyProbe, TelegramProductionConfig, TelegramProductionDeplo
 import { readHostCredential } from '../../src/entry/g5-host-files.ts';
 import { heldKeyCustody, keyCustodyTestConfig } from '../fixtures/key-custody.ts';
 import { attesterOtherCa, attesterTestPin, caFingerprintOf, writeClaimedIpcPins } from '../fixtures/attester-pin.ts';
-import { loadManagedTelegramProduction, readManagedTelegramConfig, telegramProductionManagedPorts } from '../../src/entry/telegram-production-managed.ts';
-import type { TelegramProductionAdapters } from '../../src/entry/telegram-production-managed.ts';
-import { telegramProductionAdapters } from '../../src/entry/telegram-production-deployment.mts';
+import { loadManagedTelegramControl, loadManagedTelegramReasoning, readManagedTelegramConfig, telegramControlManagedPorts,
+  telegramReasoningManagedPorts } from '../../src/entry/telegram-production-managed.ts';
+import type { TelegramControlAdapters, TelegramReasoningAdapters } from '../../src/entry/telegram-production-managed.ts';
+import { telegramControlAdapters, telegramReasoningAdapters } from '../../src/entry/telegram-production-deployment.mts';
+import { reasoningCommission, writeReasoningCustody } from '../fixtures/telegram-reasoning-custody.ts';
 import { installTelegramProduction } from '../../src/entry/telegram-production-installation.ts';
 import { installTelegramReasoning } from '../../src/entry/telegram-reasoning-installation.ts';
 import { reasoningWorkerDeployment } from '../../src/entry/reasoning-worker-config.ts';
 import { fixtureDeployment } from '../integration/pg-fixture.ts';
 import { inventoryPinPath, writeBrainMaterial } from '../brain/reasoning-worker-brain-fixture.ts';
 import type { TelegramProductionDoctorHost } from '../../src/entry/telegram-production-doctor.ts';
-import { doctorTelegramProduction, hostKeyCustody, openTelegramProductionHost, parseTelegramProductionConfig } from '../../src/entry/telegram-production-doctor.ts';
+import { doctorTelegramProduction, hostKeyCustody, openTelegramProductionHost, parseTelegramProductionConfig, telegramReasoningReadiness }
+  from '../../src/entry/telegram-production-doctor.ts';
 import { telegramProductionDisabled } from '../../src/entry/telegram-production-lane.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
@@ -48,6 +51,9 @@ const environmentId = 'tg-production';
 // The default custody root exists, so the doctor's real-path checks run on it; the G5 root is elsewhere.
 const custody = realpathSync(mkdtempSync(join(tmpdir(), 'tg-production-custody-')));
 const g5Root = realpathSync(mkdtempSync(join(tmpdir(), 'tg-production-g5-')));
+// I6d 5b-1: the reasoning UID's own custody root (its claimed IPC pins, Brain client pins and secrets) and runtime root.
+const reasoningCustody = realpathSync(mkdtempSync(join(tmpdir(), 'tg-reasoning-custody-')));
+const reasoningRuntime = join(realpathSync(tmpdir()), 'tg-reasoning-runtime');
 const rolePolicy = { version: 1 as const, policyId: 'telegram-production-1', operations: OPERATION_REGISTRY } as RolePolicy;
 const bot = { botId: '1001', username: 'AgentManagerBot', tokenRef: '/gogo-agentic/telegram/bots/production/token' };
 const intake = { chatId: '-2001', ownerUserId: '4001', repository: 'GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox',
@@ -66,9 +72,16 @@ function configInput(root = custody, overrides: Record<string, unknown> = {}) {
     pollIntervalMs: 2000, relayIntervalMs: 2000,
     planning: { planner: { keyFile: join(root, 'planner', 'key'), capMicros: 300_000 }, privacyReviewId: 'privacy-review-1' },
     keyCustody: keyCustodyTestConfig,
-    claimedIpc: writeClaimedIpcPins(root),
+    ...reasoningCommission(reasoningCustody, reasoningRuntime),
     ...overrides,
   };
+}
+
+// I6d 5b-1: a config without the reasoning commission keeps the claimed IPC pins in the control root, as before 5b-1.
+function withoutReasoning(input: Record<string, unknown>, root = custody) {
+  const bare: Record<string, unknown> = { ...input, claimedIpc: writeClaimedIpcPins(root) };
+  delete bare.reasoning;
+  return bare;
 }
 
 type Facts = { appOnly?: boolean; login?: string; database?: string; dbDigest?: string; route?: boolean; botBound?: boolean;
@@ -178,18 +191,21 @@ void test('#574 TGP-P1 production config shares no G5 pilot login, namespace or 
   }
 });
 
-// The installed deployment the doctor checks beside the host: worker identity, planning ports and real Brain ports.
+// The installed control deployment the doctor checks beside the host: worker identity and planning ports.
 const port = () => Promise.reject(new Error('fixture'));
-// I6d slice 5: `reasoning.brain` is the reasoning process's G8 binding (verified by that process at startup).
-const installed = (brain: unknown = { broker: {}, ingress: {}, routes: {} }) => ({
-  control: { workerCredential: 'control', verifyWorker: () => Promise.resolve({ channel: 'worker', externalId: 'control', sessionId: 'control' }),
+const workerSession = () => Promise.resolve({ channel: 'worker', externalId: 'control', sessionId: 'control' });
+const installed = () => ({
+  control: { workerCredential: 'control', verifyWorker: workerSession,
     grant: port, notifyWorkflow: port, commands: { resolvePlanDigests: port, resolveDecision: port, resolveReplan: port },
     goalArtifacts: emptyGoalIntake },
-  // I6d slice 1: the complete claimed bundle (test doubles; the port values are later slices).
-  reasoning: { brain, claimedPlanning: { binding: port, open: port }, claimedSteps: { observation: { keyId: 'claimed-observation-v1',
+}) as unknown as Pick<TelegramProductionDeployment, 'control'>;
+// I6d 5b-1: the reasoning process's own deployment: its G8 binding and the complete claimed bundle (test doubles; the
+// port values are later slices). Only the reasoning loader and installation see it.
+const reasoningPorts = (brain: unknown = { broker: {}, ingress: {}, routes: {} }) => ({ brain, verifyWorker: workerSession,
+  journal: { head: () => Promise.resolve({ ...genesis }) },
+  claimedPlanning: { binding: port, open: port }, claimedSteps: { observation: { keyId: 'claimed-observation-v1',
     encryption: { seal: port } }, receipts: { verify: port }, plannerDispatch: port, criticDispatch: port,
-  attester: attesterTestPin } },
-}) as unknown as Pick<TelegramProductionDeployment, 'control' | 'reasoning'>;
+  attester: attesterTestPin } });
 
 // I6d slice 1 F-03 (Astra ruling 3): before polling, every provisioned grant reference is read back from the
 // authoritative caller-grant function as the Owner uses it. The manifest stays valid; only the grant changes.
@@ -272,67 +288,115 @@ void test('#574 F-04 managed config refuses growth beyond 1 MiB after stat', asy
   await assert.rejects(readManagedTelegramConfig(file), { message: 'telegram_production_installation_untrusted' });
 });
 
-// I6d slice 1 F-04: the managed loader reads the commissioned config beside the release module, refuses a file it
-// cannot trust, composes the deployment from the commissioned adapters, refuses the first missing port and validates
-// the claimed bundle. The release registers no adapter yet (slices 2-5), so its default stops at the first port.
-void test('#574 I6d managed loader loads, validates and refuses missing ports before the entry runs', async t => {
+// I6d slice 1 F-04: the managed loaders read the commissioned config beside the release module, refuse a file they
+// cannot trust, compose the deployment from the commissioned adapters, refuse the first missing port and validate the
+// claimed bundle. I6d 5b-1: one loader per process, each needing only its own ports. The release registers neither the
+// control factories nor the reasoning `claimedPlanning`/`observation`/`reasoning` factories (5b-2), so each process's
+// default stops at its first missing port: activation stays closed.
+void test('#574 I6d managed loaders load, validate and refuse missing ports before the entry runs', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tg-production-managed-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, 'telegram-production.config.json');
   const uid = process.getuid?.();
   const ready = installed();
-  const steps = (ready.reasoning as unknown as { claimedSteps: Record<string, unknown> }).claimedSteps;
-  const adapters = { https: () => () => Promise.reject(new Error('no Bot API')), control: () => ready.control,
-    reasoning: () => ready.reasoning, claimedPlanning: () => ready.reasoning.claimedPlanning,
-    observation: () => steps.observation, receipts: () => steps.receipts, plannerDispatch: () => steps.plannerDispatch,
-    criticDispatch: () => steps.criticDispatch, attester: () => steps.attester } as unknown as TelegramProductionAdapters;
-  const load = (change: Partial<Record<keyof TelegramProductionAdapters, unknown>> = {}) =>
-    loadManagedTelegramProduction({ configFile: file, adapters: { ...adapters, ...change } as TelegramProductionAdapters, uid });
-  await assert.rejects(load(), { message: 'telegram_production_config_required' });
-  await writeFile(file, '{', { mode: 0o600 });
-  await assert.rejects(load(), { message: 'telegram_production_config' });
-  await writeFile(file, JSON.stringify({ ...configInput(), extra: true }));
-  await assert.rejects(load(), { message: 'telegram_production_config' });
-  await writeFile(file, JSON.stringify(configInput(custody, { gateFile: join(g5Root, 'gate') })));
-  await assert.rejects(load(), { message: 'telegram_production_isolation' });
-  await writeFile(file, JSON.stringify(configInput()));
-  // Someone else can write it, it is a link, or it belongs to another UID: untrusted.
-  await chmod(file, 0o620);
-  await assert.rejects(load(), { message: 'telegram_production_installation_untrusted' });
-  await chmod(file, 0o600);
+  const reasoning = reasoningPorts();
+  const steps = reasoning.claimedSteps as unknown as Record<string, unknown>;
+  // Every adapter call is recorded: a missing port refuses before any adapter (and so any custody read) runs.
+  const called: string[] = [];
+  const spy = <T>(name: string, value: () => T) => () => { called.push(name); return value(); };
+  const control = { https: spy('https', () => () => Promise.reject(new Error('no Bot API'))), control: spy('control', () => ready.control) };
+  const adapters = { reasoning: spy('reasoning', () => reasoning), claimedPlanning: spy('claimedPlanning', () => reasoning.claimedPlanning),
+    observation: spy('observation', () => steps.observation), receipts: spy('receipts', () => steps.receipts),
+    plannerDispatch: spy('plannerDispatch', () => steps.plannerDispatch), criticDispatch: spy('criticDispatch', () => steps.criticDispatch),
+    attester: spy('attester', () => steps.attester) } as unknown as TelegramReasoningAdapters;
+  const load = (change: Partial<Record<keyof TelegramReasoningAdapters, unknown>> = {}) =>
+    loadManagedTelegramReasoning({ configFile: file, adapters: { ...adapters, ...change } as TelegramReasoningAdapters, uid });
+  const loadControl = (change: Partial<Record<keyof TelegramControlAdapters, unknown>> = {}) =>
+    loadManagedTelegramControl({ configFile: file, adapters: { ...control, ...change } as TelegramControlAdapters, uid });
+  for (const loader of [load, loadControl]) {
+    await rm(file, { force: true });
+    await assert.rejects(loader(), { message: 'telegram_production_config_required' });
+    await writeFile(file, '{', { mode: 0o600 });
+    await assert.rejects(loader(), { message: 'telegram_production_config' });
+    await writeFile(file, JSON.stringify({ ...configInput(), extra: true }));
+    await assert.rejects(loader(), { message: 'telegram_production_config' });
+    await writeFile(file, JSON.stringify(configInput(custody, { gateFile: join(g5Root, 'gate') })));
+    await assert.rejects(loader(), { message: 'telegram_production_isolation' });
+    await writeFile(file, JSON.stringify(configInput()));
+    // Someone else can write it, it is a link, or it belongs to another UID: untrusted.
+    await chmod(file, 0o620);
+    await assert.rejects(loader(), { message: 'telegram_production_installation_untrusted' });
+    await chmod(file, 0o600);
+  }
   await symlink(file, join(root, 'link.json'));
-  await assert.rejects(loadManagedTelegramProduction({ configFile: join(root, 'link.json'), adapters, uid }),
+  await assert.rejects(loadManagedTelegramReasoning({ configFile: join(root, 'link.json'), adapters, uid }),
     { message: 'telegram_production_installation_untrusted' });
   if (uid !== 0) {
-    await assert.rejects(loadManagedTelegramProduction({ configFile: file, adapters, uid: (uid ?? 0) + 1 }),
+    await assert.rejects(loadManagedTelegramReasoning({ configFile: file, adapters, uid: (uid ?? 0) + 1 }),
       { message: 'telegram_production_installation_untrusted' });
   }
-  // Each missing port refuses by name; the release default registers none, so it refuses at the first.
-  assert.deepEqual(telegramProductionManagedPorts, ['https', 'control', 'reasoning', 'claimedPlanning', 'observation',
-    'receipts', 'plannerDispatch', 'criticDispatch', 'attester']);
-  for (const port of telegramProductionManagedPorts) {
-    await assert.rejects(load({ [port]: undefined }), { message: 'telegram_production_port_required:' + port });
+  // Each process's ports, and nothing of the other's.
+  assert.deepEqual(telegramControlManagedPorts, ['https', 'control']);
+  assert.deepEqual(telegramReasoningManagedPorts, ['plannerDispatch', 'receipts', 'criticDispatch', 'attester', 'claimedPlanning',
+    'observation', 'reasoning']);
+  called.length = 0;
+  for (const name of telegramReasoningManagedPorts) {
+    await assert.rejects(load({ [name]: undefined }), { message: 'telegram_production_port_required:' + name });
   }
-  await assert.rejects(loadManagedTelegramProduction({ configFile: file, adapters: telegramProductionAdapters, uid }),
+  for (const name of telegramControlManagedPorts) {
+    await assert.rejects(loadControl({ [name]: undefined }), { message: 'telegram_production_port_required:' + name });
+  }
+  assert.deepEqual(called, []);
+  // The reasoning process runs only from its commission.
+  await writeFile(file, JSON.stringify(withoutReasoning(configInput())));
+  await assert.rejects(load(), { message: 'telegram_production_config' });
+  await writeFile(file, JSON.stringify(configInput()));
+  // The shipped release: the control process stops at its Bot API transport, the reasoning process at the claimed
+  // planning factory.
+  await assert.rejects(loadManagedTelegramControl({ configFile: file, adapters: telegramControlAdapters, uid }),
     { message: 'telegram_production_port_required:https' });
-  // The installation surfaces the loader's code (no path or text) instead of a bare "unavailable".
-  await assert.rejects(installTelegramProduction(() => loadManagedTelegramProduction({ configFile: file, adapters: telegramProductionAdapters, uid })),
+  await assert.rejects(loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters, uid }),
+    { message: 'telegram_production_port_required:claimedPlanning' });
+  // The installations surface the loader's code (no path or text) instead of a bare "unavailable".
+  await assert.rejects(installTelegramProduction(() => loadManagedTelegramControl({ configFile: file, adapters: telegramControlAdapters, uid })),
     { message: 'telegram_production_port_required:https' });
-  // A partial claimed bundle from the reasoning adapter refuses at validation.
+  await assert.rejects(installTelegramReasoning(() => loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters, uid })),
+    { message: 'telegram_production_port_required:claimedPlanning' });
+  // A partial claimed bundle from the reasoning adapters refuses at validation.
   await assert.rejects(load({ attester: () => ({ ...attesterTestPin, ca: undefined }) }), { message: 'telegram_production_claimed_bundle' });
   await assert.rejects(load({ observation: () => ({ keyId: '', encryption: { seal: port } }) }), { message: 'telegram_production_claimed_bundle' });
+  // Transferred from the control doctor: the worker's four claimed IPC client pins are proven from the reasoning custody
+  // by the release's own adapters: a fingerprint of another CA, the CA in place of the leaf or a group-readable key refuses.
+  const ipc = writeClaimedIpcPins(reasoningCustody);
+  const real = { plannerDispatch: telegramReasoningAdapters.plannerDispatch, receipts: telegramReasoningAdapters.receipts,
+    criticDispatch: telegramReasoningAdapters.criticDispatch, attester: telegramReasoningAdapters.attester };
+  for (const [label, claimedIpc] of [
+    ['planner other CA', { ...ipc, planner: { ...ipc.planner, caFingerprint: caFingerprintOf(attesterOtherCa) } }],
+    ['verifier CA as leaf', { ...ipc, verifier: { ...ipc.verifier, certFile: ipc.verifier.caFile } }],
+    ['supervisor other CA', { ...ipc, supervisor: { ...ipc.supervisor, caFingerprint: caFingerprintOf(attesterOtherCa) } }],
+    ['attester other CA', { ...ipc, attester: { ...ipc.attester, caFingerprint: caFingerprintOf(attesterOtherCa) } }]] as const) {
+    await writeFile(file, JSON.stringify({ ...configInput(), claimedIpc }));
+    await assert.rejects(load(real), { message: 'telegram_production_claimed_ipc' }, label);
+  }
+  await writeFile(file, JSON.stringify(configInput()));
+  chmodSync(ipc.verifier.keyFile, 0o640);
+  try {
+    await assert.rejects(load(real), { message: 'telegram_production_claimed_ipc' });
+  } finally { writeClaimedIpcPins(reasoningCustody); }
   const deployment = await load();
   assert.deepEqual(deployment.config, parseTelegramProductionConfig(configInput()));
-  assert.equal(deployment.control, ready.control);
+  assert.deepEqual(Object.keys(deployment).sort(), ['config', 'reasoning']);
   // The reasoning deployment is composed: each claimed member is exactly what its own adapter returned.
-  assert.equal(deployment.reasoning.claimedPlanning, ready.reasoning.claimedPlanning);
+  assert.equal(deployment.reasoning.claimedPlanning, reasoning.claimedPlanning);
   assert.deepEqual(Object.keys(deployment.reasoning.claimedSteps ?? {}).sort(), Object.keys(steps).sort());
   for (const [name, value] of Object.entries(steps)) {
     assert.equal((deployment.reasoning.claimedSteps as unknown as Record<string, unknown>)[name], value, name);
   }
-  // I6d slice 5: no Brain port is composed into this process; the reasoning member carries its G8 binding.
-  assert.equal('brain' in deployment, false);
-  assert.equal(deployment.reasoning.brain, ready.reasoning.brain);
+  assert.equal(deployment.reasoning.brain, reasoning.brain);
+  // The control deployment carries no reasoning member and no Brain port.
+  const controlDeployment = await loadControl();
+  assert.deepEqual(Object.keys(controlDeployment).sort(), ['config', 'control', 'https']);
+  assert.equal(controlDeployment.control, ready.control);
 });
 
 // I6d slice 1: the real probe on real files: metadata of a present key, nothing for a missing one, 'denied' for a key
@@ -382,7 +446,7 @@ void test('#574 I6d host key custody probe reads metadata and access only', asyn
 // I6d slice 2 review F-02: the adapter and verifier pins name distinct peers and distinct sockets; each collision alone is
 // refused by the config (and so by the doctor before polling).
 void test('#574 I6d config refuses a shared planner/verifier/supervisor/attester peer URI, and separately a shared socket', () => {
-  const ipc = writeClaimedIpcPins(custody);
+  const ipc = writeClaimedIpcPins(reasoningCustody);
   const issues = (claimedIpc: unknown) => {
     const parsed = TelegramProductionConfigSchema.safeParse({ ...configInput(), claimedIpc });
     return parsed.success ? [] : parsed.error.issues.map(issue => issue.message);
@@ -406,42 +470,23 @@ void test('#574 I6d config refuses a shared planner/verifier/supervisor/attester
     peerUri: ipc.planner.peerUri } } }), { message: 'telegram_production_config' });
 });
 
-void test('#574 I6d doctor refuses a partial claimed bundle and a private key the worker could read', async () => {
+// I6d 5b-1: the claimed bundle, the claimed IPC pins and the Brain binding are the reasoning process's (verified there,
+// see the managed loader and reasoning readiness tests); this doctor requires their public commission and never reads
+// them. The private keys stay out of this worker's reach as before.
+void test('#574 I6d doctor requires the public reasoning commission and refuses a private key the worker could read', async () => {
   const ready = await doctorTelegramProduction(fakeHost(configInput()), installed());
   assert.equal(ready.status, 'ready');
-  const full = installed();
-  const steps = (full.reasoning as unknown as { claimedSteps: Record<string, unknown> }).claimedSteps;
-  for (const reasoning of [{}, { claimedSteps: steps }, { claimedPlanning: { binding: port, open: port } },
-    { claimedPlanning: { binding: port, open: port }, claimedSteps: { ...steps, receipts: {} } },
-    // F-01: the attester CA or its fingerprint missing, a fingerprint of another CA, or a leaf in place of the CA.
-    ...[{ ca: undefined }, { caFingerprint: undefined }, { caFingerprint: caFingerprintOf(attesterOtherCa) },
-      { ca: attesterOtherCa }, { ca: attesterTestPin.cert, caFingerprint: caFingerprintOf(attesterTestPin.cert) }]
-      .map(change => ({ claimedPlanning: { binding: port, open: port }, claimedSteps: { ...steps, attester: { ...attesterTestPin, ...change } } }))]) {
-    await assert.rejects(doctorTelegramProduction(fakeHost(configInput()), { ...full, reasoning } as never),
-      { message: 'telegram_production_claimed_bundle' });
-  }
-  // I6d slice 2: the worker's IPC pins for the planner adapter and the receipt verifier must hold before polling: a
-  // missing section, a fingerprint of another CA, the CA in place of the worker's leaf, or a key file another user may read.
-  const ipc = writeClaimedIpcPins(custody);
-  for (const [label, claimedIpc] of [['missing', undefined],
-    ['other CA', { ...ipc, planner: { ...ipc.planner, caFingerprint: caFingerprintOf(attesterOtherCa) } }],
-    ['CA as leaf', { ...ipc, verifier: { ...ipc.verifier, certFile: ipc.verifier.caFile } }],
-    // Slice 3: the supervisor's pin is proven the same way.
-    ['supervisor other CA', { ...ipc, supervisor: { ...ipc.supervisor, caFingerprint: caFingerprintOf(attesterOtherCa) } }],
-    // Slice 4: and the critique attester's pin.
-    ['attester other CA', { ...ipc, attester: { ...ipc.attester, caFingerprint: caFingerprintOf(attesterOtherCa) } }]] as const) {
-    const input = { ...configInput(), claimedIpc } as Record<string, unknown>;
-    if (claimedIpc === undefined) delete input.claimedIpc;
-    await assert.rejects(doctorTelegramProduction(fakeHost(input), installed()), (error: unknown) => error instanceof Error
-      && error.message === 'telegram_production_claimed_ipc', label);
-  }
-  // (configInput() rewrites the pin files, so the config is built before the key is opened up.)
-  const groupReadable = fakeHost(configInput());
-  chmodSync(ipc.verifier.keyFile, 0o640);
+  const noIpc = configInput() as Record<string, unknown>;
+  delete noIpc.claimedIpc;
+  await assert.rejects(doctorTelegramProduction(fakeHost(noIpc), installed()), { message: 'telegram_production_claimed_ipc' });
+  await assert.rejects(doctorTelegramProduction(fakeHost(withoutReasoning(configInput())), installed()),
+    { message: 'telegram_production_brain_unbound' });
+  // The reasoning custody is not this process's: with every reasoning file unreadable the doctor is still ready.
+  const host = fakeHost(configInput());
+  await chmod(reasoningCustody, 0o000);
   try {
-    await assert.rejects(doctorTelegramProduction(groupReadable, installed()), (error: unknown) => error instanceof Error
-      && error.message === 'telegram_production_claimed_ipc');
-  } finally { writeClaimedIpcPins(custody); }
+    assert.equal((await doctorTelegramProduction(host, installed())).status, 'ready');
+  } finally { await chmod(reasoningCustody, 0o700); }
   const { githubApp, issuer } = keyCustodyTestConfig;
   const probes: [string, KeyCustodyProbe][] = [
     ['root worker', heldKeyCustody({ uid: 0 })],
@@ -542,10 +587,10 @@ void test('#574 TGP-P1 doctor refuses without Owner membership, planning authori
   const human = { ...worker, control: { ...worker.control,
     verifyWorker: () => Promise.resolve({ channel: 'cli', externalId: 'control', sessionId: 'control' }) } } as typeof worker;
   await assert.rejects(doctorTelegramProduction(fakeHost(configInput()), human), { message: 'telegram_production_worker_identity' });
-  // No closed-port fallback (OD-5/C1, 2026-11-23): without the reasoning process's G8 binding the service does not start.
-  for (const brain of [null, 0, 'binding']) {
-    await assert.rejects(doctorTelegramProduction(fakeHost(configInput()), installed(brain)), { message: 'telegram_production_brain_unbound' });
-  }
+  // No closed-port fallback (OD-5/C1, 2026-11-23): without the reasoning process's commissioned G8 binding the service
+  // does not start.
+  await assert.rejects(doctorTelegramProduction(fakeHost(withoutReasoning(configInput())), installed()),
+    { message: 'telegram_production_brain_unbound' });
 });
 
 void test('#574 TGP-P1b doctor refuses without planning providers, without a privacy/DPA review or with a key outside custody', async () => {
@@ -704,35 +749,38 @@ void test('#574 TGP-P1 provisioned grants are read live: a Goal provisioned late
   assert.equal(await status('goal-2'), undefined);
 });
 
-void test('#574 TGP-P1 workers refuse another environment and a missing planning port', async () => {
+void test('#574 TGP-P1 workers refuse without a reasoning commission and with a missing planning port', async () => {
   const host = fakeHost(configInput());
   const notify = () => Promise.resolve();
   const port = () => Promise.reject(new Error('fixture'));
-  const deployment = (environment: string, notifyWorkflow: unknown = notify) => ({
+  const deployment = (notifyWorkflow: unknown = notify) => ({
     config: {}, https: () => assert.fail('no Bot API'),
     control: { workerCredential: 'control', verifyWorker: port, grant: port, notifyWorkflow,
       commands: { resolvePlanDigests: port, resolveDecision: port, resolveReplan: port }, goalArtifacts: emptyGoalIntake },
-    reasoning: { policy: { environmentId: environment, rolePolicy }, scope: gogo },
   }) as unknown as TelegramProductionDeployment;
   const connection = {} as never;
-  await assert.rejects(createTelegramProductionWorkers(host, deployment('g5-pilot'), connection), { message: 'telegram_production_isolation' });
-  await assert.rejects(createTelegramProductionWorkers(host, deployment(environmentId, null), connection),
+  // I6d 5b-1: without the reasoning commission there is no isolated reasoning process to pair with.
+  await assert.rejects(createTelegramProductionWorkers(fakeHost(withoutReasoning(configInput())), deployment(), connection),
+    { message: 'telegram_production_isolation' });
+  await assert.rejects(createTelegramProductionWorkers(host, deployment(null), connection),
     { message: 'telegram_production_port_required:notifyWorkflow' });
 });
 
-// I6d slice 5 (tgp1b-i6d-design.md row 5): the profile's reasoning process installs the same commissioned deployment and
-// configures the standalone reasoning worker with exactly its `reasoning` member, bound to the commissioned environment,
-// Product, role policy, Temporal address, namespace and reasoning build ID. Anything else configures nothing.
-void test('#574 I6d the reasoning preload configures the worker with the commissioned reasoning deployment only', async () => {
-  const config = configInput();
+// I6d slice 5 (tgp1b-i6d-design.md row 5), 5b-1: the profile's reasoning process installs `{ config, reasoning }` from its
+// own loader and configures the standalone reasoning worker with that `reasoning` member, bound to the commissioned
+// environment, Product, role policy, Temporal address, namespace and reasoning build ID, and to its own custody: the
+// worker credential, Brain client pins and DSN come from the reasoning custody files. Anything else configures nothing.
+void test('#574 I6d the reasoning preload configures the worker from its own deployment and custody only', async () => {
+  const commission = writeReasoningCustody(reasoningCommission(reasoningCustody, reasoningRuntime), environmentId, configInput().database);
+  const config = { ...configInput(), ...commission };
   const { address, namespace, reasoningBuildId } = config.temporal;
-  const dsn = (login = config.database.login, host = '127.0.0.1', name = config.database.name) =>
-    `postgresql://${login}:secret@${host}:5432/${name}`;
-  const env = { V2_TEMPORAL_ADDRESS: address, V2_TEMPORAL_NAMESPACE: namespace, V2_REASONING_BUILD_ID: reasoningBuildId,
-    V2_REASONING_APP_DB: dsn() };
-  const base = installed().reasoning as unknown as Record<string, unknown>;
-  const reasoning = (overrides: Record<string, unknown> = {}) => ({ ...base, policy: { environmentId, rolePolicy }, scope: gogo, ...overrides });
-  const deployment = (value: unknown = reasoning()) => ({ config, https: port, control: installed().control, reasoning: value });
+  const env = { V2_TEMPORAL_ADDRESS: address, V2_TEMPORAL_NAMESPACE: namespace, V2_REASONING_BUILD_ID: reasoningBuildId };
+  const base = reasoningPorts() as unknown as Record<string, unknown>;
+  const reasoning = (overrides: Record<string, unknown> = {}) => ({ ...base, workerCredential: 'adapter-credential',
+    policy: { environmentId, rolePolicy }, scope: gogo, ...overrides });
+  // No Bot API transport and no control worker: the reasoning process never needs them.
+  const deployment = (value: unknown = reasoning()) => ({ config, reasoning: value });
+  const bare = withoutReasoning(config);
   const cases: [unknown, Record<string, string>, string][] = [
     [deployment(reasoning({ policy: { environmentId: 'g5-pilot', rolePolicy } })), env, 'telegram_production_isolation'],
     [deployment(reasoning({ scope: { ...gogo, productId: 'other-product' } })), env, 'telegram_production_isolation'],
@@ -740,16 +788,15 @@ void test('#574 I6d the reasoning preload configures the worker with the commiss
     [deployment(reasoning({ claimedSteps: undefined })), env, 'telegram_production_claimed_bundle'],
     [deployment(null), env, 'telegram_production_installation_unavailable'],
     [{ ...deployment(), config: { ...config, temporal: undefined } }, env, 'telegram_production_config'],
+    [{ ...deployment(), config: bare }, env, 'telegram_production_config'],
     [deployment(), { ...env, V2_TEMPORAL_NAMESPACE: 'gogo-g5-pilot' }, 'telegram_reasoning_temporal_binding'],
     [deployment(), { ...env, V2_REASONING_BUILD_ID: 'reasoning-0' }, 'telegram_reasoning_temporal_binding'],
     [deployment(), { ...env, V2_TEMPORAL_ADDRESS: '127.0.0.1:7234' }, 'telegram_reasoning_temporal_binding'],
     [deployment(), { V2_TEMPORAL_ADDRESS: address, V2_TEMPORAL_NAMESPACE: namespace }, 'telegram_reasoning_temporal_binding'],
-    // Review F-03: the commissioned database login on loopback only, with a password.
-    [deployment(), { ...env, V2_REASONING_APP_DB: dsn('g5_exec_app') }, 'telegram_reasoning_database_binding'],
-    [deployment(), { ...env, V2_REASONING_APP_DB: dsn(undefined, undefined, 'gogo_g5') }, 'telegram_reasoning_database_binding'],
-    [deployment(), { ...env, V2_REASONING_APP_DB: dsn(undefined, 'db.example.com') }, 'telegram_reasoning_database_binding'],
-    [deployment(), { ...env, V2_REASONING_APP_DB: dsn().replace(':secret@', '@') }, 'telegram_reasoning_database_binding'],
-    [deployment(), { ...env, V2_REASONING_APP_DB: undefined as unknown as string }, 'telegram_reasoning_database_binding'],
+    // Review F-03, moved by 5b-1: no DSN in the service environment, even the commissioned one; the pool's DSN is the
+    // custody file's (its login and database rules: telegram-reasoning-deployment.test.ts).
+    [deployment(), { ...env, V2_REASONING_APP_DB: `postgresql://${config.database.login}:secret@127.0.0.1:5432/${config.database.name}` },
+      'telegram_reasoning_database_binding'],
   ];
   for (const [value, environment, code] of cases) {
     await assert.rejects(installTelegramReasoning(() => value as never, environment), { message: code }, code);
@@ -757,10 +804,50 @@ void test('#574 I6d the reasoning preload configures the worker with the commiss
   await assert.rejects(installTelegramReasoning(() => { throw new Error('secret detail'); }, env),
     { message: 'telegram_production_installation_unavailable' });
   assert.throws(() => reasoningWorkerDeployment(), { message: 'reasoning_worker_config_required:deployment' });
-  const commissioned = deployment();
+  const commissioned = deployment() as { config: unknown; reasoning: Record<string, unknown> };
   const configured = await installTelegramReasoning(() => commissioned as never, env);
-  assert.equal(configured, commissioned.reasoning);
-  assert.equal(reasoningWorkerDeployment(), commissioned.reasoning);
+  assert.equal(reasoningWorkerDeployment(), configured);
+  // The adapter's ports pass through unchanged; the secrets are the custody's, never the adapter's.
+  assert.equal(configured.claimedSteps, commissioned.reasoning.claimedSteps);
+  assert.equal(configured.claimedPlanning, commissioned.reasoning.claimedPlanning);
+  assert.equal(configured.workerCredential, 'reasoning-worker-credential');
+  assert.equal(configured.database?.dsn, `postgresql://${config.database.login}:secret@127.0.0.1:1/${config.database.name}`);
+  assert.equal(configured.brain.broker?.brokerUri, commission.reasoning.brain.broker.peerUri);
+  assert.equal(configured.brain.ingress?.ingressUri, commission.reasoning.brain.ingress.peerUri);
+  assert.equal(typeof configured.readiness, 'function');
+  assert.notEqual(configured.journal, commissioned.reasoning.journal);
+});
+
+// I6d 5b-1 (tgp1b-i6d5b-shape.md §3 step 3): the worker-only doctor checks, transferred to the reasoning process for the
+// identity it actually resolves: the private keys out of its reach, `worker:service` as the commissioned reasoning
+// worker, its membership and the Owner-signed manifest naming it. The control doctor keeps requiring the manifest to
+// name the commissioned reasoning worker.
+void test('#574 I6d reasoning readiness proves the commissioned worker, its membership and the manifest naming it', async () => {
+  type Change = { facts?: Parameters<typeof fakeHost>[1]; config?: Record<string, unknown>; verifyWorker?: unknown };
+  const ready = (change: Change = {}) => {
+    const host = fakeHost(configInput(custody, change.config), change.facts);
+    return telegramReasoningReadiness(host.config, { journal: host.journal, verifyWorker: (change.verifyWorker ?? workerSession) as never,
+      workerCredential: 'control' }, change.facts?.keyCustody ?? heldKeyCustody())(host.pool);
+  };
+  await ready();
+  const section = configInput().reasoning;
+  const otherWorker = { config: { reasoning: { ...section, worker: { ...section.worker, actorId: 'other-worker', principalId: 'other-worker' } } } };
+  const cases: [string, Change, string][] = [
+    ['another commissioned worker', otherWorker, 'telegram_production_worker_identity'],
+    ['not a worker session', { verifyWorker: () => Promise.resolve({ channel: 'cli', externalId: 'control', sessionId: 'control' }) },
+      'telegram_production_worker_identity'],
+    ['no dispatch privilege', { facts: { workerPrivileges: ['command', 'read', 'export'] } }, 'telegram_production_worker_membership'],
+    ['no reason purpose', { facts: { workerPurposes: ['command', 'planning', 'verify'] } }, 'telegram_production_worker_membership'],
+    ['manifest names another worker', { facts: { manifest: config => manifestFor(config, claims => {
+      claims.worker = { actorId: 'other-worker', principalId: 'other-worker' }; }) } }, 'telegram_production_planning_manifest'],
+    ['no route Owner', { facts: { owner: false } }, 'telegram_production_owner'],
+    ['issuer key readable', { facts: { keyCustody: heldKeyCustody({ readable: file => file === keyCustodyTestConfig.issuer.file }) } },
+      'telegram_production_key_custody'],
+  ];
+  for (const [label, change, code] of cases) await assert.rejects(ready(change), { message: code }, label);
+  // The control doctor: a manifest naming its own worker but not the commissioned reasoning worker is refused.
+  await assert.rejects(doctorTelegramProduction(fakeHost(configInput(custody, otherWorker.config)), installed()),
+    { message: 'telegram_production_planning_manifest' });
 });
 
 // I6d slice 5: the Telegram reasoning process is the standalone reasoning entry under the reasoning preload's
@@ -782,7 +869,10 @@ void test('#574 I6d the Telegram reasoning process refuses a missing or drifted 
     await writeFile(drifted, JSON.stringify({ ...pin, key_id: 'f'.repeat(64) }), { mode: 0o600 });
     const fixture = join(directory, 'fixture.json');
     await writeFile(fixture, JSON.stringify({ directory, brainDirectory: brain, key: 'ab'.repeat(32), grants: {}, cases: {} }), { mode: 0o600 });
-    const config = configInput();
+    // I6d 5b-1: the reasoning custody (worker credential, Brain client pins, DSN on a closed loopback port) is written
+    // for real; the child reads it under this UID like the installed service.
+    const config = { ...configInput(), ...writeReasoningCustody(reasoningCommission(reasoningCustody, reasoningRuntime),
+      fixtureDeployment.environmentId, configInput().database) };
     const configFile = join(directory, 'config.json');
     await writeFile(configFile, JSON.stringify(config), { mode: 0o600 });
     const url = (path: string) => new URL(path, import.meta.url).href;
@@ -811,15 +901,14 @@ const reasoning = { ...integrationDeployment(), claimedPlanning: { binding: () =
 const base = JSON.parse(readFileSync(process.env.TG_REASONING_CONFIG, 'utf8'));
 const config = { ...base, environmentId: reasoning.policy.environmentId, scope: reasoning.scope, rolePolicy: reasoning.policy.rolePolicy,
   pins: { ...base.pins, policyDigest: rolePolicyDigest(reasoning.policy.rolePolicy) } };
-await installTelegramReasoning(() => ({ config, https: fn, control: {}, reasoning }));
+await installTelegramReasoning(() => ({ config, reasoning }));
 `);
     const entry = fileURLToPath(new URL('../../src/entry/reasoning-worker.ts', import.meta.url));
     const { address, namespace, reasoningBuildId } = config.temporal;
     const start = (pinFile: string, overrides: Record<string, string> = {}) => new Promise<{ code: number | null; stderr: string }>(done => {
       const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: process.env.HOME, FIXTURE_PROVISION_DB: 'postgresql://localhost:1/startup',
         WORKER_ENTRY_CONFIG: fixture, V2_REASONING_IDENTITY: 'tg-reasoning-startup', TG_REASONING_CONFIG: configFile, TG_REASONING_PIN: pinFile,
-        V2_TEMPORAL_ADDRESS: address, V2_TEMPORAL_NAMESPACE: namespace, V2_REASONING_BUILD_ID: reasoningBuildId,
-        V2_REASONING_APP_DB: `postgresql://${config.database.login}:secret@127.0.0.1:1/${config.database.name}`, ...overrides };
+        V2_TEMPORAL_ADDRESS: address, V2_TEMPORAL_NAMESPACE: namespace, V2_REASONING_BUILD_ID: reasoningBuildId, ...overrides };
       execFile(process.execPath, ['--import', preload, entry], { env, timeout: 60_000 }, (error, _stdout, stderr) => {
         done({ code: error ? (typeof error.code === 'number' ? error.code : null) : 0, stderr });
       });
@@ -829,12 +918,13 @@ await installTelegramReasoning(() => ({ config, https: fn, control: {}, reasonin
       assert.equal(result.code, 1, result.stderr);
       assert.ok(result.stderr.includes('Error: ' + code), result.stderr);
     };
-    // Every Brain check passes, the inventory pin included; the entry reaches its commissioned database (nothing listens
-    // on port 1) and stops there, before any Temporal connection.
+    // Every Brain check passes, the inventory pin included; with no Bot API transport, control worker or DSN in its
+    // environment, the entry reaches the database its custody DSN names (nothing listens on port 1) and stops there,
+    // before any Temporal connection.
     const valid = await start(inventoryPinPath(brain));
     assert.equal(valid.code, 1, valid.stderr);
     assert.ok(valid.stderr.includes('ECONNREFUSED') && !/brain_|telegram_reasoning_|reasoning_worker_config_required/u.test(valid.stderr), valid.stderr);
-    // Review F-03: another login on the intended database refuses in the preload, before any pool.
+    // Review F-03, moved by 5b-1: a DSN in the service environment refuses in the preload, before any pool.
     const otherLogin = await start(inventoryPinPath(brain), { V2_REASONING_APP_DB: `postgresql://g5_exec_app:secret@127.0.0.1:1/${config.database.name}` });
     assert.equal(otherLogin.code, 1, otherLogin.stderr);
     assert.ok(otherLogin.stderr.includes('telegram_reasoning_database_binding') && !otherLogin.stderr.includes('ECONNREFUSED'), otherLogin.stderr);

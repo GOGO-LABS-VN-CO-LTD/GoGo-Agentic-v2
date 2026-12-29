@@ -5,11 +5,11 @@ import { id } from '../contracts/scope.ts';
 import { checkClaimedStepDeployment } from '../reasoning/claimed-step.ts';
 import { TelegramIntakeReadersSchema } from '../planning/telegram-intake-evidence.ts';
 import { configureTelegramProduction } from './telegram-production-config.ts';
-import type { TelegramProductionDeployment } from './telegram-production-config.ts';
+import type { TelegramProductionDeployment, TelegramReasoningDeployment } from './telegram-production-config.ts';
 
 // TGP-P1b (#574): the installation step of the production Telegram profile. The release preload loads the
 // operator-installed module beside this file (as goal-deployment does for the Goal CLI) and configures the entry
-// once. A module someone else can write, or one that returns no deployment, keeps the entry unconfigured.
+// once (I6d 5b-1: the control entry; the reasoning process installs through telegram-reasoning-installation.ts). A module someone else can write, or one that returns no deployment, keeps the entry unconfigured.
 export const telegramProductionInstallationCodes = ['telegram_production_installation_untrusted',
   'telegram_production_installation_unavailable', 'telegram_production_claimed_bundle', 'telegram_production_config_required',
   'telegram_production_config', 'telegram_production_isolation'] as const;
@@ -18,9 +18,8 @@ export type TelegramProductionLoad = () => TelegramProductionDeployment | Promis
 
 function deploymentShape(value: unknown): value is TelegramProductionDeployment {
   if (typeof value !== 'object' || value === null || !('config' in value)) return false;
-  const { https, control, reasoning } = value as Partial<Record<keyof TelegramProductionDeployment, unknown>>;
-  if (typeof https !== 'function' || typeof control !== 'object' || control === null
-    || typeof reasoning !== 'object' || reasoning === null) return false;
+  const { https, control } = value as Partial<Record<keyof TelegramProductionDeployment, unknown>>;
+  if (typeof https !== 'function' || typeof control !== 'object' || control === null) return false;
   // TGP-P1b: the intake key and the commissioned intake readers come with the deployment; none is a default.
   const { intakeKeyId, intakeReaders } = control as Partial<Record<keyof TelegramProductionDeployment['control'], unknown>>;
   return id.safeParse(intakeKeyId).success && TelegramIntakeReadersSchema.safeParse(intakeReaders).success;
@@ -60,19 +59,32 @@ export async function installTelegramProduction(load: TelegramProductionLoad) {
     throw new Error(telegramProductionLoaderRefusal(error) ?? 'telegram_production_installation_unavailable');
   }
   if (!deploymentShape(deployment)) throw new Error('telegram_production_installation_unavailable');
-  requireTelegramClaimedBundle(deployment.reasoning);
+  // I6d 5b-1: the claimed bundle belongs to the reasoning process, which requires it at its own installation.
   configureTelegramProduction(deployment);
 }
 
 // The installed module belongs to root or this service's UID and nobody else can write it.
-export async function installedTelegramProductionLoad(): Promise<TelegramProductionLoad> {
+async function installedModule(): Promise<Record<string, unknown>> {
   const moduleUrl = new URL(import.meta.filename.endsWith('.ts') ? './telegram-production-deployment.mts'
     : './telegram-production-deployment.mjs', import.meta.url);
   const file = await lstat(moduleUrl).catch(() => undefined);
   if (!file?.isFile() || (file.mode & 0o022) !== 0 || (file.uid !== 0 && file.uid !== process.getuid?.())) {
     throw new Error('telegram_production_installation_untrusted');
   }
-  const { default: load } = await import('./telegram-production-deployment.mjs') as { default: unknown };
+  return await import('./telegram-production-deployment.mjs');
+}
+
+// The control process's loader: the module's default export.
+export async function installedTelegramProductionLoad(): Promise<TelegramProductionLoad> {
+  const { default: load } = await installedModule();
   if (typeof load !== 'function') throw new Error('telegram_production_installation_unavailable');
   return load as TelegramProductionLoad;
+}
+
+// I6d 5b-1: the reasoning process's loader, the module's `reasoning` export. It yields `{ config, reasoning }` only.
+export type TelegramReasoningLoad = () => TelegramReasoningDeployment | Promise<TelegramReasoningDeployment>;
+export async function installedTelegramReasoningLoad(): Promise<TelegramReasoningLoad> {
+  const { reasoning: load } = await installedModule();
+  if (typeof load !== 'function') throw new Error('telegram_production_installation_unavailable');
+  return load as TelegramReasoningLoad;
 }

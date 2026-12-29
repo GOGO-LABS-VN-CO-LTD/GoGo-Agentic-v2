@@ -1,21 +1,31 @@
 import { telegramAttesterAdapter, telegramCriticDispatchAdapter, telegramPlannerDispatchAdapter, telegramReceiptsAdapter }
   from './telegram-production-claimed-ports.ts';
-import { loadManagedTelegramProduction } from './telegram-production-managed.ts';
-import type { TelegramProductionAdapters } from './telegram-production-managed.ts';
-import type { TelegramProductionDeployment } from './telegram-production-config.ts';
+import { loadManagedTelegramControl, loadManagedTelegramReasoning } from './telegram-production-managed.ts';
+import type { TelegramControlAdapters, TelegramReasoningAdapters } from './telegram-production-managed.ts';
+import type { TelegramProductionDeployment, TelegramReasoningDeployment } from './telegram-production-config.ts';
 
 // I6d slice 1 F-04: the managed release module. It loads the commissioned config installed beside it
-// (`telegram-production.config.json`, root- or service-owned, not group/other-writable) and composes the deployment
-// from the commissioned adapters, then validates it. The adapters are the concrete ports of slices 2-5 and none is
-// registered yet, so this release refuses with `telegram_production_port_required:<port>` before any poll or spend.
-// Whatever it returns, the installation and the doctor still apply their own checks.
+// (`telegram-production.config.json`, root- or service-owned, not group/other-writable) and composes each process's
+// deployment from the commissioned adapters, then validates it. A port no slice has registered refuses with
+// `telegram_production_port_required:<port>` before any custody read, poll or spend. Whatever it returns, the
+// installation and the doctor still apply their own checks.
 // I6d slice 2: the provider adapter and receipt verifier clients; slice 3: the launcher supervisor client (criticDispatch),
 // each from its own `claimedIpc` pin; slice 4: the critique attester's pin (attester).
-export const telegramProductionAdapters: TelegramProductionAdapters = Object.freeze({
+// I6d 5b-1 (tgp1b-i6d5b-shape.md §1): one loader per process. The default export is the control process's (`https`,
+// `control`); `reasoning` is the reasoning process's. The control factories and the reasoning `claimedPlanning`,
+// `observation` and `reasoning` factories are not registered yet (5b-2 and the control deliverable), so each process
+// refuses by the first port it lacks.
+export const telegramControlAdapters: TelegramControlAdapters = Object.freeze({});
+export const telegramReasoningAdapters: TelegramReasoningAdapters = Object.freeze({
   plannerDispatch: telegramPlannerDispatchAdapter, receipts: telegramReceiptsAdapter, criticDispatch: telegramCriticDispatchAdapter,
   attester: telegramAttesterAdapter });
 
+const configFile = () => new URL('./telegram-production.config.json', import.meta.url);
+
 export default function load(): Promise<TelegramProductionDeployment> {
-  return loadManagedTelegramProduction({ configFile: new URL('./telegram-production.config.json', import.meta.url),
-    adapters: telegramProductionAdapters });
+  return loadManagedTelegramControl({ configFile: configFile(), adapters: telegramControlAdapters });
+}
+
+export function reasoning(): Promise<TelegramReasoningDeployment> {
+  return loadManagedTelegramReasoning({ configFile: configFile(), adapters: telegramReasoningAdapters });
 }

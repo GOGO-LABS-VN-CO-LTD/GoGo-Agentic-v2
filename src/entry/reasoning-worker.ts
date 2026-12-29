@@ -45,10 +45,14 @@ async function run() {
   const address = required('V2_TEMPORAL_ADDRESS');
   const buildId = id.parse(required('V2_REASONING_BUILD_ID'));
   const identity = process.env.V2_REASONING_IDENTITY;
-  const pool = postgresPool(required('V2_REASONING_APP_DB'), 4);
+  // I6d 5b-1 F-03: an installation that validated its DSN from protected custody supplies it; only the standalone
+  // deployment reads the environment.
+  const pool = postgresPool(deployment.database?.dsn ?? required('V2_REASONING_APP_DB'), 4);
   try {
     // I6d slice 5 F-02: the pin must name the current inventory receipt before anything else touches the database.
     await requireCurrentInventoryPin(pool, deployment.policy.environmentId, ports.brain.inventoryDigest);
+    // I6d 5b-1: the installation's own readiness (the Telegram profile: worker identity, membership, signed manifest).
+    await deployment.readiness?.(pool);
     const { scope, order, runtime, environmentId, claimed } = await reasoningRuntime(deployment, ports, pool);
     const connection = await NativeConnection.connect({ address });
     try {

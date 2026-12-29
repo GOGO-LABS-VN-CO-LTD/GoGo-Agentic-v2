@@ -9,8 +9,10 @@ function inside(root: string, candidate: string) {
   return delta === '' || (!isAbsolute(delta) && delta !== '..' && !delta.startsWith('../'));
 }
 
-export async function readHostCredential(path: string, forbiddenRoots: readonly string[], code: string) {
-  const uid = process.getuid?.();
+// `uid` is the owner the file and its parent must have: this process's UID by default. A caller passes another value only
+// in a test, to prove a file held by a different UID is refused (I6d 5b-1).
+export async function readHostCredential(path: string, forbiddenRoots: readonly string[], code: string,
+  uid: number | undefined = process.getuid?.()) {
   requirePilot(uid !== undefined && isAbsolute(path) && resolve(path) === path && await realpath(path) === path
     && forbiddenRoots.every(root => !inside(root, path)), code);
   const directory = dirname(path);

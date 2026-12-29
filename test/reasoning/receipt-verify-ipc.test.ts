@@ -289,10 +289,10 @@ void test('#574 I6d managed planner and receipt ports: built from custody pins; 
   // The receipts port is the verifier client: with no verifier listening it parks, never verifies.
   const receipts = await telegramReceiptsAdapter(config);
   await assert.rejects(receipts.verify(turn, 'f'.repeat(64), { output: null, receipt: lost }), reconciliation);
-  // The managed release module registers exactly these concrete ports (no stub) for the loader.
-  const { telegramProductionAdapters } = await import('../../src/entry/telegram-production-deployment.mts');
-  assert.equal(telegramProductionAdapters.plannerDispatch, telegramPlannerDispatchAdapter);
-  assert.equal(telegramProductionAdapters.receipts, telegramReceiptsAdapter);
+  // The managed release module registers exactly these concrete ports (no stub) for the reasoning loader.
+  const { telegramReasoningAdapters } = await import('../../src/entry/telegram-production-deployment.mts');
+  assert.equal(telegramReasoningAdapters.plannerDispatch, telegramPlannerDispatchAdapter);
+  assert.equal(telegramReasoningAdapters.receipts, telegramReceiptsAdapter);
   // A pin that does not hold (a fingerprint of another CA, a missing section, a group-readable key) refuses at load.
   for (const broken of [{ ...config, claimedIpc: { ...config.claimedIpc!, planner: { ...config.claimedIpc!.planner, caFingerprint: certs.otherTrust.caFingerprint } } },
     { ...config, claimedIpc: undefined }]) {

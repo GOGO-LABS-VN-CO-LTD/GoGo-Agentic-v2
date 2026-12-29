@@ -2,10 +2,12 @@ import { rolePolicyDigest } from '../contracts/policy.ts';
 import { sameScope } from '../contracts/scope.ts';
 import { configureReasoningWorker } from './reasoning-worker-config.ts';
 import type { ReasoningWorkerDeployment } from './reasoning-worker-config.ts';
-import { parseTelegramProductionConfig } from './telegram-production-doctor.ts';
+import type { KeyCustodyProbe } from './telegram-production-config.ts';
+import { parseTelegramProductionConfig, telegramReasoningReadiness } from './telegram-production-doctor.ts';
 import { requireTelegramClaimedBundle, telegramProductionInstallationCodes, telegramProductionLoaderRefusal }
   from './telegram-production-installation.ts';
-import type { TelegramProductionLoad } from './telegram-production-installation.ts';
+import type { TelegramReasoningLoad } from './telegram-production-installation.ts';
+import { readTelegramReasoningCustody, telegramReasoningCustodyCodes, telegramReasoningDatabaseCode } from './telegram-reasoning-custody.ts';
 
 // I6d slice 5 (tgp1b-i6d-design.md row 5): the Telegram profile's reasoning process is the standalone reasoning worker
 // entry (`reasoning-worker.ts`, which binds the real G8 routes, derives credentials and the inventory digest through
@@ -14,22 +16,19 @@ import type { TelegramProductionLoad } from './telegram-production-installation.
 // policy for the profile's environment, Product and role policy, and the Temporal namespace and reasoning build ID the
 // entry reads from its environment equal to the commissioned ones. Anything else refuses before the entry evaluates, so
 // before any pool, Brain check or Temporal poll.
+// I6d 5b-1 (tgp1b-i6d5b-shape.md §1–§3): the reasoning preload loads `{ config, reasoning }` through the release's
+// reasoning loader only (no Bot API transport, no control worker), then, before any pool: the claimed bundle, the
+// commissioned config with its reasoning section, isolation and Temporal binding, and this UID's own custody (worker
+// credential, journal key, DSN, Brain client pins, artifact keys). F-03 moved here: the DSN the entry's pool opens is the one read and
+// validated from the reasoning custody, and a DSN in the service environment refuses. The worker is configured once,
+// with the entry's readiness (worker identity, membership, signed manifest) to run on the opened pool.
 export const telegramReasoningInstallationCodes = [...telegramProductionInstallationCodes, 'telegram_reasoning_temporal_binding',
-  'telegram_reasoning_database_binding'] as const;
+  ...telegramReasoningCustodyCodes] as const;
 
-// The same rule as the Telegram host's own DSN check (openTelegramProductionHost).
-function commissionedDatabase(dsn: string | undefined, database: Readonly<{ login: string; name: string }>) {
-  if (dsn === undefined) return false;
-  let url: URL;
-  try { url = new URL(dsn.trim()); } catch { return false; }
-  return ['postgres:', 'postgresql:'].includes(url.protocol) && url.username === database.login && url.password !== ''
-    && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname) && url.search === '' && url.hash === ''
-    && url.pathname === '/' + database.name;
-}
-
-export async function installTelegramReasoning(load: TelegramProductionLoad,
-  env: Readonly<Record<string, string | undefined>> = process.env): Promise<ReasoningWorkerDeployment> {
-  let deployment: Awaited<ReturnType<TelegramProductionLoad>>;
+export async function installTelegramReasoning(load: TelegramReasoningLoad,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  options: Readonly<{ uid?: number | undefined; keyCustody?: KeyCustodyProbe }> = {}): Promise<ReasoningWorkerDeployment> {
+  let deployment: Awaited<ReturnType<TelegramReasoningLoad>>;
   try { deployment = await load(); } catch (error) {
     throw new Error(telegramProductionLoaderRefusal(error) ?? 'telegram_production_installation_unavailable');
   }
@@ -37,6 +36,7 @@ export async function installTelegramReasoning(load: TelegramProductionLoad,
   if (typeof reasoning !== 'object' || reasoning === null) throw new Error('telegram_production_installation_unavailable');
   requireTelegramClaimedBundle(reasoning);
   const config = parseTelegramProductionConfig(deployment.config);
+  if (!config.reasoning) throw new Error('telegram_production_config');
   let isolated: boolean;
   try {
     isolated = reasoning.policy.environmentId === config.environmentId && sameScope(reasoning.scope, config.scope)
@@ -47,10 +47,13 @@ export async function installTelegramReasoning(load: TelegramProductionLoad,
   if (env.V2_TEMPORAL_ADDRESS !== address || env.V2_TEMPORAL_NAMESPACE !== namespace || env.V2_REASONING_BUILD_ID !== reasoningBuildId) {
     throw new Error('telegram_reasoning_temporal_binding');
   }
-  // I6d slice 5 review F-03: the entry opens its pool from V2_REASONING_APP_DB. Before the split the reasoning poller used
-  // the Telegram host's validated pool, so the same commissioned binding holds here: the commissioned login and database
-  // on loopback, with a password, nothing else. A stale service environment naming another login refuses before any pool.
-  if (!commissionedDatabase(env.V2_REASONING_APP_DB, config.database)) throw new Error('telegram_reasoning_database_binding');
-  configureReasoningWorker(reasoning);
-  return reasoning;
+  // I6d slice 5 review F-03, moved by 5b-1: no secret literal in the service environment. The DSN comes from custody.
+  if (env.V2_REASONING_APP_DB !== undefined) throw new Error(telegramReasoningDatabaseCode);
+  const custody = await readTelegramReasoningCustody(config, 'uid' in options ? { uid: options.uid } : {});
+  const configured: ReasoningWorkerDeployment = { ...reasoning, workerCredential: custody.workerCredential, brain: custody.brain,
+    journal: custody.journal, database: Object.freeze({ dsn: custody.dsn }),
+    readiness: telegramReasoningReadiness(config, { journal: custody.journal, verifyWorker: reasoning.verifyWorker,
+      workerCredential: custody.workerCredential }, options.keyCustody) };
+  configureReasoningWorker(configured);
+  return configured;
 }

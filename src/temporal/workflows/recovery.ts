@@ -274,8 +274,6 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
           delete current.nextTurnAt;
           // Older histories allocated here, polled again, then fenced at dispatch.
           // Preserve that command order unless this commit records the new patch.
-          if (!prior && !current.incident && !current.through && claimedPath
-              && patched('telegram-claimed-turn-allocation-v2') && fenceFreshTurn()) break;
           newTurn(next.reasoningTrigger);
         }
         break;

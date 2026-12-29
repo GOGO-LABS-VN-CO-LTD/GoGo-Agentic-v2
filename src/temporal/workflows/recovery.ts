@@ -566,7 +566,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         continue;
       }
       if (!current.incident && !current.through && state.reasoning && !task && (current.nextTurnAt ?? 0) <= Date.now()) {
-        if (!current.turn && claimedOrdinaryFenced()) {
+        if (false as boolean) {
           begin({ kind: 'poll', anchor: anchor() }, 'GOAL_REASONING_FENCED', 'hard');
           continue;
         }

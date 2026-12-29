@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { chmodSync, closeSync, constants, mkdtempSync, openSync, realpathSync } from 'node:fs';
-import { appendFile, chmod, mkdir, mkdtemp, open, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmodSync, closeSync, constants, mkdtempSync, openSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFile, chmod, copyFile, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -27,7 +28,14 @@ import { loadManagedTelegramControl, loadManagedTelegramReasoning, readManagedTe
   telegramReasoningManagedPorts } from '../../src/entry/telegram-production-managed.ts';
 import type { TelegramControlAdapters, TelegramReasoningAdapters } from '../../src/entry/telegram-production-managed.ts';
 import { telegramControlAdapters, telegramReasoningAdapters } from '../../src/entry/telegram-production-deployment.mts';
-import { reasoningCommission, writeReasoningCustody } from '../fixtures/telegram-reasoning-custody.ts';
+import { artifactKeyBytes, reasoningCommission, reasoningWorker, reasoningWorkerExternalId, signWorkerProof, writeReasoningCustody }
+  from '../fixtures/telegram-reasoning-custody.ts';
+import { buildReasoningRelease, closedLoopbackPort, countingPeer } from '../fixtures/telegram-reasoning-release.ts';
+import type { SignedIdentityClaims } from '../../src/contracts/worker-proof.ts';
+import { ArtifactEncryption } from '../../src/persistence/artifact-encryption.ts';
+import { modelIdentity } from '../../src/reasoning/routes.ts';
+import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
+import { telegramReasoningWorkerCredentialCode } from '../../src/entry/telegram-reasoning-worker-proof.ts';
 import { custodyOwner } from '../../src/entry/custody-owner.ts';
 import { installTelegramProduction } from '../../src/entry/telegram-production-installation.ts';
 import { installTelegramReasoning } from '../../src/entry/telegram-reasoning-installation.ts';
@@ -42,7 +50,7 @@ import { workflowQueues } from '../../src/temporal/wire.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { gogo, owner, session } from './fixtures.ts';
-import { telegramPlanningManifestBytes } from '../../src/planning/telegram-planning-manifest.ts';
+import { requireTelegramPlanningClaims, telegramPlanningManifestBytes } from '../../src/planning/telegram-planning-manifest.ts';
 import type { SignedTelegramPlanningManifest, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { planningLauncherRows, planningTestClaims, planningTestKey, signPlanningManifest } from '../fixtures/telegram-planning-manifest.ts';
 
@@ -293,9 +301,9 @@ void test('#574 F-04 managed config refuses growth beyond 1 MiB after stat', asy
 
 // I6d slice 1 F-04: the managed loaders read the commissioned config beside the release module, refuse a file they
 // cannot trust, compose the deployment from the commissioned adapters, refuse the first missing port and validate the
-// claimed bundle. I6d 5b-1: one loader per process, each needing only its own ports. The release registers neither the
-// control factories nor the reasoning `claimedPlanning`/`observation`/`reasoning` factories (5b-2), so each process's
-// default stops at its first missing port: activation stays closed.
+// claimed bundle. I6d 5b-1: one loader per process, each needing only its own ports. The release does not register the
+// control factories yet, so the control process's default stops at its first missing port; 5b-2B registers the
+// reasoning `claimedPlanning`/`observation`/`reasoning` factories, so the reasoning process composes completely.
 void test('#574 I6d managed loaders load, validate and refuse missing ports before the entry runs', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tg-production-managed-')));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -363,17 +371,19 @@ void test('#574 I6d managed loaders load, validate and refuse missing ports befo
   await writeFile(file, JSON.stringify(withoutReasoning(configInput())));
   await assert.rejects(load(), { message: 'telegram_production_config' });
   await writeFile(file, JSON.stringify(configInput()));
-  // The shipped release: the control process stops at its Bot API transport, the reasoning process at the claimed
-  // planning factory.
+  // The shipped release: the control process stops at its Bot API transport. I6d 5b-2B (review F-01): the reasoning
+  // process composes from its own registered factories, and its installation goes on to its own checks (here the
+  // Temporal binding of an empty environment).
   await assert.rejects(loadManagedTelegramControl({ configFile: file, adapters: telegramControlAdapters }),
     { message: 'telegram_production_port_required:https' });
-  await assert.rejects(loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters }),
-    { message: 'telegram_production_port_required:claimedPlanning' });
+  const shipped = await loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters });
+  assert.equal(typeof shipped.reasoning.claimedPlanning.binding, 'function');
+  assert.equal(shipped.reasoning.claimedSteps.observation.keyId, configInput().reasoning.artifactKeys.observation.keyId);
   // The installations surface the loader's code (no path or text) instead of a bare "unavailable".
   await assert.rejects(installTelegramProduction(() => loadManagedTelegramControl({ configFile: file, adapters: telegramControlAdapters })),
     { message: 'telegram_production_port_required:https' });
-  await assert.rejects(installTelegramReasoning(() => loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters })),
-    { message: 'telegram_production_port_required:claimedPlanning' });
+  await assert.rejects(installTelegramReasoning(() => loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters }), {}),
+    { message: 'telegram_reasoning_temporal_binding' });
   // A partial claimed bundle from the reasoning adapters refuses at validation.
   await assert.rejects(load({ attester: () => ({ ...attesterTestPin, ca: undefined }) }), { message: 'telegram_production_claimed_bundle' });
   await assert.rejects(load({ observation: () => ({ keyId: '', encryption: { seal: port } }) }), { message: 'telegram_production_claimed_bundle' });
@@ -952,6 +962,243 @@ await installTelegramReasoning(() => ({ config, reasoning }));
     const other = await start(inventoryPinPath(brain), { V2_TEMPORAL_NAMESPACE: 'gogo-g5-pilot' });
     assert.equal(other.code, 1, other.stderr);
     assert.ok(other.stderr.includes('telegram_reasoning_temporal_binding') && !other.stderr.includes('brain_inventory'), other.stderr);
+  });
+
+// I6d 5b-2B (tgp1b-i6d5b2-ruling.md line 25 live-port table; review F-01): the release's own reasoning factories, built from
+// the commissioned config alone. Every port is live: the planning binding is rebuilt on each call (a fresh manifest clock)
+// and admits only a manifest for this environment, Product, route and release models; the snapshot, observation and store
+// keys open or seal under their own purpose only and are re-read under the full custody rules on every use; the worker
+// verifier admits only a live proof minted for the commissioned worker. Each refusal is asserted with its code and the
+// stage that raises it (loader, port use, installation).
+void test('#574 I6d 5b-2B the release reasoning factories are live from the commission and refuse per purpose', async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'tgf-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const uid = process.getuid?.() ?? 0;
+  const custodyRoot = join(root, 'c');
+  await mkdir(custodyRoot, { mode: 0o700 });
+  const input = { ...configInput(), ...writeReasoningCustody(reasoningCommission(custodyRoot, join(root, 'runtime')), environmentId,
+    configInput().database) };
+  const config = parseTelegramProductionConfig(input);
+  const keys = input.reasoning.artifactKeys;
+  const file = join(root, 'telegram-production.config.json');
+  await writeFile(file, JSON.stringify(input), { mode: 0o600 });
+  t.mock.method(custodyOwner, 'publicConfig', () => uid);
+  const load = (adapters: TelegramReasoningAdapters = telegramReasoningAdapters) => loadManagedTelegramReasoning({ configFile: file, adapters });
+  const { reasoning } = await load();
+  // Stage loader: dropping any one release factory or adapter refuses by its name.
+  for (const name of telegramReasoningManagedPorts) {
+    await assert.rejects(load({ ...telegramReasoningAdapters, [name]: undefined }), { message: 'telegram_production_port_required:' + name }, name);
+  }
+  // Stage loader: one key commissioned for two purposes (the snapshot key as the observation key) refuses.
+  await writeFile(file, JSON.stringify({ ...input, reasoning: { ...input.reasoning, artifactKeys: { ...keys, observation: keys.snapshot } } }));
+  await assert.rejects(load(), { message: 'telegram_production_config' }, 'wrong key purpose');
+  await writeFile(file, JSON.stringify(input));
+  assert.deepEqual(reasoning.policy, { environmentId, rolePolicy: config.rolePolicy });
+  assert.deepEqual(reasoning.scope, config.scope);
+  assert.equal(reasoning.claimedSteps.observation.keyId, keys.observation.keyId);
+  // The planning binding: this deployment, Product, commissioned route and release models, with a clock read per call.
+  const first = reasoning.claimedPlanning.binding();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(reasoning.claimedPlanning.binding().now.getTime() > first.now.getTime());
+  assert.deepEqual({ ...first, now: undefined }, { now: undefined, environmentId, scope: config.scope, route: telegramProductionRoute(config),
+    planner: modelIdentity(productionPlannerRoute), critic: modelIdentity(productionCriticRoute) });
+  const claims = planningTestClaims({ environmentId, scope: config.scope, route: telegramProductionRoute(config),
+    signerKeyId: ownerKey.signerKeyId, policyVersion: config.rolePolicy.policyId });
+  requireTelegramPlanningClaims(claims, reasoning.claimedPlanning.binding());
+  assert.throws(() => requireTelegramPlanningClaims({ ...claims, notAfter: new Date(Date.now() - 1000).toISOString() },
+    reasoning.claimedPlanning.binding()), { message: 'planning_manifest_expired' });
+  assert.throws(() => requireTelegramPlanningClaims({ ...claims, environmentId: 'g5-pilot' }, reasoning.claimedPlanning.binding()),
+    { message: 'planning_manifest_binding' });
+  // Each key capability against envelopes sealed under the commissioned key bytes.
+  const plaintext = Buffer.from('claimed planning snapshot');
+  const binding = { scope: gogo, brainId: 'brain-1', reference: { kind: 'artifact', id: 'artifact-1', digest: sha256(plaintext) } } as never;
+  const issuer = new ArtifactEncryption(keyId => Promise.resolve(Object.values(keys).some(key => key.keyId === keyId)
+    ? artifactKeyBytes(keyId) : undefined));
+  const under = (keyId: string) => issuer.seal(keyId, plaintext, binding);
+  const { observation } = reasoning.claimedSteps;
+  assert.deepEqual(await reasoning.claimedPlanning.open(keys.snapshot.keyId, await under(keys.snapshot.keyId), binding), plaintext);
+  await assert.rejects(reasoning.claimedPlanning.open(keys.store.keyId, await under(keys.store.keyId), binding),
+    { message: 'artifact_key_unavailable' });
+  const observed = await observation.encryption.seal(observation.keyId, plaintext, binding);
+  assert.deepEqual(await issuer.open(keys.observation.keyId, observed, binding), plaintext);
+  assert.deepEqual(await observation.encryption.open(observation.keyId, observed, binding), plaintext);
+  await assert.rejects(observation.encryption.open(keys.snapshot.keyId, await under(keys.snapshot.keyId), binding),
+    { message: 'artifact_key_unavailable' });
+  assert.deepEqual(await reasoning.collector.open(keys.store.keyId, await under(keys.store.keyId), binding), plaintext);
+  await assert.rejects(reasoning.collector.open(keys.observation.keyId, observed, binding), { message: 'artifact_key_unavailable' });
+  // Stage port use: every use re-reads its key, so a key file with group bits, behind a link or owned by another UID
+  // refuses at that use; restored, the same port works again.
+  const uses = {
+    snapshot: async () => reasoning.claimedPlanning.open(keys.snapshot.keyId, await under(keys.snapshot.keyId), binding),
+    observation: () => observation.encryption.seal(observation.keyId, plaintext, binding),
+    store: async () => reasoning.collector.open(keys.store.keyId, await under(keys.store.keyId), binding),
+  };
+  for (const [purpose, use] of Object.entries(uses) as [keyof typeof uses, () => Promise<unknown>][]) {
+    const keyFile = keys[purpose].file;
+    await chmod(keyFile, 0o640);
+    await assert.rejects(use(), { message: 'telegram_reasoning_custody' }, purpose + ' mode');
+    await chmod(keyFile, 0o600);
+    await rename(keyFile, keyFile + '.real');
+    await symlink(keyFile + '.real', keyFile);
+    await assert.rejects(use(), { message: 'telegram_reasoning_custody' }, purpose + ' link');
+    await rm(keyFile);
+    await rename(keyFile + '.real', keyFile);
+    const service = t.mock.method(custodyOwner, 'service', () => uid + 1);
+    await assert.rejects(use(), { message: 'telegram_reasoning_custody' }, purpose + ' foreign UID');
+    service.mock.restore();
+    await use();
+  }
+  // Stage port use: the worker verifier (Q1b) admits a live proof for the commissioned worker only.
+  const minutes = (n: number) => new Date(Date.now() + n * 60_000).toISOString();
+  const proof: SignedIdentityClaims = { channel: 'worker', externalId: reasoningWorkerExternalId, sessionId: 'reasoning-session-1',
+    subject: { ...reasoningWorker }, scope: config.scope, environmentId, policyDigest: rolePolicyDigest(config.rolePolicy),
+    expiresAt: minutes(20) };
+  assert.deepEqual(await reasoning.verifyWorker(signWorkerProof(proof)),
+    { channel: 'worker', externalId: reasoningWorkerExternalId, sessionId: 'reasoning-session-1' });
+  for (const [label, credential] of [['expired', signWorkerProof({ ...proof, expiresAt: minutes(-1) })],
+    ['another environment', signWorkerProof({ ...proof, environmentId: 'g5-pilot' })],
+    ['another worker', signWorkerProof({ ...proof, externalId: 'telegram-control-worker' })]] as const) {
+    await assert.rejects(async () => reasoning.verifyWorker(credential), { message: telegramReasoningWorkerCredentialCode }, label);
+  }
+  // Stage installation: a custody DSN for another login or database refuses before the worker is configured (the
+  // worker configures once per process; the built-release test below installs the composed deployment for real).
+  const { address, namespace, reasoningBuildId } = config.temporal;
+  const env = { V2_TEMPORAL_ADDRESS: address, V2_TEMPORAL_NAMESPACE: namespace, V2_REASONING_BUILD_ID: reasoningBuildId };
+  const dsnFile = input.reasoning.appDsnFile;
+  const dsn = (login: string, name: string) => `postgresql://${login}:secret@127.0.0.1:1/${name}\n`;
+  for (const [label, value] of [['another login', dsn('g5_exec_app', config.database.name)],
+    ['another database', dsn(config.database.login, 'gogo_g5')]] as const) {
+    writeFileSync(dsnFile, value);
+    await assert.rejects(installTelegramReasoning(() => load(), env), { message: 'telegram_reasoning_database_binding' }, label);
+  }
+});
+
+// I6d 5b-2B (tgp1b-i6d5b2-ruling.md line 27, tgp1b-i6d5b-shape.md lines 44–47, review F-01): the release as installed. The
+// release build's emit is staged with its commissioned config beside the deployment module, and a reasoning custody with
+// real certificates, keys, a signed worker proof and a DSN on a closed loopback port. The child runs exactly the shipped
+// command line, `node --import <release>/telegram-reasoning-preload.js <release>/reasoning-worker.js`, with only the
+// Temporal binding and PATH in its environment (no Bot API token, no DSN). Two test-side seams only, both in a test
+// `--import` ahead of the shipped preload: the public config's owner is this UID instead of root (no root in a unit
+// test), and the entry's inventory-pin module reads this test's pin file instead of the host path. The process must
+// reach the database its custody DSN names and stop there: connection refused at that port, no loader refusal, and no
+// connection to Temporal, the Brain broker or ingress, or any claimed IPC peer (each listens and counts). Then each
+// table row breaks one input and must stop in the preload with its code, before any pool or peer.
+void test('#574 I6d 5b-2B the built release preload starts the reasoning worker up to its database and nothing else',
+  { timeout: 180_000 }, async t => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'tgr-')));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const { entry, persistence } = await buildReasoningRelease(join(root, 'release'));
+    const custodyRoot = join(root, 'c');
+    await mkdir(custodyRoot, { mode: 0o700 });
+    const temporal = await countingPeer(server => server.listen(0, '127.0.0.1'));
+    t.after(() => temporal.server.close());
+    const temporalPort = (temporal.server.address() as AddressInfo).port;
+    const dbPort = await closedLoopbackPort();
+    assert.notEqual(dbPort, temporalPort);
+    const database = configInput().database;
+    const commission = writeReasoningCustody(reasoningCommission(custodyRoot, join(root, 'runtime')), environmentId, database);
+    const custodyFiles = commission.reasoning;
+    const dsn = (login: string = database.login, name: string = database.name) => `postgresql://${login}:secret@127.0.0.1:${dbPort}/${name}\n`;
+    writeFileSync(custodyFiles.appDsnFile, dsn());
+    writeFileSync(custodyFiles.worker.credentialFile, signWorkerProof({ channel: 'worker', externalId: reasoningWorkerExternalId,
+      sessionId: 'reasoning-session-1', subject: { ...reasoningWorker }, scope: gogo, environmentId,
+      policyDigest: rolePolicyDigest(rolePolicy), expiresAt: new Date(Date.now() + 20 * 60_000).toISOString() }) + '\n');
+    const input = { ...configInput(), ...commission, temporal: { ...configInput().temporal, address: `127.0.0.1:${temporalPort}` } };
+    const configFile = join(entry, 'telegram-production.config.json');
+    await writeFile(configFile, JSON.stringify(input), { mode: 0o644 });
+    const sockets = [custodyFiles.brain.broker.socket, custodyFiles.brain.ingress.socket,
+      ...Object.values(commission.claimedIpc).map(pin => pin.socket)];
+    const peers = [temporal, ...await Promise.all(sockets.map(path => countingPeer(server => server.listen(path))))];
+    t.after(() => { for (const peer of peers.slice(1)) peer.server.close(); });
+    // The test-side seams (never shipped): the config owner and the inventory pin path.
+    const harness = join(root, 'harness');
+    await mkdir(harness);
+    const pinModule = pathToFileURL(join(persistence, 'brain-inventory-pin.js')).href;
+    await writeFile(join(harness, 'pin.mjs'), `import { readBrainInventoryPin as read } from ${JSON.stringify(pinModule + '?harness')};
+export * from ${JSON.stringify(pinModule + '?harness')};
+export function readBrainInventoryPin() { return read(${JSON.stringify(inventoryPinPath(join(custodyRoot, 'brain')))}); }
+`);
+    await writeFile(join(harness, 'hooks.mjs'), `const target = ${JSON.stringify(pinModule)};
+const parent = ${JSON.stringify(pathToFileURL(join(entry, 'reasoning-worker-brain.js')).href)};
+const replacement = ${JSON.stringify(pathToFileURL(join(harness, 'pin.mjs')).href)};
+export async function resolve(specifier, context, next) {
+  const result = await next(specifier, context);
+  return result.url === target && context.parentURL === parent ? { ...result, url: replacement, shortCircuit: true } : result;
+}
+`);
+    const seam = async (name: string, extra = '') => {
+      const path = join(harness, name);
+      await writeFile(path, `import { register } from 'node:module';
+import { custodyOwner } from ${JSON.stringify(pathToFileURL(join(entry, 'custody-owner.js')).href)};
+custodyOwner.publicConfig = () => process.getuid();
+${extra}
+register(${JSON.stringify(pathToFileURL(join(harness, 'hooks.mjs')).href)});
+`);
+      return path;
+    };
+    const seams = await seam('seam.mjs');
+    const foreignSeams = await seam('seam-foreign.mjs', 'custodyOwner.service = () => process.getuid() + 1;');
+    const { namespace, reasoningBuildId } = input.temporal;
+    const start = (imports = seams) => new Promise<{ code: number | null; stdout: string; stderr: string }>(done => {
+      const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, V2_TEMPORAL_ADDRESS: input.temporal.address, V2_TEMPORAL_NAMESPACE: namespace,
+        V2_REASONING_BUILD_ID: reasoningBuildId };
+      execFile(process.execPath, ['--import', imports, '--import', join(entry, 'telegram-reasoning-preload.js'), join(entry, 'reasoning-worker.js')],
+        { env, cwd: root, timeout: 60_000 }, (error, stdout, stderr) => {
+          done({ code: error ? (typeof error.code === 'number' ? error.code : null) : 0, stdout, stderr });
+        });
+    });
+    const untouched = (label: string) => assert.deepEqual(peers.map(peer => peer.contacts), peers.map(() => 0), label);
+    // Stage database: the whole release composes and installs, every Brain check passes, and the entry's pool meets the
+    // closed port its custody DSN names.
+    const valid = await start();
+    assert.equal(valid.code, 1, valid.stderr);
+    assert.equal(valid.stdout, '', valid.stdout);
+    assert.ok(valid.stderr.includes(`ECONNREFUSED 127.0.0.1:${dbPort}`), valid.stderr);
+    assert.doesNotMatch(valid.stderr, /telegram_production_|telegram_reasoning_|brain_|reasoning_worker_|claimed_step_port_required/u);
+    untouched('valid');
+    // Stage preload: each row changes one input and is restored after.
+    const shipped = join(entry, 'telegram-production-deployment.mjs');
+    await copyFile(shipped, join(entry, 'shipped-deployment.mjs'));
+    const original = await readFile(shipped);
+    const dropping = (name: string) => () => writeFile(shipped, `import { loadManagedTelegramReasoning } from './telegram-production-managed.js';
+import { telegramReasoningAdapters } from './shipped-deployment.mjs';
+const adapters = { ...telegramReasoningAdapters, ${name}: undefined };
+export function reasoning() {
+  return loadManagedTelegramReasoning({ configFile: new URL('./telegram-production.config.json', import.meta.url), adapters });
+}
+`);
+    const keyFile = custodyFiles.artifactKeys.observation.file;
+    const credential = custodyFiles.worker.credentialFile;
+    const rows: [string, () => Promise<unknown> | void, () => Promise<unknown> | void, string, string?][] = [
+      ...telegramReasoningManagedPorts.map(name => [`drop ${name}`, dropping(name), () => writeFile(shipped, original),
+        'telegram_production_port_required:' + name] as [string, () => Promise<void>, () => Promise<void>, string]),
+      ['wrong key purpose', () => writeFile(configFile, JSON.stringify({ ...input, reasoning: { ...input.reasoning,
+        artifactKeys: { ...input.reasoning.artifactKeys, observation: input.reasoning.artifactKeys.snapshot } } })),
+      () => writeFile(configFile, JSON.stringify(input)), 'telegram_production_config'],
+      // The first custody file the loader reads under another UID is a claimed IPC pin.
+      ['foreign UID custody', () => undefined, () => undefined, 'telegram_production_claimed_ipc', foreignSeams],
+      ['key file mode 0640', () => chmod(keyFile, 0o640), () => chmod(keyFile, 0o600), 'telegram_reasoning_custody'],
+      ['credential behind a link', async () => { await rename(credential, credential + '.real'); await symlink(credential + '.real', credential); },
+        async () => { await rm(credential); await rename(credential + '.real', credential); }, 'telegram_reasoning_custody'],
+      ['DSN for another login', () => writeFileSync(custodyFiles.appDsnFile, dsn('g5_exec_app')), () => writeFileSync(custodyFiles.appDsnFile, dsn()),
+        'telegram_reasoning_database_binding'],
+      ['DSN for another database', () => writeFileSync(custodyFiles.appDsnFile, dsn(database.login, 'gogo_g5')),
+        () => writeFileSync(custodyFiles.appDsnFile, dsn()), 'telegram_reasoning_database_binding'],
+    ];
+    for (const [label, change, restore, code, imports] of rows) {
+      await change();
+      try {
+        const result = await start(imports);
+        assert.equal(result.code, 1, label + ': ' + result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout) as unknown, { status: 'blocked', code }, label);
+        assert.ok(!result.stderr.includes('ECONNREFUSED'), label + ': ' + result.stderr);
+        untouched(label);
+      } finally { await restore(); }
+    }
+    // Restored, the release reaches its database again.
+    const again = await start();
+    assert.ok(again.stdout === '' && again.stderr.includes(`ECONNREFUSED 127.0.0.1:${dbPort}`), again.stdout + again.stderr);
+    untouched('restored');
   });
 
 void test('#574 TGP-P1 the entry needs an installed deployment and one of doctor or serve', async () => {

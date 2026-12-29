@@ -1,6 +1,7 @@
 import { telegramAttesterAdapter, telegramCriticDispatchAdapter, telegramPlannerDispatchAdapter, telegramReceiptsAdapter }
   from './telegram-production-claimed-ports.ts';
 import { loadManagedTelegramControl, loadManagedTelegramReasoning } from './telegram-production-managed.ts';
+import { telegramClaimedPlanningFactory, telegramObservationFactory, telegramReasoningFactory } from './telegram-reasoning-factories.ts';
 import type { TelegramControlAdapters, TelegramReasoningAdapters } from './telegram-production-managed.ts';
 import type { TelegramProductionDeployment, TelegramReasoningDeployment } from './telegram-production-config.ts';
 
@@ -12,13 +13,14 @@ import type { TelegramProductionDeployment, TelegramReasoningDeployment } from '
 // I6d slice 2: the provider adapter and receipt verifier clients; slice 3: the launcher supervisor client (criticDispatch),
 // each from its own `claimedIpc` pin; slice 4: the critique attester's pin (attester).
 // I6d 5b-1 (tgp1b-i6d5b-shape.md §1): one loader per process. The default export is the control process's (`https`,
-// `control`); `reasoning` is the reasoning process's. The control factories and the reasoning `claimedPlanning`,
-// `observation` and `reasoning` factories are not registered yet (5b-2 and the control deliverable), so each process
-// refuses by the first port it lacks.
+// `control`); `reasoning` is the reasoning process's. I6d 5b-2B (review F-01): the reasoning `claimedPlanning`,
+// `observation` and `reasoning` factories are registered, so the reasoning process composes completely. The control
+// factories are not registered yet (the control deliverable), so the control process refuses by the first port it lacks.
 export const telegramControlAdapters: TelegramControlAdapters = Object.freeze({});
 export const telegramReasoningAdapters: TelegramReasoningAdapters = Object.freeze({
   plannerDispatch: telegramPlannerDispatchAdapter, receipts: telegramReceiptsAdapter, criticDispatch: telegramCriticDispatchAdapter,
-  attester: telegramAttesterAdapter });
+  attester: telegramAttesterAdapter, claimedPlanning: telegramClaimedPlanningFactory, observation: telegramObservationFactory,
+  reasoning: telegramReasoningFactory });
 
 const configFile = () => new URL('./telegram-production.config.json', import.meta.url);
 

@@ -45,8 +45,8 @@ export class LegacyCommandsFixture extends Commands {
 }
 
 export class LegacyGoalIngressFixture extends GoalIngress {
-  constructor(...[broker, commands, client, environment]: IngressHead) {
-    super(broker, commands, client, environment, legacyPolicy(broker));
+  constructor(...[broker, commands, client, environment, options]: [...IngressHead, ConstructorParameters<typeof GoalIngress>[5]?]) {
+    super(broker, commands, client, environment, legacyPolicy(broker), options);
   }
 }
 

@@ -255,12 +255,17 @@ void test('offline Temporal replay fences ordinary reasoning off claimed Goals u
   const legacyDriver = ['v2-goal-history-limits', 'v2-reasoning-trigger', 'v2-workflow-retry-budget'];
   const recordedTurn = { trigger: { sequence: 1, token }, generation: 1, incidentId: '6f1d3f0e-8a4b-4c1e-9d2a-3b5c7e9f1a2b' };
   const history = (input: { planning: boolean; recovery: boolean; turn: boolean; patches: readonly string[]; fence: boolean;
-    steps: readonly Step[] }) => {
+    steps: readonly Step[]; trigger?: 'start_reasoning' | 'start_approved_reasoning'; allocationPatch?: boolean }) => {
     const continuation: Snapshot = { goal, lineage, reasoningQueue: taskQueue.name, phase: 'reasoning', cursor: { sequence: 1, token },
       wait: null, pausedFrom: null, admission: false, reasoning: true, reasoningTrigger: { sequence: 1, token }, fence: false, wake: 1,
       pending: null, ...(input.recovery ? { recovery: { kind: 'Active', generation: input.turn ? 1 : 0, parkGeneration: 0,
         ...(input.turn ? { turn: recordedTurn } : {}) } } : {}),
       ...(input.planning ? { planning: 'claimed' } : {}) };
+    if (input.trigger) {
+      continuation.phase = input.trigger === 'start_reasoning' ? 'intake' : 'executing';
+      continuation.reasoning = false;
+      continuation.reasoningTrigger = null;
+    }
     const entries: Record<string, unknown>[] = [{ workflowExecutionStartedEventAttributes: { workflowType: { name: WORKFLOW_TYPE }, taskQueue,
       originalExecutionRunId: lineage, firstExecutionRunId: lineage, workflowTaskTimeout: '10s',
       input: payloads({ goal, reasoningQueue: taskQueue.name, continuation }) } }];
@@ -288,7 +293,12 @@ void test('offline Temporal replay fences ordinary reasoning off claimed Goals u
     };
     task();
     for (const id of input.patches) marker(id);
-    activity({ name: 'poll', result: { kind: 'idle' } });
+    if (input.trigger) {
+      activity({ name: 'poll', result: { kind: 'event', sequence: 2, fingerprint: token, control: { kind: input.trigger } } });
+      activity({ name: 'commit', result: { kind: 'ok', cursor: { sequence: 2, token } } });
+      if (input.allocationPatch) marker('telegram-claimed-turn-allocation-v2');
+      else activity({ name: 'poll', result: { kind: 'idle' } });
+    } else activity({ name: 'poll', result: { kind: 'idle' } });
     if (input.fence) marker('telegram-claimed-ordinary-refused-v1');
     for (const step of input.steps) activity(step);
     return { events: entries.map((entry, index) => {
@@ -300,6 +310,16 @@ void test('offline Temporal replay fences ordinary reasoning off claimed Goals u
   const claimed = [...recoveryDriver, 'telegram-claimed-planning-v1'];
   const turn = [{ name: 'runRecoveryTurn' }];
   const held = [{ name: 'holdRecovery', result: 'held' }, { name: 'recordRecovery' }];
+  for (const trigger of ['start_reasoning', 'start_approved_reasoning'] as const) {
+    await t.test(`claimed commit of ${trigger} before and after the allocation patch`, async () => {
+      const input = { planning: true, recovery: true, turn: false, patches: claimed, fence: true, trigger };
+      await Worker.runReplayHistory({ workflowBundle }, history({ ...input, steps: held }), trigger);
+      await Worker.runReplayHistory({ workflowBundle }, history({ ...input, allocationPatch: true, steps: held }), trigger);
+      await assert.rejects(Worker.runReplayHistory({ workflowBundle },
+        history({ ...input, allocationPatch: true, steps: [{ name: 'poll' }] }), trigger),
+      (error: Error) => error.name === 'DeterminismViolationError');
+    });
+  }
   const heldThenTurn = [{ name: 'holdRecovery', result: 'held' }, { name: 'runRecoveryTurn' }];
   const blocked = [{ name: 'block', result: 'recorded' }, { name: 'resumeBlocked' }];
   // Without the 5b-2A waiter guard, a new execution records `v2-reasoning-waiter-cleanup` and schedules `cancelWaiter`.

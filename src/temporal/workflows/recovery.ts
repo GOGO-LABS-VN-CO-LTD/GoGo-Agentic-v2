@@ -142,6 +142,11 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
   const continueRun = () => continueAsNew<(start: GoalStart & { testTiming?: WorkflowTestTiming }) => Promise<void>>({
     goal: state.goal, reasoningQueue: state.reasoningQueue, continuation: state, ...(testTiming && { testTiming }),
   });
+  const fenceFreshTurn = () => {
+    if (current.turn || !claimedOrdinaryFenced()) return false;
+    begin({ kind: 'poll', anchor: anchor() }, 'GOAL_REASONING_FENCED', 'hard');
+    return true;
+  };
   const newTurn = (trigger: Turn['trigger']) => {
     const generation = ++current.generation;
     current.turn = { trigger, generation, incidentId: uuid4() };
@@ -267,6 +272,10 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         if (next.reasoning && next.reasoningTrigger && (next.reasoningTrigger.sequence !== prior?.trigger.sequence
             || next.reasoningTrigger.token !== prior?.trigger.token)) {
           delete current.nextTurnAt;
+          // Older histories allocated here, polled again, then fenced at dispatch.
+          // Preserve that command order unless this commit records the new patch.
+          if (!prior && !current.incident && !current.through && claimedPath
+              && patched('telegram-claimed-turn-allocation-v2') && fenceFreshTurn()) break;
           newTurn(next.reasoningTrigger);
         }
         break;
@@ -566,10 +575,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         continue;
       }
       if (!current.incident && !current.through && state.reasoning && !task && (current.nextTurnAt ?? 0) <= Date.now()) {
-        if (!current.turn && claimedOrdinaryFenced()) {
-          begin({ kind: 'poll', anchor: anchor() }, 'GOAL_REASONING_FENCED', 'hard');
-          continue;
-        }
+        if (fenceFreshTurn()) continue;
         if (!current.turn && state.reasoningTrigger) newTurn(state.reasoningTrigger);
         if (current.turn) {
           await execute({ operation: { kind: 'reason', anchor: anchor(), turn: current.turn }, budget: initialBudget });

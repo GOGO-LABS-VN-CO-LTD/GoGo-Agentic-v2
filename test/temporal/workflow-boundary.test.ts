@@ -260,6 +260,23 @@ void test('recovery workflow rejects malformed Activity replies before advancing
   }
 });
 
+for (const trigger of ['start_reasoning', 'start_approved_reasoning'] as const) {
+  void test(`#574 claimed ${trigger} holds without allocating an ordinary turn`, async t => {
+    const run = await start(t, false, { planning: 'claimed', phase: trigger === 'start_reasoning' ? 'intake' : 'executing' });
+    await run.reply('poll', { ...pending, control: { kind: trigger } });
+    await run.reply('commit', { kind: 'ok', cursor });
+    // Older drivers poll before dispatch. Observe the actual incident from either path.
+    if (run.activityNames().includes('poll')) await run.reply('poll', idle);
+    assert.deepEqual(run.activityNames(), ['holdRecovery']);
+    const recovery = (await run.state()).recovery;
+    const incident = recovery?.incident ?? assert.fail('missing incident');
+    assert.equal(incident.operation, 'poll');
+    assert.deepEqual([incident.mode, incident.reason, incident.generation], ['hard', 'GOAL_REASONING_FENCED', 1]);
+    assert.equal(incident.turn, undefined);
+    assert.equal(recovery?.turn, undefined);
+  });
+}
+
 async function resumeAfterApproval(t: TestContext, replayBeforePatch = false) {
   const run = await start(t, false, {}, false, replayBeforePatch);
   const commit = async (sequence: number, control: NonNullable<Snapshot['pending']>['control']) => {

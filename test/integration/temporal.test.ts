@@ -467,6 +467,56 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     } finally { await connection.close(); }
   });
 
+  for (const approved of [false, true]) {
+    const trigger = approved ? 'start_approved_reasoning' : 'start_reasoning';
+    await t.test(`#574 claimed Goal fences admitted ${trigger} before allocating a turn`, async () => {
+      const fixture = await reasoningFixture(admin, broker, retryBindings, 'claimed-' + trigger, { approved });
+      const ingress = new GoalIngress(broker, fixture.commands, client, environmentId, { planning: 'claimed' });
+      const submit = (command: object) => ingress.submit(fixture.ownerContext, command);
+      // Queue the intake trigger or the plan before starting the control poller.
+      await submit(fixture.create);
+      if (approved) {
+        await seedPlanCritique(admin, fixture.ownerContext, fixture.plan);
+        await submit(fixture.publish);
+        await submit(fixture.approve);
+      } else await submit(fixture.start);
+      const run = handle(fixture.path);
+      const connection = await NativeConnection.connect({ address: endpoint.address });
+      const worker = () => Worker.create(timedControlOptions({ connection, namespace, environmentId, scope: retryScope,
+        buildId: 'claimed-fence', order: fixture.order, notifyWorkflow: () => Promise.resolve() }));
+      try {
+        const incident = await (await worker()).runUntil(async () => {
+          if (approved) {
+            await stateAt(run, s => s.phase === 'executing' && s.cursor.sequence === fixture.sequence - 1);
+            assert.equal((await inspectHead(fixture.path))?.admission_open, true);
+            await submit(fixture.start);
+          }
+          const state = await stateAt(run, s => !!s.recovery?.incident?.notice);
+          assert.equal(state.planning, 'claimed');
+          assert.equal(state.cursor.sequence, fixture.sequence);
+          assert.equal(state.recovery?.turn, undefined);
+          const held = state.recovery?.incident ?? assert.fail('missing incident');
+          assert.deepEqual([held.mode, held.reason, held.operation, held.turn],
+            ['hard', 'GOAL_REASONING_FENCED', 'poll', undefined]);
+          return held;
+        });
+        await (await worker()).runUntil(async () => {
+          const state = await stateAt(run, s => s.recovery?.kind === 'Parked');
+          assert.deepEqual(state.recovery?.incident, incident);
+          const head = await withConnection(admin, sql => sql.query(
+            'SELECT workflow_fenced, workflow_block FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2', fixture.keys));
+          assert.partialDeepStrictEqual(head.rows, [{ workflow_fenced: true,
+            workflow_block: { id: incident.id, reason: incident.reason, mode: 'hard' } }]);
+          const scheduled = ((await run.fetchHistory()).events ?? []).flatMap(e => e.activityTaskScheduledEventAttributes?.activityType?.name ?? []);
+          assert.ok(scheduled.includes('holdRecovery') && scheduled.includes('recordRecovery'));
+          assert.deepEqual(scheduled.filter(name => ['reason', 'runRecoveryTurn', 'cancelWaiter', 'cleanupRecovery'].includes(name)), []);
+        });
+      } finally {
+        try { await run.terminate(); } finally { await connection.close(); }
+      }
+    });
+  }
+
   await t.test('G3-27 ordered admission reports changed evidence in one hard incident', async st => {
     const f = await reasoningFixture(admin, broker, retryBindings, 'g3-stale-admission', { approved: true });
     const ingress = new GoalIngress(broker, f.commands, client, environmentId);

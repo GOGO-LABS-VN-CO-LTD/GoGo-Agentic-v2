@@ -1,7 +1,9 @@
-import { X509Certificate } from 'node:crypto';
+import { generateKeyPairSync, sign, X509Certificate } from 'node:crypto';
+import type { KeyObject } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import type { SignedIdentityClaims } from '../../src/contracts/worker-proof.ts';
 import { audience, imageDigest, routePin, workerUri, writeBrainMaterial } from '../brain/reasoning-worker-brain-fixture.ts';
 import { writeClaimedIpcPins } from './attester-pin.ts';
 
@@ -9,6 +11,14 @@ import { writeClaimedIpcPins } from './attester-pin.ts';
 // control root: references only (`reasoningCommission`) and, for the tests that read custody, the files themselves
 // (`writeReasoningCustody`: service-owned 0600 files in 0700 directories, real certificates, a loopback DSN).
 export const reasoningWorker = Object.freeze({ actorId: 'worker', principalId: 'worker' });
+// 5b-2A Q1b: the worker-proof issuer of these tests (one Ed25519 pair per process) and the commissioned external ID.
+export const workerProofIssuer = generateKeyPairSync('ed25519');
+export const reasoningWorkerExternalId = 'telegram-reasoning-worker';
+export const workerProofPublicPem = workerProofIssuer.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+// A signed worker proof (`{claims, signature}` as JSON), signed like the G5 issuer: Ed25519 over the claims' digest.
+export function signWorkerProof(claims: SignedIdentityClaims, key: KeyObject = workerProofIssuer.privateKey) {
+  return JSON.stringify({ claims, signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url') });
+}
 export const brainBrokerUri = 'urn:gogo:brain-broker';
 export const brainIngressUri = 'urn:gogo:brain-ingress';
 
@@ -23,7 +33,8 @@ export function reasoningCommission(root: string, runtimeRoot: string) {
     claimedIpc: writeClaimedIpcPins(root),
     reasoning: {
       custodyRoot: root,
-      worker: { ...reasoningWorker, credentialFile: join(secrets, 'worker.credential') },
+      worker: { ...reasoningWorker, credentialFile: join(secrets, 'worker.credential'), externalId: reasoningWorkerExternalId,
+        proofPublicKeySpkiPem: workerProofPublicPem },
       appDsnFile: join(secrets, 'app.dsn'),
       journal: { directory: join(root, 'journal'), witness: join(root, 'witness.json'), keyFile: join(secrets, 'journal.key') },
       brain: {
@@ -32,7 +43,7 @@ export function reasoningCommission(root: string, runtimeRoot: string) {
         ingress: { ...files, caFingerprint: 'a'.repeat(64), peerUri: brainIngressUri, socket: join(root, 'ingress.sock') },
         routes,
       },
-      // One key per capability (store seal+open, Goal artifacts seal, observation seal, snapshot open), base64 of 32 bytes.
+      // One key per capability (store seal+open, Goal artifacts seal, observation seal+open, snapshot open), base64 of 32 bytes.
       artifactKeys: {
         store: { keyId: 'reasoning-store-v1', file: join(secrets, 'store.key'), encoding: 'base64' as const },
         goalArtifacts: { keyId: 'goal-artifacts-v1', file: join(secrets, 'goal-artifacts.key'), encoding: 'base64' as const },

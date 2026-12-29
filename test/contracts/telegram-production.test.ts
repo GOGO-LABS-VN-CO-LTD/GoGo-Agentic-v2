@@ -205,7 +205,7 @@ const installed = () => ({
 const reasoningPorts = (brain: unknown = { broker: {}, ingress: {}, routes: {} }) => ({ brain, verifyWorker: workerSession,
   journal: { head: () => Promise.resolve({ ...genesis }) },
   claimedPlanning: { binding: port, open: port }, claimedSteps: { observation: { keyId: 'claimed-observation-v1',
-    encryption: { seal: port } }, receipts: { verify: port }, plannerDispatch: port, criticDispatch: port,
+    encryption: { seal: port, open: port } }, receipts: { verify: port }, plannerDispatch: port, criticDispatch: port,
   attester: attesterTestPin } });
 
 // I6d slice 1 F-03 (Astra ruling 3): before polling, every provisioned grant reference is read back from the
@@ -801,7 +801,7 @@ void test('#574 I6d the reasoning preload configures the worker from its own dep
     [deployment(reasoning({ claimedSteps: undefined })), env, 'telegram_production_claimed_bundle'],
     // Review F-05: the synthesis observation seals under another purpose's commissioned key (the snapshot key).
     [deployment(reasoning({ claimedSteps: { ...(base.claimedSteps as Record<string, unknown>),
-      observation: { keyId: commission.reasoning.artifactKeys.snapshot.keyId, encryption: { seal: port } } } })), env,
+      observation: { keyId: commission.reasoning.artifactKeys.snapshot.keyId, encryption: { seal: port, open: port } } } })), env,
     'telegram_production_claimed_bundle'],
     [deployment(null), env, 'telegram_production_installation_unavailable'],
     [{ ...deployment(), config: { ...config, temporal: undefined } }, env, 'telegram_production_config'],
@@ -912,8 +912,8 @@ const { installTelegramReasoning } = await import(${JSON.stringify(url('../../sr
 const { rolePolicyDigest } = await import(${JSON.stringify(url('../../src/contracts/policy.ts'))});
 const { attesterTestPin } = await import(${JSON.stringify(url('../fixtures/attester-pin.ts'))});
 const fn = () => Promise.resolve(undefined);
-const reasoning = { ...integrationDeployment(), claimedPlanning: { binding: () => undefined, open: fn },
-  claimedSteps: { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn } }, receipts: { verify: fn },
+const reasoning = { ...integrationDeployment(), collector: { open: fn }, claimedPlanning: { binding: () => undefined, open: fn },
+  claimedSteps: { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn, open: fn } }, receipts: { verify: fn },
     plannerDispatch: fn, criticDispatch: fn, attester: attesterTestPin } };
 const base = JSON.parse(readFileSync(process.env.TG_REASONING_CONFIG, 'utf8'));
 const config = { ...base, environmentId: reasoning.policy.environmentId, scope: reasoning.scope, rolePolicy: reasoning.policy.rolePolicy,

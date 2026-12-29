@@ -434,6 +434,34 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
   assert.deepEqual(await head(), before);
   assert.deepEqual(await effects(), boundEffects);
   await restoreAuthorization();
+  // I6d 5b-2A (tgp1b-i6d5b2-ruling.md Q4): the worker's `plan.publish` caller grant is the live resolver of its own attempts
+  // (TelegramPlanningAttempts.grant) over the same TenantContext as its Commands (claimedWorkerCommands composes it so).
+  // Exactly the attempt's publish pin for this worker and plan; nothing for another context object, another plan or another
+  // operation; with the pin revoked the publish is denied at the gate and nothing moves.
+  const { planning: liveGrants } = claimedAttemptPorts(attempt);
+  const publishRequest = (planId: string, operation = 'plan.publish') => ({ version: 1, operation, purpose: 'planning',
+    resource: { kind: 'plan', scope: goal.scope, resourceId: planId } }) as unknown as Parameters<typeof liveGrants.grant>[1];
+  assert.deepEqual(await liveGrants.grant(worker, publishRequest(claimRef.planId)), receipt.grant);
+  assert.equal(await liveGrants.grant({ ...worker }, publishRequest(claimRef.planId)), undefined);
+  assert.equal(await liveGrants.grant(worker, publishRequest('tgp-plan-' + 'f'.repeat(64))), undefined);
+  assert.equal(await liveGrants.grant(worker, publishRequest(claimRef.planId, 'plan.approve')), undefined);
+  // The revoke is a policy change (forward-only epoch); the restore bypasses the forward-only trigger as superuser.
+  const revokeEpoch = (delta: 1 | -1) => withConnection(admin, client => transaction(client, async sql => {
+    if (delta < 0) await sql.query('SET LOCAL session_replication_role = replica');
+    const { rowCount } = await sql.query('UPDATE v2.grant_epochs SET revoke_epoch = revoke_epoch + $3 WHERE scope_id = $1 AND grant_id = $2',
+      [scope, receipt.grant.grantId, delta]);
+    assert.equal(rowCount, 1);
+  }));
+  const grantDenied = (error: unknown) => {
+    const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown };
+    return /grant|revoke/u.test(String(code ?? message));
+  };
+  await revokeEpoch(1);
+  try {
+    await assert.rejects(claimedWorkerCommands(attempt).execute(worker, command), grantDenied);
+  } finally { await revokeEpoch(-1); }
+  assert.deepEqual(await head(), before);
+  assert.deepEqual(await effects(), boundEffects);
   // Publish first: the publish holds its fences and the Goal head (paused once the resolver holds them); the revoke waits
   // on it, the publish commits once, then the revoke commits.
   const publishHeld = holdInTransaction('publish-first');

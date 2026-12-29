@@ -11,6 +11,7 @@ import { z } from 'zod';
 import { SignedDeploymentTransitionSchema, SignedTelegramTransitionSchema } from '../src/contracts/deployment-transition.ts';
 import { canonicalDigest, canonicalize, sha256 } from '../src/contracts/digests.ts';
 import { pilotEnvironmentId } from '../src/contracts/g5-pilot-policy.ts';
+import { SignedIdentityProofSchema, signedIdentityProofValid } from '../src/contracts/worker-proof.ts';
 import { ToolManifestSchema } from '../src/contracts/expansion.ts';
 import { rolePolicyDigest, RolePolicySchema } from '../src/contracts/policy.ts';
 import { digest, DomainDenial, id, ProductSchema, revision, sameScope, sameSubject, SubjectSchema } from '../src/contracts/scope.ts';
@@ -41,12 +42,8 @@ const bindingSchema = z.strictObject({
   subject: SubjectSchema, externalId: z.string().min(1).max(512), epoch: revision,
   proofFile: z.string().min(1), publicKeyFile: z.string().min(1),
 });
-const proofClaims = z.strictObject({
-  channel: z.enum(['cli', 'worker']), externalId: bindingSchema.shape.externalId,
-  sessionId: id, subject: SubjectSchema, scope: ProductSchema, environmentId: id,
-  policyDigest: digest, expiresAt: z.iso.datetime(),
-});
-const proofSchema = z.strictObject({ claims: proofClaims, signature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u) });
+// The signed proof schema and its signature/lifetime check are shared with the production Telegram reasoning worker.
+const proofSchema = SignedIdentityProofSchema;
 export const configSchema = z.strictObject({
   environmentId: id, rolePolicy: RolePolicySchema, policyDigest: digest, scope: ProductSchema,
   identities: z.strictObject({ owner: bindingSchema.partial({ publicKeyFile: true }), worker: bindingSchema }),
@@ -117,14 +114,10 @@ export async function verifiedIdentity(config: PilotConfig, role: 'owner' | 'wor
   const proof = proofSchema.parse(JSON.parse((await readPilotSecret(binding.proofFile)).toString('utf8')));
   const { claims } = proof;
   const channel: 'cli' | 'worker' = role === 'owner' ? 'cli' : 'worker';
-  const valid = () => {
-    const ttl = Date.parse(claims.expiresAt) - Date.now();
-    return key.asymmetricKeyType === 'ed25519' && ttl > 0 && ttl <= 30 * 60_000
-      && claims.channel === channel && claims.externalId === binding.externalId
-      && sameSubject(claims.subject, binding.subject) && sameScope(claims.scope, config.scope)
-      && claims.environmentId === config.environmentId && claims.policyDigest === config.policyDigest
-      && verify(null, Buffer.from(canonicalDigest(claims), 'ascii'), key, Buffer.from(proof.signature, 'base64url'));
-  };
+  const valid = () => claims.channel === channel && claims.externalId === binding.externalId
+    && sameSubject(claims.subject, binding.subject) && sameScope(claims.scope, config.scope)
+    && claims.environmentId === config.environmentId && claims.policyDigest === config.policyDigest
+    && signedIdentityProofValid(key, proof);
   requireCheck(valid(), role + '_credential');
   return { key, proof, verify: (credential: typeof proof) => {
     requireCheck(credential === proof && valid(), role + '_credential');

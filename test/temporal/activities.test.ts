@@ -9,10 +9,10 @@ import type { NativeConnection } from '@temporalio/worker';
 import { z } from 'zod';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
-import { controlActivities, reasoningActivities, restoreCancellation } from '../../src/temporal/activities.ts';
+import { claimedOnlyActivities, claimedOrdinaryRefusal, controlActivities, reasoningActivities, restoreCancellation } from '../../src/temporal/activities.ts';
 import type { RunReasoning } from '../../src/temporal/activities.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
-import { goalWorkerOptions } from '../../src/temporal/worker.ts';
+import { claimedGoalWorkerOptions, goalWorkerOptions } from '../../src/temporal/worker.ts';
 import { gogo } from '../contracts/fixtures.ts';
 import { pathFor, workerContext } from '../integration/temporal-fixture.ts';
 
@@ -88,6 +88,42 @@ void test('production Goal workers do not register the scheduler claim fixture a
       assert.equal(Object.hasOwn(options.activities, 'claimScheduledTask'), false);
       assert.equal(Object.hasOwn(options.activities, 'admitScheduledTask'), false);
     }
+  } finally { await connection.close(); }
+});
+
+// I6d 5b-2A (tgp1b-i6d5b2a-qab.md Q-B): the production Telegram claimed-only poller registers the real claimed planning
+// step and a non-retryable refusal for every ordinary reasoning activity, on the reasoning queue and build ID. Each
+// refusal is raised before any claim, read or provider start: called directly with a well-formed ordinary input, none
+// touches the order, the database or the claimed runner.
+void test('#574 I6d 5b-2A the claimed-only poller refuses every ordinary reasoning activity before any side effect', async () => {
+  const broker = new ConnectionBroker({ connect: () => assert.fail('unexpected DB operation'), end: () => Promise.resolve() },
+    { head: () => assert.fail('unexpected journal read') });
+  const order = new GoalOrder(broker, workerContext, gogo, new Commands(broker));
+  let runs = 0;
+  const runner = () => { runs++; return assert.fail('unexpected claimed step'); };
+  const activities = claimedOnlyActivities(order, runner);
+  assert.deepEqual(Object.keys(activities).sort(), ['cancelWaiter', 'claimedPlanningStep', 'cleanupRecovery', 'reason', 'runRecoveryTurn']);
+  const anchor = { ref: { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' }, cursor: { sequence: 1, token: 'c'.repeat(64) } };
+  const env = new MockActivityEnvironment();
+  for (const name of ['reason', 'cancelWaiter', 'runRecoveryTurn', 'cleanupRecovery'] as const) {
+    const call = activities[name] as (...args: unknown[]) => Promise<unknown>;
+    await assert.rejects(env.run(() => call(anchor, { turnId: 'turn-1' })), (error: unknown) => error instanceof ApplicationFailure
+      && error.message === claimedOrdinaryRefusal && error.type === 'GOAL_REASONING_FENCED' && error.nonRetryable, name);
+  }
+  assert.equal(runs, 0);
+  const connection = Connection.lazy();
+  try {
+    const config = { connection: connection as unknown as NativeConnection, namespace: 'gogo-telegram-production', environmentId: 'tg-production',
+      scope: gogo, buildId: 'reasoning-1', identity: 'telegram-reasoning', order, claimed: runner };
+    const options = claimedGoalWorkerOptions(config);
+    const ordinary = goalWorkerOptions({ ...config, notifyWorkflow: () => Promise.resolve() }, () => assert.fail('unexpected reasoning call'));
+    // The claimed-only poller takes the ordinary reasoning worker's namespace, queue and build ID, runs no workflow code,
+    // no relay plugin, and registers exactly the claimed step and the four refusals.
+    assert.deepEqual([options.namespace, options.taskQueue, options.buildId], [ordinary.namespace, ordinary.taskQueue, ordinary.buildId]);
+    assert.equal(options.workflowsPath, undefined);
+    assert.equal(options.plugins, undefined);
+    assert.deepEqual(Object.keys(options.activities ?? {}).sort(), Object.keys(activities).sort());
+    assert.throws(() => claimedGoalWorkerOptions({ ...config, claimed: undefined as never }), { message: 'claimed_step_port_required:runner' });
   } finally { await connection.close(); }
 });
 

@@ -5,11 +5,11 @@ import { createBrainIngressClient } from '../brain/ingress-ipc-client.ts';
 import { createBrainCredentialProvider } from '../brain/issuance.ts';
 import { id } from '../contracts/scope.ts';
 import { postgresPool } from '../persistence/postgres.ts';
-import { createGoalWorker, runGoalWorkers } from '../temporal/worker.ts';
+import { createClaimedGoalWorker, createGoalWorker, runGoalWorkers } from '../temporal/worker.ts';
 import { requireCurrentInventoryPin, verifiedBrainConfig } from './reasoning-worker-brain.ts';
 import { reasoningWorkerDeployment } from './reasoning-worker-config.ts';
 import type { ReasoningWorkerDeployment } from './reasoning-worker-config.ts';
-import { reasoningRuntime, reasoningWorkerPorts } from './reasoning-worker-runtime.ts';
+import { claimedReasoningRuntime, claimedReasoningWorkerPorts, reasoningRuntime, reasoningWorkerPorts } from './reasoning-worker-runtime.ts';
 import type { ReasoningBrainPorts } from './reasoning-worker-runtime.ts';
 
 // The standalone reasoning worker entry. It binds the real G8 route factory, so it exports nothing (#576 F-01); the
@@ -39,8 +39,11 @@ async function realBrainPorts(deployment: ReasoningWorkerDeployment): Promise<Re
 
 async function run() {
   const deployment = reasoningWorkerDeployment();
-  const checked = reasoningWorkerPorts(deployment, undefined);
-  const ports = { ...checked, brain: await realBrainPorts(deployment) };
+  // I6d 5b-2A (Q2b): the Telegram installation's claimed-only profile checks its claimed bundles; the standalone
+  // deployment keeps the ordinary checks. Both bind the real G8 Brain ports afterwards, before any pool.
+  const claimedPorts = deployment.mode === 'telegram-claimed' ? claimedReasoningWorkerPorts(deployment, undefined) : undefined;
+  const ordinaryPorts = deployment.mode === 'telegram-claimed' ? undefined : reasoningWorkerPorts(deployment, undefined);
+  const brain = await realBrainPorts(deployment);
   const namespace = required('V2_TEMPORAL_NAMESPACE');
   const address = required('V2_TEMPORAL_ADDRESS');
   const buildId = id.parse(required('V2_REASONING_BUILD_ID'));
@@ -50,9 +53,19 @@ async function run() {
   const pool = postgresPool(deployment.database?.dsn ?? required('V2_REASONING_APP_DB'), 4);
   try {
     // I6d slice 5 F-02: the pin must name the current inventory receipt before anything else touches the database.
-    await requireCurrentInventoryPin(pool, deployment.policy.environmentId, ports.brain.inventoryDigest);
+    await requireCurrentInventoryPin(pool, deployment.policy.environmentId, brain.inventoryDigest);
     // I6d 5b-1: the installation's own readiness (the Telegram profile: worker identity, membership, signed manifest).
     await deployment.readiness?.(pool);
+    if (deployment.mode === 'telegram-claimed' && claimedPorts) {
+      const { scope, order, environmentId, claimed } = await claimedReasoningRuntime(deployment, { ...claimedPorts, brain }, pool);
+      const connection = await NativeConnection.connect({ address });
+      try {
+        await runGoalWorkers([await createClaimedGoalWorker({ connection, namespace, scope, buildId, order, identity, environmentId, claimed })]);
+      } finally { await connection.close(); }
+      return;
+    }
+    if (deployment.mode === 'telegram-claimed' || !ordinaryPorts) throw new Error('reasoning_worker_mode_required');
+    const ports = { ...ordinaryPorts, brain };
     const { scope, order, runtime, environmentId, claimed } = await reasoningRuntime(deployment, ports, pool);
     const connection = await NativeConnection.connect({ address });
     try {

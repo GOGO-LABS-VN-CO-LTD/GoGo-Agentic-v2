@@ -53,6 +53,12 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
   // at start) plans through the claimed steps on the reasoning queue, under this marker. A history without the snapshot
   // field never calls it, so pilot and earlier histories replay unchanged.
   const claimedPath = state.planning === 'claimed' && patched('telegram-claimed-planning-v1');
+  // I6d 5b-2A (tgp1b-i6d5b2a-qab.md Q-B): a claimed Goal plans only through the claimed steps. Under this marker an ordinary
+  // reasoning trigger (start_reasoning, start_approved_reasoning) records a durable hard incident GOAL_REASONING_FENCED
+  // before any turn exists, and the shared dispatch never schedules runRecoveryTurn for it (retry and redrive included).
+  // Inspection and readback of a turn dispatched before the marker are unchanged; a history without it replays unchanged.
+  // Read only where ordinary work would start, so a claimed Goal that never meets an ordinary trigger records no marker.
+  const claimedOrdinaryFenced = () => claimedPath && patched('telegram-claimed-ordinary-refused-v1');
   const claimed = proxyActivities<ClaimedActivities>({
     taskQueue: state.reasoningQueue, ...activityDefaults.reasoning, ...testTiming?.reasoning,
     retry: { ...activityDefaults.reasoning.retry, ...testTiming?.reasoningRetry },
@@ -388,6 +394,10 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         if (!root.consideredCancelled) throw new Error('missing_root_cancellation');
         break;
       case 'reason': {
+        if (claimedOrdinaryFenced()) {
+          begin(operation, 'GOAL_REASONING_FENCED', 'hard', operation.turn);
+          break;
+        }
         const started: NonNullable<typeof task> = { scope: new CancellationScope(), operation };
         current.reasonOperation = operation;
         task = started;
@@ -556,6 +566,10 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         continue;
       }
       if (!current.incident && !current.through && state.reasoning && !task && (current.nextTurnAt ?? 0) <= Date.now()) {
+        if (!current.turn && claimedOrdinaryFenced()) {
+          begin({ kind: 'poll', anchor: anchor() }, 'GOAL_REASONING_FENCED', 'hard');
+          continue;
+        }
         if (!current.turn && state.reasoningTrigger) newTurn(state.reasoningTrigger);
         if (current.turn) {
           await execute({ operation: { kind: 'reason', anchor: anchor(), turn: current.turn }, budget: initialBudget });

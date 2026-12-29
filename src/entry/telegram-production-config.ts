@@ -18,10 +18,11 @@ import type { TelegramIntakeRoute } from '../persistence/telegram-intake.ts';
 import type { TelegramBotTransport } from '../telegram/get-updates.ts';
 import type { TelegramHttps } from '../telegram/host-transport.ts';
 import type { OwnerNoticeReceiver } from '../temporal/worker.ts';
-import type { ReasoningWorkerDeployment } from './reasoning-worker-config.ts';
+import type { ClaimedReasoningWorkerDeployment } from './reasoning-worker-config.ts';
 import { ManagedTelegramBotSchema } from './telegram-config.ts';
 import type { ManagedTelegramBot } from './telegram-config.ts';
 import { ProductionPlanningProvidersSchema } from './production-planning.ts';
+import { parseG5WorkerPublicKey } from '../persistence/g5-owner-key.ts';
 
 const absolute = z.string().refine(path => isAbsolute(path) && resolve(path) === path && path !== '/');
 // A PostgreSQL role or database name that a DSN can carry without quoting.
@@ -39,18 +40,24 @@ const ipcClientPin = z.strictObject({ caFile: absolute, caFingerprint: digest, c
 const brainClientRef = z.strictObject({ caFile: absolute, caFingerprint: digest, certFile: absolute, keyFile: absolute,
   clientUri: ipcPeerUri, peerUri: ipcPeerUri, socket: absolute });
 // Purpose-scoped artifact keys (I6d 5b-1 review F-05/F-06): one key per capability the reasoning process needs, each
-// usable only for what its purpose allows. The reasoning store seals and opens; the Goal artifact intake and the synthesis
-// observation seal only; the claimed planning snapshot opens only (snapshot-only `open`). Every key file holds the
+// usable only for what its purpose allows. The reasoning store seals and opens; the Goal artifact intake seals only; the
+// synthesis observation store seals and opens (5b-2A Q-A: settle() opens its own sealed envelope); the claimed planning
+// snapshot opens only (snapshot-only `open`). Every key file holds the
 // base64 of exactly 32 bytes (AES-256-GCM, `ArtifactEncryption`).
 export const telegramReasoningKeyCapabilities = Object.freeze({
-  store: ['seal', 'open'], goalArtifacts: ['seal'], observation: ['seal'], snapshot: ['open'],
+  store: ['seal', 'open'], goalArtifacts: ['seal'], observation: ['seal', 'open'], snapshot: ['open'],
 } as const);
 export type TelegramReasoningKeyPurpose = keyof typeof telegramReasoningKeyCapabilities;
 const artifactKeyRef = z.strictObject({ keyId: id, file: absolute, encoding: z.literal('base64') });
 const TelegramReasoningCommissionSchema = z.strictObject({
   custodyRoot: absolute,
-  // The worker identity the reasoning process must resolve to, and its credential.
-  worker: z.strictObject({ actorId: id, principalId: id, credentialFile: absolute }),
+  // The worker identity the reasoning process must resolve to, and its credential. I6d 5b-2A (tgp1b-i6d5b2-ruling.md Q1b):
+  // the credential file holds a signed Ed25519 worker proof `{claims, signature}`; `externalId` is its identity binding
+  // and `proofPublicKeySpkiPem` the issuer's public key, pinned here in the root-owned config and parsed as Ed25519 SPKI.
+  worker: z.strictObject({ actorId: id, principalId: id, credentialFile: absolute, externalId: z.string().min(1).max(512),
+    proofPublicKeySpkiPem: z.string().max(512).refine(pem => {
+      try { parseG5WorkerPublicKey(Buffer.from(pem, 'utf8')); return true; } catch { return false; }
+    }) }),
   // F-03: the one DSN source of the reasoning process, validated and used for its pool.
   appDsnFile: absolute,
   // Its own denial journal (directory, witness and HMAC key), apart from the control process's.
@@ -256,11 +263,12 @@ export type TelegramProductionDeployment = {
 // I6d 5b-1 review F-08 (Q3 ruling): what the reasoning factory supplies. The installation owns `brain`,
 // `workerCredential`, `journal`, `database` and `readiness` (from the reasoning custody), and the loader adds the two
 // claimed bundles from their own adapters; a factory supplies neither.
-export type TelegramReasoningInstalled = 'brain' | 'workerCredential' | 'journal' | 'database' | 'readiness';
-export type TelegramReasoningFactoryOutput = Omit<ReasoningWorkerDeployment, TelegramReasoningInstalled | 'claimedPlanning' | 'claimedSteps'>;
+// I6d 5b-2A (Q2b): the installation also sets the claimed-only profile discriminant (`mode: 'telegram-claimed'`).
+export type TelegramReasoningInstalled = 'brain' | 'workerCredential' | 'journal' | 'database' | 'readiness' | 'mode';
+export type TelegramReasoningFactoryOutput = Omit<ClaimedReasoningWorkerDeployment, TelegramReasoningInstalled | 'claimedPlanning' | 'claimedSteps'>;
 export type TelegramReasoningDeployment = {
   config: unknown;
-  reasoning: TelegramReasoningFactoryOutput & Required<Pick<ReasoningWorkerDeployment, 'claimedPlanning' | 'claimedSteps'>>;
+  reasoning: TelegramReasoningFactoryOutput & Pick<ClaimedReasoningWorkerDeployment, 'claimedPlanning' | 'claimedSteps'>;
 };
 
 // I6d slice 1: what the doctor may learn about another service's key file. Metadata and an access probe only: the doctor

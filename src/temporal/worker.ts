@@ -7,7 +7,7 @@ import type { Product } from '../contracts/scope.ts';
 import { id } from '../contracts/scope.ts';
 import type { GoalOrder, WorkflowNotice } from './store.ts';
 import { withTimeout } from '../persistence/postgres.ts';
-import { controlActivities, reasoningActivities } from './activities.ts';
+import { claimedOnlyActivities, controlActivities, reasoningActivities } from './activities.ts';
 import type { ClaimedStepRunner, RunReasoning } from './activities.ts';
 import { workflowQueues } from './wire.ts';
 import { workflowDispatchCheck } from './ingress.ts';
@@ -78,6 +78,24 @@ export function goalWorkerOptions(config: WorkerConfig & Partial<ControlWorkerCo
       maxConcurrentActivityTaskExecutions: 1 }
       : { workflowsPath, activities: controlActivities(config.order), maxConcurrentActivityTaskExecutions: 4 }),
   };
+}
+
+// I6d 5b-2A (tgp1b-i6d5b2a-qab.md Q-B): the production Telegram claimed-only reasoning poller, on the profile's own
+// namespace, reasoning queue and reasoning build ID. It registers the real claimed planning step and a non-retryable
+// refusal for every ordinary reasoning activity; it constructs no ordinary activity, provider slot or launcher.
+export function claimedGoalWorkerOptions(config: Omit<WorkerConfig, 'claimed'> & { claimed: ClaimedStepRunner }): WorkerOptions {
+  if (typeof config.claimed !== 'function') throw new Error('claimed_step_port_required:runner');
+  const queues = workflowQueues(config.environmentId, config.scope);
+  return {
+    connection: config.connection, namespace: config.namespace, buildId: id.parse(config.buildId), taskQueue: queues.reasoning,
+    ...(config.identity && { identity: config.identity }),
+    shutdownGraceTime: '20 seconds', shutdownForceTime: '30 seconds',
+    activities: claimedOnlyActivities(config.order, config.claimed), maxConcurrentActivityTaskExecutions: 1,
+  };
+}
+
+export function createClaimedGoalWorker(config: Parameters<typeof claimedGoalWorkerOptions>[0]): Promise<Worker> {
+  return Worker.create(claimedGoalWorkerOptions(config));
 }
 
 export async function runGoalWorkers(workers: readonly Worker[]): Promise<void> {

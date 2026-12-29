@@ -114,8 +114,12 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
     }
     return 'recorded';
   };
+  // I6d 5b-2A (Q-B): a claimed Goal has no ordinary reasoning waiter, and its claimed-only poller refuses `cancelWaiter`;
+  // under the marker the fence write is followed by the resume check, never a waiter cleanup.
+  const claimedOrdinaryFenced = () => state.planning === 'claimed' && patched('telegram-claimed-ordinary-refused-v1');
   const cleanupWaiter = async () => {
     const trigger = state.reasoningTrigger;
+    if (trigger && claimedOrdinaryFenced()) return;
     if (trigger && patched('v2-reasoning-waiter-cleanup')) {
       await retryTransition('cancelWaiter', () => validateActivityReply('cancelWaiter', actions.cancelWaiter({ ...anchor(), trigger })));
     }
@@ -268,6 +272,12 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
         continue;
       }
       if (state.reasoning && !state.admission && !work && Date.now() >= nextReasoningAt) {
+        // I6d 5b-2A (tgp1b-i6d5b2a-qab.md Q-B): a claimed Goal never runs ordinary reasoning on this driver either. The
+        // marker is read only for a claimed snapshot, so every other history replays unchanged.
+        if (claimedOrdinaryFenced()) {
+          beginBlock('GOAL_REASONING_FENCED');
+          continue;
+        }
         const trigger = state.reasoningTrigger;
         const current: ReasoningWork = { scope: new CancellationScope(), done: false, stalled: false,
           input: trigger ? { ...anchor(), trigger } : anchor() };

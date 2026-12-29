@@ -21,7 +21,7 @@ import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { PolicyRequest } from '../../src/contracts/policy.ts';
 import { EvidenceRefSchema, sameScope } from '../../src/contracts/scope.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
-import type { ReasoningWorkerDeployment } from '../../src/entry/reasoning-worker-config.ts';
+import type { OrdinaryReasoningWorkerDeployment } from '../../src/entry/reasoning-worker-config.ts';
 import { DockerLauncher, dockerClient } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
@@ -125,7 +125,7 @@ function journal(directory: string, key: Buffer) {
 function artifactAdapters(config: FixtureConfig, pool: ConnectionPool) {
   const scope = entryScope(config.handoff, config.br07 !== undefined);
   const encryption = new ArtifactEncryption(() => Promise.resolve(Buffer.from(config.key, 'hex')));
-  const goalArtifacts: ReasoningWorkerDeployment['goalArtifacts'] = { pool, encryption, resolve: (_context, goal) => {
+  const goalArtifacts: OrdinaryReasoningWorkerDeployment['goalArtifacts'] = { pool, encryption, resolve: (_context, goal) => {
     const fixture = config.cases[goal.path.goalId];
     assert.ok(sameScope(goal.path.scope, scope) && fixture);
     return Promise.resolve([{ ...fixture.artifact, bytes: Buffer.from(fixture.text ?? source) }]);
@@ -139,7 +139,7 @@ function artifactAdapters(config: FixtureConfig, pool: ConnectionPool) {
 
 function bindings(config: FixtureConfig) {
   const decisions = config.cases;
-  const grant: ReasoningWorkerDeployment['grant'] = (context, request) =>
+  const grant: OrdinaryReasoningWorkerDeployment['grant'] = (context, request) =>
     Promise.resolve(config.grants[grantKey(context.principal.subject.principalId, request.operation, request.resource)]);
   const commands: CommandAuthority = {
     resolvePlanDigests: () => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash }),
@@ -169,11 +169,11 @@ export function controlDeployment(config = readConfig()) {
       return Promise.resolve({ channel: 'worker', externalId: credential, sessionId: 'worker-entry-service' });
     },
     grant, commands, goalArtifacts, recovery,
-  } satisfies { recovery: GoalArtifactAccess['recovery'] } & Pick<ReasoningWorkerDeployment, 'policy' | 'journal' | 'scope' | 'workerCredential' | 'verifyWorker' | 'grant' | 'commands' | 'goalArtifacts'>;
+  } satisfies { recovery: GoalArtifactAccess['recovery'] } & Pick<OrdinaryReasoningWorkerDeployment, 'policy' | 'journal' | 'scope' | 'workerCredential' | 'verifyWorker' | 'grant' | 'commands' | 'goalArtifacts'>;
 }
 
 // Loaded by the production entry in each child. Only OpenRouter's HTTP transport is substituted.
-export function integrationDeployment(): ReasoningWorkerDeployment {
+export function integrationDeployment(): OrdinaryReasoningWorkerDeployment {
   const config = readConfig();
   const identity = process.env.V2_REASONING_IDENTITY;
   assert.ok(identity);

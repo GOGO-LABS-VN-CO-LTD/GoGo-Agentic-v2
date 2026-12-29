@@ -229,7 +229,7 @@ export async function claimedCriticHarness(attempt: ClaimedAttempt, { turns, fac
     transport };
 }
 
-// The worker's Commands as the reasoning worker composes it: the attempt's publish grant for `plan.publish` and the claimed
+// The worker's Commands as the reasoning worker composes it: the live publish grant of its attempts (I6d 5b-2A Q4) and the claimed
 // resolver wired into claimedCommandAuthority, its review reading on the publish transaction with the snapshot key only.
 // `afterFence`: a test barrier once the publish transaction holds the attempt's fences and Goal head.
 export function claimedWorkerCommands(attempt: ClaimedAttempt, afterFence?: (sql: Sql) => Promise<void>) {
@@ -241,9 +241,9 @@ export function claimedWorkerCommands(attempt: ClaimedAttempt, afterFence?: (sql
 // composition (a restart).
 export function claimedWorkerComposition(attempt: ClaimedAttempt, afterFence?: (sql: Sql) => Promise<void>,
   authority?: CommandAuthority) {
-  const { workerBroker, worker, binding, receipt, decrypt } = attempt;
-  const { commands, evidence } = claimedPlanningComposition({ broker: workerBroker, worker, policy: { gate: new PolicyGate(workerBroker),
-    grant: (_caller, { operation }) => Promise.resolve(operation === 'plan.publish' ? receipt.grant : undefined) }, intake: emptyGoalIntake,
+  const { workerBroker, worker, binding, decrypt } = attempt;
+  // I6d 5b-2A (Q4): the live caller grant of the worker's own attempts, as claimedReasoningRuntime wires it.
+  const { commands, evidence } = claimedPlanningComposition({ broker: workerBroker, worker, policy: claimedAttemptPorts(attempt).policy, intake: emptyGoalIntake,
     authority, ports: { binding: () => binding, open: snapshotOnly(decrypt), ...(afterFence && { afterFence }) } });
   assert.ok(evidence);
   return { commands, evidence };

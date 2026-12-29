@@ -242,3 +242,16 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWo
     }, 'cleanup'),
   };
 }
+
+// I6d 5b-2A (tgp1b-i6d5b2a-qab.md Q-B): the production Telegram claimed-only reasoning poller. It runs the real claimed
+// planning step and nothing else. The workflow never schedules ordinary work for a claimed Goal (the
+// `telegram-claimed-ordinary-refused-v1` fence); should an ordinary activity still reach this queue, each one refuses
+// non-retryably before any claim, read or side effect, so the Goal blocks as fenced instead of waiting on it.
+export const claimedOrdinaryRefusal = 'telegram_claimed_ordinary_refused';
+const refuseOrdinary = (): Promise<never> =>
+  Promise.reject(ApplicationFailure.nonRetryable(claimedOrdinaryRefusal, 'GOAL_REASONING_FENCED'));
+export function claimedOnlyActivities(order: Pick<GoalOrder, 'claimedCreate'>, runner: ClaimedStepRunner)
+  : ReasoningActivities & Pick<RecoveryActivities, 'runRecoveryTurn' | 'cleanupRecovery'> & ClaimedActivities {
+  return { ...claimedActivities(order, runner), reason: refuseOrdinary, cancelWaiter: refuseOrdinary,
+    runRecoveryTurn: refuseOrdinary, cleanupRecovery: refuseOrdinary };
+}

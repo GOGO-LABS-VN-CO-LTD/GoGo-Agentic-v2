@@ -442,7 +442,8 @@ async function publish(ports: ClaimedStepPorts, create: PlanningClaimInput, seal
 // Its values are I6d provisioning on the host: the planner IPC client to the provider adapter, the receipt verifier's
 // provider readback, the observation key, the supervisor IPC client and the attester service's pin.
 export type ClaimedStepDeployment = Readonly<{
-  observation: Readonly<{ keyId: string; encryption: ArtifactEncryption }>;
+  // 5b-2A Q-A: the synthesis observation store seals (observe) and opens its own envelope (settle), both under this keyId.
+  observation: Readonly<{ keyId: string; encryption: Pick<ArtifactEncryption, 'seal' | 'open'> }>;
   receipts: ClaimedReceiptVerification;
   plannerDispatch: ClaimedDispatch;
   criticDispatch: ClaimedDispatch;
@@ -453,7 +454,7 @@ export function checkClaimedStepDeployment(steps: ClaimedStepDeployment | undefi
   if (steps === undefined) return;
   if (claimedPlanning === undefined) throw new Error('claimed_step_port_required:claimedPlanning');
   if (typeof steps.observation?.keyId !== 'string' || steps.observation.keyId.length === 0
-      || typeof steps.observation.encryption?.seal !== 'function') throw new Error('claimed_step_port_required:observation');
+      || typeof steps.observation.encryption?.seal !== 'function' || typeof steps.observation.encryption.open !== 'function') throw new Error('claimed_step_port_required:observation');
   if (typeof steps.receipts?.verify !== 'function') throw new Error('claimed_step_port_required:receipts');
   if (typeof steps.plannerDispatch !== 'function') throw new Error('claimed_step_port_required:plannerDispatch');
   if (typeof steps.criticDispatch !== 'function') throw new Error('claimed_step_port_required:criticDispatch');

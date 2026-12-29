@@ -193,7 +193,7 @@ export const agreedFacts = (record: UsageSettlement) => canonicalDigest({ provid
 // the stored terminal fact: the trusted receipt of this observation, a verified reconciliation, or an absent start.
 export class ClaimedPlanningStore {
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
-    private readonly turn: ClaimedTurn, private readonly encryption: ArtifactEncryption, private readonly keyId: string,
+    private readonly turn: ClaimedTurn, private readonly encryption: Pick<ArtifactEncryption, 'seal' | 'open'>, private readonly keyId: string,
     private readonly receipts: ClaimedReceiptVerification) {}
 
   #run<T>(work: (sql: Sql) => Promise<T>) {

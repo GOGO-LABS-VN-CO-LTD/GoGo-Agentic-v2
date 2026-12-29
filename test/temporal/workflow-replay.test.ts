@@ -226,3 +226,108 @@ void test('offline Temporal replay schedules the claimed step for a fresh claime
   await assert.rejects(Worker.runReplayHistory({ workflowBundle }, history('timer'), 'claimed-fresh'),
     (error: Error) => error.name === 'DeterminismViolationError');
 });
+
+// I6d 5b-2A (tgp1b-i6d5b2a-qab.md Q-B): a claimed Goal never schedules ordinary reasoning under
+// `telegram-claimed-ordinary-refused-v1`. Each history is a continued run (the continue-as-new snapshot carries the pinned
+// `planning: 'claimed'`, so the flag survives the rollover) whose Goal holds an ordinary reasoning trigger and polls idle.
+// Both ordinary triggers are covered on the Recovery driver: a new turn (the scheduling branch) and a turn already
+// recorded in the snapshot (the shared dispatch a retry or redrive reaches). Without the marker (an ordinary Goal, or a
+// claimed Goal recorded before it) both schedule `runRecoveryTurn` and replay unchanged; with it the workflow records the
+// hard fence (`holdRecovery`, then `recordRecovery`) and never schedules an ordinary activity. Legacy driver (no
+// recovery-driver marker): before the marker it schedules `reason`; with it, it writes the block (`block`) and then checks
+// for resume (`resumeBlocked`), never `cancelWaiter`. Each history replays only against the commands it recorded.
+void test('offline Temporal replay fences ordinary reasoning off claimed Goals under the 5b-2A marker', async t => {
+  const [{ Worker, bundleWorkflowCode, DefaultLogger }, { workflowsPath }] = await Promise.all([
+    import('@temporalio/worker'), import('../../src/temporal/worker.ts'),
+  ]);
+  const workflowBundle = await bundleWorkflowCode({ workflowsPath, logger: new DefaultLogger('ERROR') });
+  const goal = 'a'.repeat(64);
+  const lineage = '50acd9c5-395e-46d0-b82d-f729ca9356eb';
+  const taskQueue = { name: 'claimed-ordinary-replay' };
+  const token = 'c'.repeat(64);
+  const payloads = (value: unknown) => {
+    const payload = defaultPayloadConverter.toPayload(value);
+    return { payloads: [{ metadata: { encoding: Buffer.from(payload.metadata!.encoding!).toString('base64') },
+      data: Buffer.from(payload.data ?? []).toString('base64') }] };
+  };
+  type Step = Readonly<{ name: string; result?: unknown; marker?: string }>;
+  const recoveryDriver = ['v2-goal-history-limits', 'v2-reasoning-trigger', 'v2-workflow-retry-budget', 'v2-goal-recovery-driver'];
+  const legacyDriver = ['v2-goal-history-limits', 'v2-reasoning-trigger', 'v2-workflow-retry-budget'];
+  const recordedTurn = { trigger: { sequence: 1, token }, generation: 1, incidentId: '6f1d3f0e-8a4b-4c1e-9d2a-3b5c7e9f1a2b' };
+  const history = (input: { planning: boolean; recovery: boolean; turn: boolean; patches: readonly string[]; fence: boolean;
+    steps: readonly Step[] }) => {
+    const continuation: Snapshot = { goal, lineage, reasoningQueue: taskQueue.name, phase: 'reasoning', cursor: { sequence: 1, token },
+      wait: null, pausedFrom: null, admission: false, reasoning: true, reasoningTrigger: { sequence: 1, token }, fence: false, wake: 1,
+      pending: null, ...(input.recovery ? { recovery: { kind: 'Active', generation: input.turn ? 1 : 0, parkGeneration: 0,
+        ...(input.turn ? { turn: recordedTurn } : {}) } } : {}),
+      ...(input.planning ? { planning: 'claimed' } : {}) };
+    const entries: Record<string, unknown>[] = [{ workflowExecutionStartedEventAttributes: { workflowType: { name: WORKFLOW_TYPE }, taskQueue,
+      originalExecutionRunId: lineage, firstExecutionRunId: lineage, workflowTaskTimeout: '10s',
+      input: payloads({ goal, reasoningQueue: taskQueue.name, continuation }) } }];
+    let completed = 0;
+    let activityId = 0;
+    const task = () => {
+      entries.push({ workflowTaskScheduledEventAttributes: { taskQueue, startToCloseTimeout: '10s' } });
+      const at = entries.length;
+      entries.push({ workflowTaskStartedEventAttributes: { scheduledEventId: String(at) } });
+      entries.push({ workflowTaskCompletedEventAttributes: { scheduledEventId: String(at), startedEventId: String(at + 1) } });
+      completed = entries.length;
+    };
+    const marker = (id: string) => entries.push({ markerRecordedEventAttributes: { markerName: 'core_patch',
+      workflowTaskCompletedEventId: String(completed), details: { 'patch-data': payloads({ id, deprecated: false }) } } });
+    const activity = ({ name, result, marker: recorded }: Step) => {
+      if (recorded) marker(recorded);
+      entries.push({ activityTaskScheduledEventAttributes: { activityId: String(++activityId), activityType: { name }, taskQueue,
+        workflowTaskCompletedEventId: String(completed), startToCloseTimeout: '10s' } });
+      const scheduled = entries.length;
+      if (result === undefined) return;
+      entries.push({ activityTaskStartedEventAttributes: { scheduledEventId: String(scheduled), attempt: 1 } });
+      entries.push({ activityTaskCompletedEventAttributes: { scheduledEventId: String(scheduled), startedEventId: String(scheduled + 1),
+        result: payloads(result) } });
+      task();
+    };
+    task();
+    for (const id of input.patches) marker(id);
+    activity({ name: 'poll', result: { kind: 'idle' } });
+    if (input.fence) marker('telegram-claimed-ordinary-refused-v1');
+    for (const step of input.steps) activity(step);
+    return { events: entries.map((entry, index) => {
+      const field = Object.keys(entry)[0]!;
+      const eventType = field.replace(/EventAttributes$/, '').replace(/[A-Z]/g, letter => '_' + letter.toUpperCase()).toUpperCase();
+      return { eventId: String(index + 1), eventTime: '2026-12-28T00:00:00Z', eventType: 'EVENT_TYPE_' + eventType, ...entry };
+    }) };
+  };
+  const claimed = [...recoveryDriver, 'telegram-claimed-planning-v1'];
+  const turn = [{ name: 'runRecoveryTurn' }];
+  const held = [{ name: 'holdRecovery', result: 'held' }, { name: 'recordRecovery' }];
+  const heldThenTurn = [{ name: 'holdRecovery', result: 'held' }, { name: 'runRecoveryTurn' }];
+  const blocked = [{ name: 'block', result: 'recorded' }, { name: 'resumeBlocked' }];
+  // Without the 5b-2A waiter guard, a new execution records `v2-reasoning-waiter-cleanup` and schedules `cancelWaiter`.
+  const blockedThenWaiter = [{ name: 'block', result: 'recorded' }, { name: 'cancelWaiter', marker: 'v2-reasoning-waiter-cleanup' }];
+  const cases: { name: string; planning: boolean; recovery: boolean; turn: boolean; patches: readonly string[]; fence: boolean;
+    recorded: readonly Step[]; others: readonly (readonly Step[])[] }[] = [
+    { name: 'recovery driver, new turn, ordinary Goal', planning: false, recovery: true, turn: false, patches: recoveryDriver, fence: false,
+      recorded: turn, others: [held] },
+    { name: 'recovery driver, new turn, claimed Goal before the marker', planning: true, recovery: true, turn: false, patches: claimed,
+      fence: false, recorded: turn, others: [held] },
+    { name: 'recovery driver, new turn, claimed Goal with the marker', planning: true, recovery: true, turn: false, patches: claimed,
+      fence: true, recorded: held, others: [turn, heldThenTurn] },
+    { name: 'recovery driver, recorded turn, claimed Goal before the marker', planning: true, recovery: true, turn: true, patches: claimed,
+      fence: false, recorded: turn, others: [held] },
+    { name: 'recovery driver, recorded turn (redrive), claimed Goal with the marker', planning: true, recovery: true, turn: true,
+      patches: claimed, fence: true, recorded: held, others: [turn, heldThenTurn] },
+    { name: 'legacy driver, claimed Goal before the marker', planning: true, recovery: false, turn: false, patches: legacyDriver, fence: false,
+      recorded: [{ name: 'reason' }], others: [[{ name: 'block' }]] },
+    { name: 'legacy driver, claimed Goal with the marker', planning: true, recovery: false, turn: false, patches: legacyDriver, fence: true,
+      recorded: blocked, others: [[{ name: 'reason' }], blockedThenWaiter] },
+  ];
+  for (const { name, recorded, others, ...input } of cases) {
+    await t.test(name, async () => {
+      await Worker.runReplayHistory({ workflowBundle }, history({ ...input, steps: recorded }), name);
+      for (const steps of others) {
+        await assert.rejects(Worker.runReplayHistory({ workflowBundle }, history({ ...input, steps }), name),
+          (error: Error) => error.name === 'DeterminismViolationError', `${name} replayed against ${steps.map(step => step.name).join(', ')}`);
+      }
+    });
+  }
+});

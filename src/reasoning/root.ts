@@ -81,3 +81,16 @@ export function createProductionReasoningRuntime(config: ProductionReasoningConf
   const run = createReasoningActivity({ ...reasoning, store, brain });
   return Object.freeze({ run, brain });
 }
+
+// I6d 5b-2A (tgp1b-i6d5b2-ruling.md Q2b): the production Telegram claimed-only profile's Brain gate, composed exactly as
+// createProductionReasoning composes the ordinary activity's (the protected Goal artifact collector, the durable audit from
+// the worker's broker and context, the live Brain ports), with no ordinary activity, store, slots or launcher. The
+// ordinary root keeps its own inline composition, which the S10 composition guard pins.
+export function productionBrainComposition(config: Readonly<{ broker: ProductionReasoningConfig['broker']; context: StoreArgs[1];
+  open: Parameters<typeof goalArtifactCollector>[1]; artifactAccess: GoalArtifactAccess; brainPorts: BrainPorts;
+  brainOptions?: Parameters<typeof createProductionBrain>[3]; auditTimeoutMs?: number }>) {
+  const collector = goalArtifactCollector(config.broker, config.open, config.artifactAccess);
+  const audit = new PostgresBrainAudit(config.broker, config.context, config.auditTimeoutMs);
+  const brain = createProductionBrain(config.brainPorts, collector, audit, config.brainOptions);
+  return Object.freeze({ collector, brain });
+}

@@ -5,7 +5,7 @@ import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { DomainDenial } from '../../src/contracts/scope.ts';
 import { ClaimedTurnInProgress } from '../../src/persistence/telegram-planning-start.ts';
 import { reasoningWorkerPorts } from '../../src/entry/reasoning-worker-runtime.ts';
-import type { ReasoningWorkerDeployment } from '../../src/entry/reasoning-worker-config.ts';
+import type { OrdinaryReasoningWorkerDeployment } from '../../src/entry/reasoning-worker-config.ts';
 import { claimedAttesterTransportFailure, claimedPublishStep, CLAIMED_ATTESTER_ATTEMPTS, checkClaimedStepDeployment, claimedSynthesisReadback,
   retryingAttester, verifySealed, ClaimedBrainUnavailable, claimedBrainTurn, claimedRefusal, claimedStepPorts } from '../../src/reasoning/claimed-step.ts';
 import type { ClaimedRebuilt, ClaimedStepDeployment, ClaimedStepPorts } from '../../src/reasoning/claimed-step.ts';
@@ -21,7 +21,7 @@ const fn = () => Promise.resolve(undefined);
 // I6c-3 step 2 (tgp1b-step2-decision.md): the sibling bundle. Absent: the claimed path is off. Present: every member, and
 // `claimedPlanning`, or the worker refuses in reasoningWorkerPorts, before any connection.
 void test('#574 claimed step bundle: absent is off, incomplete refuses at startup before any connection', () => {
-  const steps: ClaimedStepDeployment = { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn } as never },
+  const steps: ClaimedStepDeployment = { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn, open: fn } as never },
     receipts: { verify: fn }, plannerDispatch: fn as never, criticDispatch: fn as never,
     attester: { attesterUri: 'urn:gogo:attester', cert: 'cert', key: 'key' } as never };
   const planning = { binding: () => undefined, open: fn };
@@ -31,6 +31,8 @@ void test('#574 claimed step bundle: absent is off, incomplete refuses at startu
     [steps, undefined, 'claimedPlanning'],
     [{ ...steps, observation: { keyId: '', encryption: steps.observation.encryption } }, planning, 'observation'],
     [{ ...steps, observation: { keyId: 'k', encryption: {} } }, planning, 'observation'],
+    // I6d 5b-2A (Q-A): a bundle whose observation cannot open its own envelope (the claimed settle reads it back) refuses.
+    [{ ...steps, observation: { keyId: 'k', encryption: { seal: fn } } }, planning, 'observation'],
     [{ ...steps, receipts: {} }, planning, 'receipts'],
     [{ ...steps, plannerDispatch: undefined }, planning, 'plannerDispatch'],
     [{ ...steps, criticDispatch: 'socket' }, planning, 'criticDispatch'],
@@ -45,7 +47,7 @@ void test('#574 claimed step bundle: absent is off, incomplete refuses at startu
     goalArtifacts: { resolve: fn, pool: { connect: fn }, encryption: { seal: fn } },
     reasoning: { slots: { enqueue: fn }, effectGrant: fn, resolveEffect: fn, resolvePlanDigests: fn, requirements: fn, recipient: fn,
       v1Permit: fn, notify: fn, artifactAccess: { receipt: fn, recovery: { origin: fn, pool: { connect: fn } } } },
-    claimedSteps: { ...steps, criticDispatch: undefined } } as unknown as ReasoningWorkerDeployment;
+    claimedSteps: { ...steps, criticDispatch: undefined } } as unknown as OrdinaryReasoningWorkerDeployment;
   assert.throws(() => reasoningWorkerPorts(deployment, undefined), { message: 'claimed_step_port_required:claimedPlanning' });
   assert.throws(() => reasoningWorkerPorts({ ...deployment, claimedPlanning: planning } as never, undefined),
     { message: 'claimed_step_port_required:criticDispatch' });
@@ -252,7 +254,7 @@ void test('#574 I6d claimed Brain turn: stored refs only, `none` proceeds, a fai
       (error: unknown) => error instanceof DomainDenial && claimedRefusal(error) === 'claimed_brain_evidence', outcome.kind);
   }
   // The claimed step ports have no default gate: the same complete bundle composes with a gate and refuses without one.
-  const steps = { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn } }, receipts: { verify: fn },
+  const steps = { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn, open: fn } }, receipts: { verify: fn },
     plannerDispatch: fn, criticDispatch: fn, attester: attesterTestPin } as never;
   const compose = (brain: unknown) => claimedStepPorts({ broker: { transactions: {} } as never, worker: context, binding: () => ({}) as never,
     evidence: {} as never, commands: { execute: fn as never }, steps, brain: brain as never });
@@ -267,7 +269,12 @@ void test('#574 I6d the reasoning runtime hands its one production Brain gate to
   const production = /const (\w+) = createProductionReasoningRuntime\(/u.exec(source)?.[1];
   assert.ok(production, 'the runtime builds the production reasoning root');
   const calls = [...source.matchAll(/claimedStepPorts\(\{([^}]*(?:\}[^)][^}]*)*)\}\)/gu)].map(match => match[1]!);
-  assert.equal(calls.length, 1);
+  // I6d 5b-2A (Q2b): the claimed-only profile composes the same G8 gate through the root's productionBrainComposition
+  // (the one createProductionReasoningRuntime uses), without the ordinary activity.
+  const claimed = /const \{ brain: (\w+) \} = productionBrainComposition\(/u.exec(source)?.[1];
+  assert.ok(claimed, 'the claimed-only runtime builds the production Brain composition');
+  assert.equal(calls.length, 2);
   assert.match(calls[0]!, new RegExp(`\\bbrain: ${production}\\.brain\\b`, 'u'));
+  assert.match(calls[1]!, new RegExp(`\\bbrain: ${claimed}\\b`, 'u'));
   assert.equal(source.match(/createBrainTurns|createProductionBrain|NO_BRAIN/gu), null);
 });

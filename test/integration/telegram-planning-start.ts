@@ -545,6 +545,21 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   assert.deepEqual(settled.usage.cost.kind === 'provider_billed' && [settled.usage.cost.amount, settled.usage.providerRequestId], ['0.05', requestId]);
   assert.deepEqual(settled.output, output);
   assert.equal(canonicalDigest((await store.settle())?.usage), canonicalDigest(settled.usage));
+  // I6d 5b-2A (tgp1b-i6d5b2a-qab.md Q-A): a restarted worker's store over the narrowed observation capability (seal and
+  // open only, bound to the commissioned key ID) reads the stored envelope back and answers the same settlement, never a
+  // second one; a capability bound to another key ID cannot open it, and one with another key's bytes fails authentication.
+  const narrowed = (keyId: string, key = observationKey): Pick<ArtifactEncryption, 'seal' | 'open'> => {
+    const encryption = new ArtifactEncryption(requested => Promise.resolve(requested === keyId ? key : undefined));
+    return { seal: (...args) => encryption.seal(...args), open: (...args) => encryption.open(...args) };
+  };
+  const restarted = (encryption: Pick<ArtifactEncryption, 'seal' | 'open'>) => new ClaimedPlanningStore(workerBroker.transactions,
+    worker, winner.turn, encryption, 'claimed-observation-key', { verify: (...args) => verifier.verify(...args) });
+  const settlements = await ledger();
+  assert.equal(canonicalDigest((await restarted(narrowed('claimed-observation-key')).settle())?.usage), canonicalDigest(settled.usage));
+  await assert.rejects(restarted(narrowed('claimed-observation-other')).settle(), denied('artifact_key_unavailable'));
+  await assert.rejects(restarted(narrowed('claimed-observation-key', randomBytes(32))).settle(),
+    { message: 'Unsupported state or unable to authenticate data' });
+  assert.deepEqual(await ledger(), settlements);
   // I6d slice 2 (tgp1b-i6d-design.md row 2): the same verification over the peer-pinned verifier IPC, against the real
   // roles. The commissioned worker's duplicate concurrent calls converge on the one stored receipt (one readback, one
   // record call, both answered ok); another workload under the same CA is dropped before reading; nothing new is written

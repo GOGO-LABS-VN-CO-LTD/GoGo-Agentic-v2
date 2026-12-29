@@ -1,7 +1,7 @@
 import { rolePolicyDigest } from '../contracts/policy.ts';
 import { sameScope } from '../contracts/scope.ts';
 import { configureReasoningWorker } from './reasoning-worker-config.ts';
-import type { ReasoningWorkerDeployment } from './reasoning-worker-config.ts';
+import type { ClaimedReasoningWorkerDeployment } from './reasoning-worker-config.ts';
 import type { KeyCustodyProbe, TelegramReasoningDeployment } from './telegram-production-config.ts';
 import { parseTelegramProductionConfig, telegramReasoningReadiness } from './telegram-production-doctor.ts';
 import { requireTelegramClaimedBundle, telegramProductionInstallationCodes, telegramProductionLoaderRefusal }
@@ -27,7 +27,7 @@ export const telegramReasoningInstallationCodes = [...telegramProductionInstalla
 
 export async function installTelegramReasoning(load: TelegramReasoningLoad,
   env: Readonly<Record<string, string | undefined>> = process.env,
-  options: Readonly<{ keyCustody?: KeyCustodyProbe }> = {}): Promise<ReasoningWorkerDeployment> {
+  options: Readonly<{ keyCustody?: KeyCustodyProbe }> = {}): Promise<ClaimedReasoningWorkerDeployment> {
   let deployment: Awaited<ReturnType<TelegramReasoningLoad>>;
   try { deployment = await load(); } catch (error) {
     throw new Error(telegramProductionLoaderRefusal(error) ?? 'telegram_production_installation_unavailable');
@@ -53,10 +53,10 @@ export async function installTelegramReasoning(load: TelegramReasoningLoad,
   // Review F-05: the synthesis observation seals under the commissioned observation key, not another purpose's.
   if (reasoning.claimedSteps.observation.keyId !== custody.artifactKeyIds.observation) throw new Error('telegram_production_claimed_bundle');
   // Review F-08 (Q3): the installation owns these fields; whatever else the deployment carries cannot replace them.
-  const configured = { ...reasoning, workerCredential: custody.workerCredential, brain: custody.brain,
+  const configured = { ...reasoning, mode: 'telegram-claimed' as const, workerCredential: custody.workerCredential, brain: custody.brain,
     journal: custody.journal, database: Object.freeze({ dsn: custody.dsn }),
     readiness: telegramReasoningReadiness(config, { journal: custody.journal, verifyWorker: reasoning.verifyWorker,
-      workerCredential: custody.workerCredential }, options.keyCustody) } satisfies ReasoningWorkerDeployment;
+      workerCredential: custody.workerCredential }, options.keyCustody) } satisfies ClaimedReasoningWorkerDeployment;
   configureReasoningWorker(configured);
   return configured;
 }

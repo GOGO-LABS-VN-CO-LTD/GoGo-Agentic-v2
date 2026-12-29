@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -15,8 +15,11 @@ import { reasoningArtifactCapability, readTelegramReasoningCustody } from '../..
 import { readHostCredential } from '../../src/entry/g5-host-files.ts';
 import { attesterOtherCa, caFingerprintOf, claimedIpcTestMaterial } from '../fixtures/attester-pin.ts';
 import { keyCustodyTestConfig } from '../fixtures/key-custody.ts';
-import { artifactKeyBytes, artifactKeyText, brainBrokerUri, brainIngressUri, reasoningCommission, writeReasoningCustody }
-  from '../fixtures/telegram-reasoning-custody.ts';
+import { artifactKeyBytes, artifactKeyText, brainBrokerUri, brainIngressUri, reasoningCommission, reasoningWorker, reasoningWorkerExternalId,
+  signWorkerProof, writeReasoningCustody } from '../fixtures/telegram-reasoning-custody.ts';
+import { telegramReasoningWorkerCredentialCode, telegramReasoningWorkerVerifier } from '../../src/entry/telegram-reasoning-worker-proof.ts';
+import type { SignedIdentityClaims } from '../../src/contracts/worker-proof.ts';
+import { TelegramPlanningAttempts } from '../../src/persistence/telegram-planning-claim.ts';
 import { custodyOwner } from '../../src/entry/custody-owner.ts';
 import { gogo } from './fixtures.ts';
 
@@ -214,7 +217,7 @@ void test('#574 I6d 5b-1 each artifact key purpose yields only its own capabilit
   const goalArtifacts = reasoningArtifactCapability(parsed, 'goalArtifacts');
   const snapshot = reasoningArtifactCapability(parsed, 'snapshot');
   assert.deepEqual([store, observation, goalArtifacts, snapshot].map(capability => Object.keys(capability).sort()),
-    [['keyId', 'open', 'seal'], ['keyId', 'seal'], ['keyId', 'seal'], ['keyId', 'open']]);
+    [['keyId', 'open', 'seal'], ['keyId', 'open', 'seal'], ['keyId', 'seal'], ['keyId', 'open']]);
   const plaintext = Buffer.from('reasoning artifact');
   const binding = { scope: gogo, brainId: 'brain-1', reference: { kind: 'artifact', id: 'artifact-1', digest: sha256(plaintext) } } as never;
   const sealed = await store.seal(store.keyId, plaintext, binding);
@@ -227,6 +230,11 @@ void test('#574 I6d 5b-1 each artifact key purpose yields only its own capabilit
   await assert.rejects(observation.seal(store.keyId, plaintext, binding), { message: 'artifact_key_unavailable' });
   const observed = await observation.seal(observation.keyId, plaintext, binding);
   await assert.rejects(snapshot.open(observation.keyId, observed, binding), { message: 'artifact_key_unavailable' });
+  // I6d 5b-2A (tgp1b-i6d5b2a-qab.md Q-A): the observation capability opens its own envelope under its key ID only (the
+  // claimed settle reads it back after a restart); another key ID, or another binding, is refused.
+  assert.deepEqual(await observation.open(observation.keyId, observed, binding), plaintext);
+  await assert.rejects(observation.open(store.keyId, observed, binding), { message: 'artifact_key_unavailable' });
+  await assert.rejects(observation.open(observation.keyId, observed, { ...(binding as object), brainId: 'brain-2' } as never));
   // Every use re-reads the key: a key file replaced after startup by a 33-byte key refuses at the next seal.
   writeFileSync(commission.reasoning.artifactKeys.observation.file, randomBytes(33).toString('base64'));
   await assert.rejects(observation.seal(observation.keyId, plaintext, binding), { message: 'telegram_reasoning_artifact_key' });
@@ -255,4 +263,96 @@ void test('#574 I6d 5b-1 only the custody readers consult the custody owners', a
   const file = commission.reasoning.worker.credentialFile;
   const loose = readHostCredential as unknown as (...args: unknown[]) => Promise<Buffer>;
   assert.equal((await loose(file, [], 'probe_custody', (process.getuid?.() ?? 0) + 1)).toString('utf8').trim(), 'reasoning-worker-credential');
+});
+
+// I6d 5b-2A (tgp1b-i6d5b2-ruling.md Q1b): the reasoning worker's credential is a signed Ed25519 proof under the issuer key
+// pinned in the commission. Every call re-checks the signature, a remaining lifetime in (0, 30 min] and each claim; the
+// identity carries the signed sessionId. Each refusal below is a realistic mistake: a proof that has run out or was minted
+// for longer than the policy allows, another issuer's key, a proof minted for another worker, Product, environment, policy
+// or channel, a truncated file.
+void test('#574 I6d 5b-2A the reasoning worker verifier accepts only a live signed proof bound to its commission', async t => {
+  const { config, commission } = staged(t);
+  const parsed = config();
+  const verify = telegramReasoningWorkerVerifier(parsed);
+  const minutes = (n: number) => new Date(Date.now() + n * 60_000).toISOString();
+  const claims: SignedIdentityClaims = { channel: 'worker', externalId: reasoningWorkerExternalId, sessionId: 'reasoning-session-1',
+    subject: { ...reasoningWorker }, scope: gogo, environmentId: 'tg-production', policyDigest: rolePolicyDigest(rolePolicy),
+    expiresAt: minutes(20) };
+  assert.deepEqual(await verify(signWorkerProof(claims)),
+    { channel: 'worker', externalId: reasoningWorkerExternalId, sessionId: 'reasoning-session-1' });
+  // The proof as installed: written to the commissioned credential file and read back by the custody reader, intact.
+  writeFileSync(commission.reasoning.worker.credentialFile, signWorkerProof(claims) + '\n');
+  assert.equal((await verify((await readTelegramReasoningCustody(config())).workerCredential)).sessionId, 'reasoning-session-1');
+  const refused = (credential: string, label: string) => assert.rejects(async () => verify(credential),
+    { message: telegramReasoningWorkerCredentialCode }, label);
+  const other = generateKeyPairSync('ed25519').privateKey;
+  const cases: [string, string][] = [
+    ['expired', signWorkerProof({ ...claims, expiresAt: minutes(-1) })],
+    ['lifetime over 30 minutes', signWorkerProof({ ...claims, expiresAt: minutes(31) })],
+    ['signed by another issuer', signWorkerProof(claims, other)],
+    ['another externalId', signWorkerProof({ ...claims, externalId: 'telegram-control-worker' })],
+    ['another subject', signWorkerProof({ ...claims, subject: { actorId: 'worker', principalId: 'worker-2' } })],
+    ['another Product', signWorkerProof({ ...claims, scope: { ...gogo, productId: 'product-2' } })],
+    ['another environment', signWorkerProof({ ...claims, environmentId: 'tg-staging' })],
+    ['another role policy', signWorkerProof({ ...claims, policyDigest: 'f'.repeat(64) })],
+    ['the CLI channel', signWorkerProof({ ...claims, channel: 'cli' })],
+    ['a claim edited after signing', JSON.stringify({ ...JSON.parse(signWorkerProof(claims)) as object,
+      claims: { ...claims, sessionId: 'reasoning-session-2' } })],
+    ['truncated', signWorkerProof(claims).slice(0, -3)],
+    ['the legacy opaque credential', 'reasoning-worker-credential'],
+  ];
+  for (const [label, credential] of cases) await refused(credential, label);
+  // Checked on every call against the clock: the same proof is accepted at exactly 30 minutes of remaining lifetime and up
+  // to its last millisecond, and refused 1 ms over 30 minutes and at its expiry.
+  let clock = Date.parse(claims.expiresAt);
+  const clocked = telegramReasoningWorkerVerifier(parsed, () => clock);
+  const proof = signWorkerProof(claims);
+  for (const [remaining, accepted] of [[30 * 60_000, true], [1, true], [30 * 60_000 + 1, false], [0, false], [-1, false]] as const) {
+    clock = Date.parse(claims.expiresAt) - remaining;
+    if (accepted) assert.equal((await clocked(proof)).sessionId, 'reasoning-session-1', `${remaining} ms left`);
+    else await assert.rejects(async () => clocked(proof), { message: telegramReasoningWorkerCredentialCode }, `${remaining} ms left`);
+  }
+  // The pinned key must be an Ed25519 SPKI: another key type in the commission is refused at parse.
+  const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const second = staged(t);
+  assert.equal(TelegramProductionConfigSchema.safeParse(configInput(second.root, second.commission, { reasoning: {
+    ...second.commission.reasoning, worker: { ...second.commission.reasoning.worker, proofPublicKeySpkiPem: rsa } } })).success, false);
+});
+
+// I6d 5b-2A (tgp1b-i6d5b2-ruling.md Q2b, Q4): the claimed-only profile's source constructs no ordinary reasoning activity,
+// provider slot or launcher (each opens host resources at construction, ProviderSlots its SQLite file and the ordinary
+// activity reconciles the launcher at startup), and its `plan.publish` caller grant is the live resolver of the worker's
+// own attempts on the same TenantContext as its Commands. Each function body is read from source, from its declaration
+// to the closing brace at column 0.
+void test('#574 I6d 5b-2A the claimed-only profile builds no launcher and wires the live attempt grant', async () => {
+  const body = (file: string, start: string, end = '\n}\n') => {
+    const text = readFileSync(join(repository, file), 'utf8');
+    const at = text.indexOf(start);
+    assert.ok(at >= 0, `${file}: ${start}`);
+    return text.slice(at, text.indexOf(end, at) + end.length);
+  };
+  const ordinary = /DockerLauncher|ProviderSlots|createReasoningActivity|createProductionReasoningRuntime|reasoningActivities\(|reasoningRuntime\(|createGoalWorker\(/u;
+  const claimed = [
+    body('src/entry/reasoning-worker-runtime.ts', 'export function claimedReasoningWorkerPorts'),
+    body('src/entry/reasoning-worker-runtime.ts', 'export async function claimedReasoningRuntime'),
+    body('src/entry/reasoning-worker.ts', "if (deployment.mode === 'telegram-claimed' && claimedPorts) {", '\n      return;\n'),
+    body('src/temporal/worker.ts', 'export function claimedGoalWorkerOptions'),
+    body('src/temporal/activities.ts', 'export function claimedOnlyActivities'),
+    body('src/reasoning/root.ts', 'export function productionBrainComposition'),
+  ];
+  for (const text of claimed) assert.doesNotMatch(text, ordinary, text.slice(0, 80));
+  const runtime = claimed[1]!;
+  assert.match(runtime, /new TelegramPlanningAttempts\(broker, context, deployment\.claimedPlanning\.binding\)/u);
+  assert.match(runtime, /const policy = \{ gate, grant: attempts\.grant \};/u);
+  assert.match(runtime, /claimedPlanningComposition\(\{ broker: service, worker: context, policy,/u);
+  assert.match(runtime, /new GoalOrder\(broker, context, scope, commands\)/u);
+  // The live resolver answers only `plan.publish` on a plan, for its own worker context object, before any read.
+  const worker = { channel: 'worker', principal: { scope: gogo, subject: reasoningWorker } } as never;
+  const broker = { run: () => assert.fail('unexpected attempts read') };
+  const attempts = new TelegramPlanningAttempts(broker as never, worker, () => undefined as never);
+  const request = (operation: string, kind = 'plan') => ({ version: 1, operation, purpose: 'planning',
+    resource: { kind, scope: gogo, resourceId: 'tgp-plan-' + '1'.repeat(64) } }) as never;
+  assert.equal(await attempts.grant({ ...(worker as object) } as never, request('plan.publish')), undefined);
+  assert.equal(await attempts.grant(worker, request('plan.approve')), undefined);
+  assert.equal(await attempts.grant(worker, request('plan.publish', 'goal')), undefined);
 });

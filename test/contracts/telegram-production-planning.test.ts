@@ -178,7 +178,7 @@ void test('#574 TGP-P1b an installed deployment configures the entry once; a fai
     purpose: 'planning', export: true }] };
   // I6d slice 1: the complete claimed bundle (test doubles for the ports; values are later slices).
   const fn = () => Promise.resolve(undefined);
-  const claimedSteps = { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn } }, receipts: { verify: fn },
+  const claimedSteps = { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn, open: fn } }, receipts: { verify: fn },
     plannerDispatch: fn, criticDispatch: fn, attester: attesterTestPin };
   const reasoning = { claimedPlanning: { binding: () => undefined, open: fn }, claimedSteps };
   const deployment = { config, https: () => Promise.reject(new Error('no Bot API')), control };
@@ -191,7 +191,7 @@ void test('#574 TGP-P1b an installed deployment configures the entry once; a fai
     { ...reasoning, claimedSteps: { ...claimedSteps, attester: { ...attesterTestPin, ca: undefined } } },
     { ...reasoning, claimedSteps: { ...claimedSteps, attester: { ...attesterTestPin, caFingerprint: undefined } } },
     { ...reasoning, claimedSteps: { ...claimedSteps, attester: { ...attesterTestPin, caFingerprint: caFingerprintOf(attesterOtherCa) } } },
-    { ...reasoning, claimedSteps: { ...claimedSteps, observation: { keyId: '', encryption: { seal: fn } } } }]) {
+    { ...reasoning, claimedSteps: { ...claimedSteps, observation: { keyId: '', encryption: { seal: fn, open: fn } } } }]) {
     await assert.rejects(installTelegramReasoning(() => ({ config, reasoning: partial }) as never, {}),
       { message: 'telegram_production_claimed_bundle' }, JSON.stringify(Object.keys(partial)));
   }

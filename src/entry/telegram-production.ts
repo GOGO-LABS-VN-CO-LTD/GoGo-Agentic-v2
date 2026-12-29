@@ -2,7 +2,8 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Client } from '@temporalio/client';
-import { NativeConnection, Worker } from '@temporalio/worker';
+import { Worker } from '@temporalio/worker';
+import type { NativeConnection } from '@temporalio/worker';
 import type { Goal } from '../contracts/domain.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { GoalPath } from '../contracts/scope.ts';
@@ -11,7 +12,7 @@ import type { CommandAuthority } from '../persistence/commands.ts';
 import { PolicyGate, PrincipalBroker } from '../persistence/policy.ts';
 import { GoalIngress } from '../temporal/ingress.ts';
 import { GoalOrder } from '../temporal/store.ts';
-import { goalWorkerOptions, runGoalWorkers } from '../temporal/worker.ts';
+import { goalWorkerOptions } from '../temporal/worker.ts';
 import { telegramIntakeArtifact } from '../planning/telegram-intake-evidence.ts';
 import { directIntakeProvisioner } from '../context/direct-intake.ts';
 import { telegramOnce } from './telegram.ts';
@@ -140,40 +141,13 @@ export async function relayTelegramProduction(lane: Pick<TelegramProductionLane,
 
 // I6d 5b-1 (tgp1b-i6d5b-shape.md §4): ingress stays closed until both service identities pass readiness. The reasoning
 // process proves its readiness at its own startup; this release has no channel that carries that result to this process
-// yet, so serving refuses after the doctor, before any Temporal connection, worker or poll.
+// yet, so serving refuses after the doctor, before any Temporal connection, worker or poll. Review F-07: no other path
+// into a serving loop exists until this process can check that readiness.
 export const telegramReasoningReadinessCode = 'telegram_production_reasoning_unready';
 
 async function serve(host: TelegramProductionDoctorHost, deployment: TelegramProductionDeployment, report: (line: object) => void) {
   report(await doctorTelegramProduction(host, deployment));
   throw new Error(telegramReasoningReadinessCode);
-}
-
-// The serving loop, reached once a reasoning readiness channel exists (5b-2 / slice 6).
-export async function serveTelegramProductionReady(host: TelegramProductionDoctorHost, deployment: TelegramProductionDeployment,
-  report: (line: object) => void) {
-  const connection = await NativeConnection.connect({ address: host.config.temporal.address });
-  try {
-    const workers = await createTelegramProductionWorkers(host, deployment, connection);
-    const stop = new AbortController();
-    const running = runGoalWorkers(workers).finally(() => stop.abort());
-    const onSignal = () => stop.abort();
-    process.once('SIGINT', onSignal);
-    process.once('SIGTERM', onSignal);
-    try {
-      const { once, lane } = telegramProductionLanes(host, deployment);
-      await Promise.all([
-        pollTelegramProduction(once, host.config.pollIntervalMs, stop.signal, report),
-        relayTelegramProduction(lane, host.config.relayIntervalMs, stop.signal, report),
-      ]).finally(() => {
-        stop.abort();
-        for (const worker of workers) if (worker.getState() === 'RUNNING') worker.shutdown();
-      });
-      await running;
-    } finally {
-      process.removeListener('SIGINT', onSignal);
-      process.removeListener('SIGTERM', onSignal);
-    }
-  } finally { await connection.close(); }
 }
 
 const publicCodes = new Set<string>([...telegramProductionDoctorCodes, 'telegram_production_config_required', telegramReasoningReadinessCode,

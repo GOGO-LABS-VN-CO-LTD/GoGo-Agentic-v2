@@ -114,6 +114,23 @@ function routePins(value: unknown, now: number): ReasoningWorkerBrainRoutes {
 
 type PinReader = () => ReturnType<typeof readBrainInventoryPin>;
 
+// Every refusal of the G8 binding checks (`verifiedBrainBinding`), one specific reason each (I6d 5b-1 review F-10: the
+// Telegram reasoning preload surfaces exactly these).
+export const brainBindingCodes = ['reasoning_worker_brain_config_required', 'brain_credential_binding_required',
+  'brain_ingress_binding_required', ...(['broker', 'ingress'] as const).flatMap(label => ['ca_invalid', 'uri_required',
+    'socket_invalid', 'client_uri_required', 'client_identity_invalid'].map(reason => `brain_${label}_${reason}`)),
+  'brain_route_pin_required', 'brain_route_pin_unusable'] as const;
+
+// The per-peer client pins and the route pins, without the inventory pin. The Telegram reasoning custody reader runs
+// it on the pins it read, so a refusal there carries the same code as at the entry's startup.
+export function verifiedBrainBinding(value: unknown, now: number) {
+  const brain = record(value);
+  if (!brain) return refuse('reasoning_worker_brain_config_required');
+  clientPin(brain.broker, 'broker', 'brokerUri', now);
+  clientPin(brain.ingress, 'ingress', 'ingressUri', now);
+  return { broker: brain.broker as BrainBrokerClientPin, ingress: brain.ingress as BrainIngressClientPin, routes: routePins(brain.routes, now) };
+}
+
 // Startup check of the G8 binding, before any database pool or Temporal poll. Each refusal is one specific reason.
 // The production entry passes no options: it always reads the root-owned pin. Only a direct caller (a unit test) may
 // supply another reader; nothing in the deployment object can.
@@ -121,11 +138,7 @@ export async function verifiedBrainConfig(value: unknown, environmentId: string,
   options: Readonly<{ now?: () => number; readPin?: PinReader }> = {}) {
   const now = options.now ?? Date.now;
   const readPin: PinReader = options.readPin ?? (() => readBrainInventoryPin());
-  const brain = record(value);
-  if (!brain) return refuse('reasoning_worker_brain_config_required');
-  clientPin(brain.broker, 'broker', 'brokerUri', now());
-  clientPin(brain.ingress, 'ingress', 'ingressUri', now());
-  const routes = routePins(brain.routes, now());
+  const { broker, ingress, routes } = verifiedBrainBinding(value, now());
   let pin: Awaited<ReturnType<typeof readBrainInventoryPin>>;
   try {
     pin = await readPin();
@@ -133,10 +146,7 @@ export async function verifiedBrainConfig(value: unknown, environmentId: string,
     return refuse('brain_inventory_pin_unavailable');
   }
   if (pin.environmentId !== environmentId) refuse('brain_inventory_environment_mismatch');
-  return {
-    broker: brain.broker as BrainBrokerClientPin, ingress: brain.ingress as BrainIngressClientPin, routes,
-    inventoryDigest: pin.inventoryDigest,
-  };
+  return { broker, ingress, routes, inventoryDigest: pin.inventoryDigest };
 }
 
 // I6d slice 5 F-02: a well-formed pin can still be stale (a previous rotation's pin keeps a valid key and the same

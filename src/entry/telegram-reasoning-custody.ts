@@ -1,20 +1,23 @@
-import { X509Certificate } from 'node:crypto';
+import { ArtifactEncryption } from '../persistence/artifact-encryption.ts';
+import type { ArtifactBinding } from '../persistence/artifact-encryption.ts';
 import { FileDenialJournal } from '../persistence/journal.ts';
 import { readHostCredential } from './g5-host-files.ts';
+import { brainBindingCodes, verifiedBrainBinding } from './reasoning-worker-brain.ts';
 import type { ReasoningWorkerBrain } from './reasoning-worker-brain.ts';
-import { validateClaimedIpcPin } from './telegram-production-claimed-ports.ts';
-import type { TelegramProductionConfig } from './telegram-production-config.ts';
+import { telegramReasoningKeyCapabilities } from './telegram-production-config.ts';
+import type { TelegramProductionConfig, TelegramReasoningKeyPurpose } from './telegram-production-config.ts';
 
 // I6d 5b-1 (tgp1b-i6d5b-shape.md §2): the reasoning process's custody reader. It resolves only the references of the
 // commissioned `reasoning` section, each a service-owned 0600 file in this UID's own 0700 directory (the G5 host-file
-// reader: absolute, real path, no link, one hard link, bounded size, not under a forbidden root). A file owned by another
-// UID, group/other bits, a link or a path outside the commission refuses before any client, pool or poll is built.
-// Refusals carry a code only: no path, DSN, key or certificate text.
+// reader: this process's UID, absolute, real path, no link, one hard link, bounded size, not under a forbidden root). A
+// file owned by another UID, group/other bits, a link or a path outside the commission refuses before any client, pool or
+// poll is built. Refusals carry a code only: no path, DSN, key or certificate text.
 export const telegramReasoningCustodyCode = 'telegram_reasoning_custody';
 export const telegramReasoningDatabaseCode = 'telegram_reasoning_database_binding';
-export const telegramReasoningBrainPinCode = 'telegram_reasoning_brain_pin';
-export const telegramReasoningCustodyCodes = [telegramReasoningCustodyCode, telegramReasoningDatabaseCode, telegramReasoningBrainPinCode,
-  'brain_route_pin_required'] as const;
+export const telegramReasoningArtifactKeyCode = 'telegram_reasoning_artifact_key';
+// The Brain pins refuse with the entry's own G8 codes (review F-10).
+export const telegramReasoningCustodyCodes = [telegramReasoningCustodyCode, telegramReasoningDatabaseCode,
+  telegramReasoningArtifactKeyCode, ...brainBindingCodes] as const;
 
 export type TelegramReasoningCustody = Readonly<{
   // F-03: the one DSN of this process, validated against the commissioned login and database. The entry's pool opens
@@ -24,9 +27,9 @@ export type TelegramReasoningCustody = Readonly<{
   // The reasoning process's own denial journal, keyed from its custody.
   journal: FileDenialJournal;
   brain: ReasoningWorkerBrain;
-  // The commissioned purpose → key ID map. Key bytes are proven present and sized here and are not retained: the
-  // purpose-scoped factories read their own key (5b-2).
-  artifactKeyIds: Readonly<Record<string, string>>;
+  // The commissioned purpose → key ID map. Every key was read and decoded here; its bytes are not retained: each
+  // capability re-reads its own key under the same checks (`reasoningArtifactCapability`, review Q5).
+  artifactKeyIds: Readonly<Record<TelegramReasoningKeyPurpose, string>>;
 }>;
 
 // The same rule as the Telegram host's own DSN check (openTelegramProductionHost): the commissioned login and database
@@ -44,57 +47,82 @@ function refuse(code: string): never {
   throw new Error(code);
 }
 
-// `uid` is the owner every file must have: this process's UID. Only a direct caller (a unit test) passes another.
+const read = (config: TelegramProductionConfig, path: string) =>
+  readHostCredential(path, config.forbiddenRoots, telegramReasoningCustodyCode).catch(() => refuse(telegramReasoningCustodyCode));
+
+// Review F-06: a key file holds one line, the canonical base64 of exactly 32 bytes (AES-256-GCM). Anything else (hex, raw
+// bytes, a longer or shorter key, non-canonical padding) refuses. The returned key is the caller's to zero.
+const base64Key = /^[A-Za-z0-9+/]{43}=$/u;
+export async function readReasoningArtifactKey(config: TelegramProductionConfig, purpose: TelegramReasoningKeyPurpose) {
+  const ref = config.reasoning?.artifactKeys[purpose];
+  if (!ref) return refuse('telegram_production_config');
+  const bytes = await read(config, ref.file);
+  const text = bytes.toString('utf8').trim();
+  bytes.fill(0);
+  if (ref.encoding !== 'base64' || !base64Key.test(text)) return refuse(telegramReasoningArtifactKeyCode);
+  const key = Buffer.from(text, 'base64');
+  if (key.byteLength !== 32 || key.toString('base64') !== text) {
+    key.fill(0);
+    return refuse(telegramReasoningArtifactKeyCode);
+  }
+  return { keyId: ref.keyId, key };
+}
+
+type Seal = ArtifactEncryption['seal'];
+type Open = ArtifactEncryption['open'];
+type Capability<P extends TelegramReasoningKeyPurpose> = Readonly<{ keyId: string }
+  & ('seal' extends (typeof telegramReasoningKeyCapabilities)[P][number] ? { seal: Seal } : unknown)
+  & ('open' extends (typeof telegramReasoningKeyCapabilities)[P][number] ? { open: Open } : unknown)>;
+
+// Review F-05/Q5: the one capability a purpose allows (store: seal and open; Goal artifacts and observation: seal only;
+// snapshot: open only), bound to the purpose's commissioned key ID. Each use re-reads the key under the full custody,
+// purpose, key ID and encoding checks; another key ID is refused.
+export function reasoningArtifactCapability<P extends TelegramReasoningKeyPurpose>(config: TelegramProductionConfig, purpose: P): Capability<P> {
+  const ref = config.reasoning?.artifactKeys[purpose];
+  if (!ref) return refuse('telegram_production_config');
+  const encryption = new ArtifactEncryption(async keyId => keyId === ref.keyId ? (await readReasoningArtifactKey(config, purpose)).key : undefined);
+  const allowed: readonly string[] = telegramReasoningKeyCapabilities[purpose];
+  const capability: Record<string, unknown> = { keyId: ref.keyId };
+  if (allowed.includes('seal')) capability.seal = (keyId: string, plaintext: Uint8Array, binding: ArtifactBinding) => encryption.seal(keyId, plaintext, binding);
+  if (allowed.includes('open')) capability.open = (keyId: string, sealed: Buffer, binding: ArtifactBinding) => encryption.open(keyId, sealed, binding);
+  return Object.freeze(capability) as Capability<P>;
+}
+
+// `now` is for a direct caller (a unit test) proving certificate validity windows.
 export async function readTelegramReasoningCustody(config: TelegramProductionConfig,
-  options: Readonly<{ uid?: number | undefined; now?: number }> = {}): Promise<TelegramReasoningCustody> {
+  options: Readonly<{ now?: number }> = {}): Promise<TelegramReasoningCustody> {
   const commission = config.reasoning;
   if (!commission) return refuse('telegram_production_config');
-  const uid = 'uid' in options ? options.uid : process.getuid?.();
-  if (uid === undefined) refuse(telegramReasoningCustodyCode);
   const now = options.now ?? Date.now();
-  const read = (path: string) => readHostCredential(path, config.forbiddenRoots, telegramReasoningCustodyCode, uid)
-    .catch(() => refuse(telegramReasoningCustodyCode));
   const text = async (path: string) => {
-    const bytes = await read(path);
+    const bytes = await read(config, path);
     try { return bytes.toString('utf8').trim(); } finally { bytes.fill(0); }
   };
   const dsn = await text(commission.appDsnFile);
   if (!commissionedDatabase(dsn, config.database)) refuse(telegramReasoningDatabaseCode);
   const workerCredential = await text(commission.worker.credentialFile);
   if (!workerCredential) refuse(telegramReasoningCustodyCode);
-  const journalKey = await read(commission.journal.keyFile);
+  const journalKey = await read(config, commission.journal.keyFile);
   let journal: FileDenialJournal;
   try { journal = new FileDenialJournal(commission.journal.directory, commission.journal.witness, journalKey); }
   catch { return refuse(telegramReasoningCustodyCode); } finally { journalKey.fill(0); }
-  // Each Brain client pin is proven from custody before any client exists: the pinned CA by fingerprint and validity,
-  // a client certificate it issued for client authentication whose one URI identity is the commissioned client URI, the
-  // matching key, the peer URI and an absolute socket. The entry's G8 check verifies the binding again in full.
-  const pin = async (files: NonNullable<TelegramProductionConfig['reasoning']>['brain']['broker']) => {
-    const [ca, cert, key] = [await read(files.caFile), await read(files.certFile), await read(files.keyFile)];
-    try {
-      validateClaimedIpcPin({ ca, caFingerprint: files.caFingerprint, cert, key, peerUri: files.peerUri, path: files.socket }, now);
-      const names = new X509Certificate(cert).subjectAltName?.split(',').map(name => name.trim()).filter(name => name.startsWith('URI:'));
-      if (names?.length !== 1 || names[0] !== 'URI:' + files.clientUri) throw new Error();
-    } catch { return refuse(telegramReasoningBrainPinCode); }
-    return { ca, caFingerprint: files.caFingerprint, cert, key, clientUri: files.clientUri, path: files.socket };
-  };
+  // Each Brain client pin is read from custody and proven by the entry's own per-peer G8 validator before any client
+  // exists (review F-10: the specific `brain_*` code survives): the pinned CA by fingerprint and validity, a client
+  // certificate it issued for client authentication whose one URI identity is the commissioned client URI, the matching
+  // key, the peer URI and an absolute socket; then the route pins for the commissioned image and audience.
+  const pin = async (files: NonNullable<TelegramProductionConfig['reasoning']>['brain']['broker']) => ({
+    ca: await read(config, files.caFile), caFingerprint: files.caFingerprint, cert: await read(config, files.certFile),
+    key: await read(config, files.keyFile), clientUri: files.clientUri, path: files.socket });
   const { broker, ingress, routes } = commission.brain;
-  const brokerPin = await pin(broker);
-  const ingressPin = await pin(ingress);
-  // At least one route probe pin is for the commissioned image and audience; the entry checks each pin field by field.
-  if (!routes.pins.some(route => route.imageDigest === routes.imageDigest && route.audience === routes.audience)) {
-    refuse('brain_route_pin_required');
-  }
-  const artifactKeyIds: Record<string, string> = {};
-  for (const { purpose, keyId, file } of commission.artifactKeys) {
-    const key = await read(file);
-    const sized = key.byteLength >= 32;
+  const brain: ReasoningWorkerBrain = Object.freeze({ broker: { ...await pin(broker), brokerUri: broker.peerUri },
+    ingress: { ...await pin(ingress), ingressUri: ingress.peerUri },
+    routes: { pins: routes.pins, imageDigest: routes.imageDigest, audience: routes.audience } });
+  verifiedBrainBinding(brain, now);
+  const artifactKeyIds = {} as Record<TelegramReasoningKeyPurpose, string>;
+  for (const purpose of Object.keys(telegramReasoningKeyCapabilities) as TelegramReasoningKeyPurpose[]) {
+    const { keyId, key } = await readReasoningArtifactKey(config, purpose);
     key.fill(0);
-    if (!sized) refuse(telegramReasoningCustodyCode);
     artifactKeyIds[purpose] = keyId;
   }
-  return Object.freeze({ dsn, workerCredential, journal,
-    brain: Object.freeze({ broker: { ...brokerPin, brokerUri: broker.peerUri }, ingress: { ...ingressPin, ingressUri: ingress.peerUri },
-      routes: { pins: routes.pins, imageDigest: routes.imageDigest, audience: routes.audience } }),
-    artifactKeyIds: Object.freeze(artifactKeyIds) });
+  return Object.freeze({ dsn, workerCredential, journal, brain, artifactKeyIds: Object.freeze(artifactKeyIds) });
 }

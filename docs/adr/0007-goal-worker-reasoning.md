@@ -71,7 +71,12 @@ DSN cho pool là DSN đọc từ custody (F-03 chuyển về đây), DSN trong e
 Sau F-02, entry chạy readiness của Telegram: khoá ngoài tầm đọc, `worker:service` đúng worker reasoning đã commission,
 membership và manifest đã ký tên worker đó. Control doctor không đọc gì của reasoning nữa, chỉ đòi mục `claimedIpc` và
 `reasoning` có trong config, và manifest phải ghi đúng worker reasoning; `serve` từ chối
-`telegram_production_reasoning_unready` sau doctor vì chưa có kênh báo readiness của reasoning.
+`telegram_production_reasoning_unready` sau doctor vì chưa có kênh báo readiness của reasoning; không còn export nào dẫn
+vào vòng serve. Sau review 5b-1: config công khai phải thuộc root (file thuộc UID service bị từ chối ở cả hai loader);
+mỗi capability có một khoá riêng (`store` seal+open, `goalArtifacts` và `observation` chỉ seal, `snapshot` chỉ open),
+file khoá là base64 của đúng 32 byte, đọc lại ở mỗi lần dùng qua `reasoningArtifactCapability`; pin Brain đọc từ custody
+được kiểm bằng chính validator G8 của entry nên giữ nguyên mã `brain_*`. Factory `reasoning` không trả `brain`,
+`workerCredential`, `journal`, `database`, `readiness`: installation sở hữu các trường đó.
 
 Chỉ [turn `none`](../../src/brain/activity.ts#L115) có snapshot rỗng và tất cả evidence refs
 có provenance `direct` khớp digest được đi tiếp. Cấm `NO_BRAIN`, hạ Brain-derived thành

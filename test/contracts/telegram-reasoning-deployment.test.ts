@@ -1,23 +1,30 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest } from '../../src/contracts/policy.ts';
 import type { RolePolicy } from '../../src/contracts/policy.ts';
 import { parseTelegramProductionConfig } from '../../src/entry/telegram-production-doctor.ts';
 import { TelegramProductionConfigSchema } from '../../src/entry/telegram-production-config.ts';
-import { readTelegramReasoningCustody } from '../../src/entry/telegram-reasoning-custody.ts';
+import { reasoningArtifactCapability, readTelegramReasoningCustody } from '../../src/entry/telegram-reasoning-custody.ts';
+import { readHostCredential } from '../../src/entry/g5-host-files.ts';
 import { attesterOtherCa, caFingerprintOf, claimedIpcTestMaterial } from '../fixtures/attester-pin.ts';
 import { keyCustodyTestConfig } from '../fixtures/key-custody.ts';
-import { brainBrokerUri, brainIngressUri, reasoningCommission, writeReasoningCustody } from '../fixtures/telegram-reasoning-custody.ts';
+import { artifactKeyBytes, artifactKeyText, brainBrokerUri, brainIngressUri, reasoningCommission, writeReasoningCustody }
+  from '../fixtures/telegram-reasoning-custody.ts';
+import { custodyOwner } from '../../src/entry/custody-owner.ts';
 import { gogo } from './fixtures.ts';
 
 // I6d 5b-1 (tgp1b-i6d5b-shape.md §2, §4): the strict reasoning commission and the reasoning process's custody reader.
 // Each refusal is a realistic installation mistake: a file staged by another service UID, a loose mode, a link, a peer or
 // socket swapped with another service's, a pin for another CA or client, a route for another image, a DSN for another
 // login or database.
+const repository = fileURLToPath(new URL('../..', import.meta.url));
 const control = realpathSync(mkdtempSync(join(tmpdir(), 'tg-reasoning-control-')));
 const g5Root = realpathSync(mkdtempSync(join(tmpdir(), 'tg-reasoning-g5-')));
 const runtime = join(realpathSync(tmpdir()), 'tg-reasoning-runtime');
@@ -40,6 +47,10 @@ function configInput(root: string, commission: ReturnType<typeof reasoningCommis
   };
 }
 
+// The same 32 bytes with non-zero padding bits in the last character: decodes, but is not the canonical encoding.
+const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const nonCanonical = (text: string) => text.slice(0, 42) + alphabet[alphabet.indexOf(text[42]!) + 1]! + '=';
+
 function staged(t: { after: (fn: () => void) => void }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'tg-reasoning-custody-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -53,7 +64,8 @@ void test('#574 I6d 5b-1 the reasoning custody reader resolves only its commissi
   assert.deepEqual(Object.keys(custody).sort(), ['artifactKeyIds', 'brain', 'dsn', 'journal', 'workerCredential']);
   assert.equal(custody.dsn, `postgresql://${database.login}:secret@127.0.0.1:1/${database.name}`);
   assert.equal(custody.workerCredential, 'reasoning-worker-credential');
-  assert.deepEqual(custody.artifactKeyIds, { store: 'reasoning-store-v1', observation: 'claimed-observation-v1' });
+  assert.deepEqual(custody.artifactKeyIds, { store: 'reasoning-store-v1', goalArtifacts: 'goal-artifacts-v1',
+    observation: 'claimed-observation-v1', snapshot: 'claimed-snapshot-v1' });
   const { broker, ingress, routes } = commission.reasoning.brain;
   assert.equal(custody.brain.broker?.brokerUri, brainBrokerUri);
   assert.equal(custody.brain.broker?.path, broker.socket);
@@ -69,8 +81,11 @@ void test('#574 I6d 5b-1 the reasoning custody reader refuses a file it cannot t
   const { root, commission, config } = staged(t);
   const { reasoning } = commission;
   const uid = process.getuid?.() ?? 0;
-  // A file staged by another service UID (the owner check, for every file and its directory).
-  await assert.rejects(readTelegramReasoningCustody(config(), { uid: uid + 1 }), { message: 'telegram_reasoning_custody' });
+  // A file staged by another service UID (the owner check, for every file and its directory): this process cannot
+  // create one without root, so the test stands in for that UID.
+  const owner = t.mock.method(custodyOwner, 'service', () => uid + 1);
+  await assert.rejects(readTelegramReasoningCustody(config()), { message: 'telegram_reasoning_custody' });
+  owner.mock.restore();
   // Each case changes one file, expects its code, and restores it.
   const cases: [string, string, () => void, () => void][] = [
     ['group-readable worker credential', 'telegram_reasoning_custody', () => chmodSync(reasoning.worker.credentialFile, 0o640),
@@ -85,9 +100,17 @@ void test('#574 I6d 5b-1 the reasoning custody reader refuses a file it cannot t
     }, () => { rmSync(reasoning.appDsnFile); renameSync(reasoning.appDsnFile + '.real', reasoning.appDsnFile); }],
     ['journal key too short', 'telegram_reasoning_custody', () => writeFileSync(reasoning.journal.keyFile, 'short'),
       () => writeFileSync(reasoning.journal.keyFile, 'j'.repeat(64))],
-    ['artifact key too short', 'telegram_reasoning_custody', () => writeFileSync(reasoning.artifactKeys[0]!.file, 'short'),
-      () => writeFileSync(reasoning.artifactKeys[0]!.file, 'k'.repeat(64))],
   ];
+  // Review F-06: exactly 32 bytes after base64 decoding, canonical encoding, one line. Each purpose's key is checked.
+  for (const purpose of ['store', 'goalArtifacts', 'observation', 'snapshot'] as const) {
+    const { file, keyId } = reasoning.artifactKeys[purpose];
+    const restore = () => writeFileSync(file, artifactKeyText(keyId));
+    for (const [label, value] of [['31 bytes', randomBytes(31).toString('base64')], ['33 bytes', randomBytes(33).toString('base64')],
+      ['64 bytes', randomBytes(64).toString('base64')], ['hex of 32 bytes', randomBytes(32).toString('hex')],
+      ['non-canonical padding bits', nonCanonical(artifactKeyBytes(keyId).toString('base64'))]] as const) {
+      cases.push([`${purpose} key: ${label}`, 'telegram_reasoning_artifact_key', () => writeFileSync(file, value), restore]);
+    }
+  }
   const dsn = (value: string) => [() => writeFileSync(reasoning.appDsnFile, value),
     () => writeFileSync(reasoning.appDsnFile, `postgresql://${database.login}:secret@127.0.0.1:1/${database.name}\n`)] as const;
   for (const [label, value] of [['another login', `postgresql://g5_exec_app:secret@127.0.0.1:1/${database.name}`],
@@ -98,9 +121,11 @@ void test('#574 I6d 5b-1 the reasoning custody reader refuses a file it cannot t
   }
   const certificate = readFileSync(reasoning.brain.broker.certFile);
   const key = readFileSync(reasoning.brain.broker.keyFile);
-  cases.push(['Brain client key of another identity', 'telegram_reasoning_brain_pin',
+  // Review F-10: the entry's own per-peer G8 codes.
+  cases.push(['Brain client key of another identity', 'brain_broker_client_identity_invalid',
     () => writeFileSync(reasoning.brain.broker.keyFile, claimedIpcTestMaterial.key), () => writeFileSync(reasoning.brain.broker.keyFile, key)]);
-  cases.push(['Brain client certificate of another CA', 'telegram_reasoning_brain_pin',
+  // (The fixture's broker and ingress pins share one client certificate file, so the broker pin refuses first.)
+  cases.push(['Brain client certificate of another CA', 'brain_broker_client_identity_invalid',
     () => writeFileSync(reasoning.brain.ingress.certFile, claimedIpcTestMaterial.cert), () => writeFileSync(reasoning.brain.ingress.certFile, certificate)]);
   for (const [label, code, change, restore] of cases) {
     change();
@@ -113,9 +138,13 @@ void test('#574 I6d 5b-1 the reasoning custody reader refuses a file it cannot t
   const commissioned = parsed.reasoning!;
   const variant = (brain: Partial<typeof commissioned.brain>) => ({ ...parsed, reasoning: { ...commissioned, brain: { ...commissioned.brain, ...brain } } });
   await assert.rejects(readTelegramReasoningCustody(variant({ broker: { ...commissioned.brain.broker, caFingerprint: caFingerprintOf(attesterOtherCa) } })),
-    { message: 'telegram_reasoning_brain_pin' });
+    { message: 'brain_broker_ca_invalid' });
+  await assert.rejects(readTelegramReasoningCustody(variant({ ingress: { ...commissioned.brain.ingress, caFingerprint: caFingerprintOf(attesterOtherCa) } })),
+    { message: 'brain_ingress_ca_invalid' });
   await assert.rejects(readTelegramReasoningCustody(variant({ ingress: { ...commissioned.brain.ingress, clientUri: 'urn:gogo:other-worker' } })),
-    { message: 'telegram_reasoning_brain_pin' });
+    { message: 'brain_ingress_client_identity_invalid' });
+  // The commissioned CA has expired (the fixture CA is valid for a day).
+  await assert.rejects(readTelegramReasoningCustody(parsed, { now: Date.now() + 3 * 86_400_000 }), { message: 'brain_broker_ca_invalid' });
   await assert.rejects(readTelegramReasoningCustody(variant({ routes: { ...commissioned.brain.routes,
     pins: commissioned.brain.routes.pins.map(pin => ({ ...pin, imageDigest: 'f'.repeat(64) })) } })), { message: 'brain_route_pin_required' });
   // Restored, the same custody reads again.
@@ -132,6 +161,12 @@ void test('#574 I6d 5b-1 the reasoning commission refuses swapped peers and sock
     return parsed.success ? [] : parsed.error.issues.map(issue => issue.message);
   };
   const brain = (change: Record<string, unknown>) => ({ reasoning: { ...reasoning, brain: { ...reasoning.brain, ...change } } });
+  const keys = (change: Record<string, unknown>) => ({ reasoning: { ...reasoning, artifactKeys: { ...reasoning.artifactKeys, ...change } } });
+  const without = (purpose: string) => {
+    const artifactKeys = { ...reasoning.artifactKeys } as Record<string, unknown>;
+    delete artifactKeys[purpose];
+    return { reasoning: { ...reasoning, artifactKeys } };
+  };
   assert.deepEqual(issues({}), []);
   const cases: [string, Record<string, unknown>, string[]][] = [
     ['Brain broker on the planner adapter peer', brain({ broker: { ...reasoning.brain.broker, peerUri: claimedIpc.planner.peerUri } }),
@@ -142,10 +177,11 @@ void test('#574 I6d 5b-1 the reasoning commission refuses swapped peers and sock
       ['telegram_reasoning_brain_socket']],
     ['Brain broker on the verifier socket', brain({ broker: { ...reasoning.brain.broker, socket: claimedIpc.verifier.socket } }),
       ['telegram_reasoning_brain_socket']],
-    ['one purpose commissioned twice', { reasoning: { ...reasoning, artifactKeys: [reasoning.artifactKeys[0]!,
-      { ...reasoning.artifactKeys[1]!, purpose: reasoning.artifactKeys[0]!.purpose }] } }, ['telegram_reasoning_key_purpose']],
-    ['one key serving two purposes', { reasoning: { ...reasoning, artifactKeys: [reasoning.artifactKeys[0]!,
-      { ...reasoning.artifactKeys[1]!, file: reasoning.artifactKeys[0]!.file }] } }, ['telegram_reasoning_key_purpose']],
+    // Review F-05: a key swapped onto another purpose (its key ID or its file) serves two capabilities.
+    ['snapshot opens with the observation key ID', keys({ snapshot: { ...reasoning.artifactKeys.snapshot,
+      keyId: reasoning.artifactKeys.observation.keyId } }), ['telegram_reasoning_key_purpose']],
+    ['store and Goal artifacts share a key file', keys({ goalArtifacts: { ...reasoning.artifactKeys.goalArtifacts,
+      file: reasoning.artifactKeys.store.file } }), ['telegram_reasoning_key_purpose']],
     ['worker credential in the control custody', { reasoning: { ...reasoning, worker: { ...reasoning.worker,
       credentialFile: join(control, 'worker.credential') } } }, ['telegram_production_isolation']],
     ['reasoning custody is the control custody', { reasoning: { ...reasoning, custodyRoot: control } }, ['telegram_production_isolation']],
@@ -155,11 +191,64 @@ void test('#574 I6d 5b-1 the reasoning commission refuses swapped peers and sock
       keyFile: join(control, 'attester.key') } } }, ['telegram_production_isolation']],
   ];
   for (const [label, change, expected] of cases) assert.deepEqual(issues(change), expected, label);
-  // Malformed references: not a digest, no route pin, an unknown purpose, an inline secret field.
+  // Malformed references: not a digest, no route pin, an inline secret field; review F-05/F-06: each capability's key is
+  // commissioned (the earlier store + observation pair alone is refused), no unknown purpose, base64 encoding only.
   for (const change of [brain({ routes: { ...reasoning.brain.routes, imageDigest: 'cognee-latest' } }),
     brain({ routes: { ...reasoning.brain.routes, pins: [] } }),
-    { reasoning: { ...reasoning, artifactKeys: [{ ...reasoning.artifactKeys[0]!, purpose: 'any' }] } },
-    { reasoning: { ...reasoning, dsn: 'postgresql://inline' } }]) {
+    { reasoning: { ...reasoning, dsn: 'postgresql://inline' } },
+    without('snapshot'), without('goalArtifacts'),
+    { reasoning: { ...reasoning, artifactKeys: { store: reasoning.artifactKeys.store, observation: reasoning.artifactKeys.observation } } },
+    keys({ signing: reasoning.artifactKeys.store }),
+    keys({ store: { ...reasoning.artifactKeys.store, encoding: 'hex' } })]) {
     assert.throws(() => parseTelegramProductionConfig(configInput(root, commission, change)), { message: 'telegram_production_config' });
   }
+});
+
+// Review F-05/Q5: each purpose yields only the capability it is commissioned for, bound to its key ID, re-reading its
+// key under the full custody and encoding checks on every use.
+void test('#574 I6d 5b-1 each artifact key purpose yields only its own capability', async t => {
+  const { commission, config } = staged(t);
+  const parsed = config();
+  const store = reasoningArtifactCapability(parsed, 'store');
+  const observation = reasoningArtifactCapability(parsed, 'observation');
+  const goalArtifacts = reasoningArtifactCapability(parsed, 'goalArtifacts');
+  const snapshot = reasoningArtifactCapability(parsed, 'snapshot');
+  assert.deepEqual([store, observation, goalArtifacts, snapshot].map(capability => Object.keys(capability).sort()),
+    [['keyId', 'open', 'seal'], ['keyId', 'seal'], ['keyId', 'seal'], ['keyId', 'open']]);
+  const plaintext = Buffer.from('reasoning artifact');
+  const binding = { scope: gogo, brainId: 'brain-1', reference: { kind: 'artifact', id: 'artifact-1', digest: sha256(plaintext) } } as never;
+  const sealed = await store.seal(store.keyId, plaintext, binding);
+  assert.deepEqual(await store.open(store.keyId, sealed, binding), plaintext);
+  // Sealed under the commissioned observation key; another purpose's key ID is not this capability's.
+  await assert.rejects(observation.seal(store.keyId, plaintext, binding), { message: 'artifact_key_unavailable' });
+  const observed = await observation.seal(observation.keyId, plaintext, binding);
+  await assert.rejects(snapshot.open(observation.keyId, observed, binding), { message: 'artifact_key_unavailable' });
+  // Every use re-reads the key: a key file replaced after startup by a 33-byte key refuses at the next seal.
+  writeFileSync(commission.reasoning.artifactKeys.observation.file, randomBytes(33).toString('base64'));
+  await assert.rejects(observation.seal(observation.keyId, plaintext, binding), { message: 'telegram_reasoning_artifact_key' });
+});
+
+// Review F-07: the control entry exposes no serving loop while it cannot check reasoning readiness; `serve` refuses.
+void test('#574 I6d 5b-1 the control entry exports no path into a serving loop', async () => {
+  const entry = await import('../../src/entry/telegram-production.ts');
+  assert.deepEqual(Object.keys(entry).filter(name => /serve|serving/iu.test(name)), []);
+  assert.equal(entry.telegramReasoningReadinessCode, 'telegram_production_reasoning_unready');
+});
+
+// Review (additional check): the custody owners come from the kernel and the commissioning rule. No production module
+// other than the two readers references the stand-in, so nothing outside a test can name another owner.
+void test('#574 I6d 5b-1 only the custody readers consult the custody owners', async t => {
+  const allowed = new Set(['src/entry/custody-owner.ts', 'src/entry/g5-host-files.ts', 'src/entry/telegram-production-managed.ts']);
+  const found = execFileSync('git', ['grep', '-l', 'custodyOwner', '--', 'src', 'deploy', 'tools'], { cwd: repository, encoding: 'utf8' })
+    .split('\n').filter(Boolean);
+  assert.deepEqual(found.filter(file => !allowed.has(file)), []);
+  for (const file of allowed) {
+    assert.doesNotMatch(readFileSync(join(repository, file), 'utf8'), /custodyOwner\.\w+\s*=[^=]/u, file);
+  }
+  // The host reader takes no owner argument: an extra argument naming another UID changes nothing for a file this
+  // process owns.
+  const { commission } = staged(t);
+  const file = commission.reasoning.worker.credentialFile;
+  const loose = readHostCredential as unknown as (...args: unknown[]) => Promise<Buffer>;
+  assert.equal((await loose(file, [], 'probe_custody', (process.getuid?.() ?? 0) + 1)).toString('utf8').trim(), 'reasoning-worker-credential');
 });

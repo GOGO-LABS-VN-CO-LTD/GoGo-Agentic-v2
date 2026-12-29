@@ -319,6 +319,12 @@ switch (process.env.V2_REASONING_IDENTITY) {
   case 'entry-missing-recovery': delete deployment.reasoning.artifactAccess.recovery; break;
   case 'entry-missing-brain': delete deployment.brain; break;
   case 'entry-missing-credential': delete deployment.brain.broker; break;
+  // I6d 5b-1 review F-09: an installation readiness that refuses after reaching the database on the entry's pool.
+  case 'entry-readiness-refused': deployment.readiness = async pool => {
+    const client = await pool.connect();
+    try { await client.query('SELECT 1'); } finally { client.release(); }
+    throw new Error('worker_entry_readiness_refused');
+  }; break;
 }
 configureReasoningWorker(deployment);
 `);
@@ -386,6 +392,16 @@ async function staleInventoryDenial(t: TestContext, env: NodeJS.ProcessEnv, brai
   } finally {
     writeFileSync(file, pin);
   }
+}
+
+// I6d 5b-1 review F-09: with a current inventory pin, the entry runs the installation's readiness on its pool before it
+// resolves its runtime or connects to Temporal; a refusing readiness stops it with that refusal and no poller.
+async function readinessDenial(t: TestContext, env: NodeJS.ProcessEnv, preloads: Awaited<ReturnType<typeof writePreloads>>) {
+  const worker = child(t, entry, { ...env, V2_REASONING_IDENTITY: 'entry-readiness-refused', NODE_OPTIONS: nodeOptions(preloads.incomplete) });
+  // Bounded: a worker that skipped readiness would poll until killed.
+  const outcome = await Promise.race([worker.closed, delay(45_000).then(() => 'still running' as const)]);
+  assert.deepEqual(outcome, { code: 1, signal: null }, 'a refusing readiness must stop the entry: ' + worker.stderr());
+  assert.ok(worker.stderr().includes('Error: worker_entry_readiness_refused'), worker.stderr());
 }
 
 export async function workerEntryStartupCase(t: TestContext) {
@@ -554,8 +570,11 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   if (!handoff && !br07) {
     for (const identity of startupDenialIdentities) await startupDenial(t, env, identity, files);
     await staleInventoryDenial(t, env, config.brainDirectory, files);
+    await readinessDenial(t, env, files);
     const deniedPollers = await reasonPollers();
-    for (const identity of [...startupDenialIdentities, 'entry-stale-inventory']) assert.ok(!deniedPollers.includes(identity));
+    for (const identity of [...startupDenialIdentities, 'entry-stale-inventory', 'entry-readiness-refused']) {
+      assert.ok(!deniedPollers.includes(identity));
+    }
     t.diagnostic(JSON.stringify({ queue: queues.reasoning, deniedPollers, startupErrors: startupDenials }));
   }
 

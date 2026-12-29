@@ -2,7 +2,7 @@ import { rolePolicyDigest } from '../contracts/policy.ts';
 import { sameScope } from '../contracts/scope.ts';
 import { configureReasoningWorker } from './reasoning-worker-config.ts';
 import type { ReasoningWorkerDeployment } from './reasoning-worker-config.ts';
-import type { KeyCustodyProbe } from './telegram-production-config.ts';
+import type { KeyCustodyProbe, TelegramReasoningDeployment } from './telegram-production-config.ts';
 import { parseTelegramProductionConfig, telegramReasoningReadiness } from './telegram-production-doctor.ts';
 import { requireTelegramClaimedBundle, telegramProductionInstallationCodes, telegramProductionLoaderRefusal }
   from './telegram-production-installation.ts';
@@ -27,12 +27,12 @@ export const telegramReasoningInstallationCodes = [...telegramProductionInstalla
 
 export async function installTelegramReasoning(load: TelegramReasoningLoad,
   env: Readonly<Record<string, string | undefined>> = process.env,
-  options: Readonly<{ uid?: number | undefined; keyCustody?: KeyCustodyProbe }> = {}): Promise<ReasoningWorkerDeployment> {
+  options: Readonly<{ keyCustody?: KeyCustodyProbe }> = {}): Promise<ReasoningWorkerDeployment> {
   let deployment: Awaited<ReturnType<TelegramReasoningLoad>>;
   try { deployment = await load(); } catch (error) {
     throw new Error(telegramProductionLoaderRefusal(error) ?? 'telegram_production_installation_unavailable');
   }
-  const reasoning = (deployment as { reasoning?: unknown } | undefined)?.reasoning as ReasoningWorkerDeployment | undefined;
+  const reasoning = (deployment as { reasoning?: unknown } | undefined)?.reasoning as TelegramReasoningDeployment['reasoning'] | undefined;
   if (typeof reasoning !== 'object' || reasoning === null) throw new Error('telegram_production_installation_unavailable');
   requireTelegramClaimedBundle(reasoning);
   const config = parseTelegramProductionConfig(deployment.config);
@@ -49,11 +49,14 @@ export async function installTelegramReasoning(load: TelegramReasoningLoad,
   }
   // I6d slice 5 review F-03, moved by 5b-1: no secret literal in the service environment. The DSN comes from custody.
   if (env.V2_REASONING_APP_DB !== undefined) throw new Error(telegramReasoningDatabaseCode);
-  const custody = await readTelegramReasoningCustody(config, 'uid' in options ? { uid: options.uid } : {});
-  const configured: ReasoningWorkerDeployment = { ...reasoning, workerCredential: custody.workerCredential, brain: custody.brain,
+  const custody = await readTelegramReasoningCustody(config);
+  // Review F-05: the synthesis observation seals under the commissioned observation key, not another purpose's.
+  if (reasoning.claimedSteps.observation.keyId !== custody.artifactKeyIds.observation) throw new Error('telegram_production_claimed_bundle');
+  // Review F-08 (Q3): the installation owns these fields; whatever else the deployment carries cannot replace them.
+  const configured = { ...reasoning, workerCredential: custody.workerCredential, brain: custody.brain,
     journal: custody.journal, database: Object.freeze({ dsn: custody.dsn }),
     readiness: telegramReasoningReadiness(config, { journal: custody.journal, verifyWorker: reasoning.verifyWorker,
-      workerCredential: custody.workerCredential }, options.keyCustody) };
+      workerCredential: custody.workerCredential }, options.keyCustody) } satisfies ReasoningWorkerDeployment;
   configureReasoningWorker(configured);
   return configured;
 }

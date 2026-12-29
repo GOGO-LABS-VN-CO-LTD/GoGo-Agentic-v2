@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, lstat, open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { custodyOwner } from './custody-owner.ts';
 import { requirePilot } from './g5-pilot-dispatch-config.ts';
 
 function inside(root: string, candidate: string) {
@@ -9,10 +10,9 @@ function inside(root: string, candidate: string) {
   return delta === '' || (!isAbsolute(delta) && delta !== '..' && !delta.startsWith('../'));
 }
 
-// `uid` is the owner the file and its parent must have: this process's UID by default. A caller passes another value only
-// in a test, to prove a file held by a different UID is refused (I6d 5b-1).
-export async function readHostCredential(path: string, forbiddenRoots: readonly string[], code: string,
-  uid: number | undefined = process.getuid?.()) {
+// The file and its parent must belong to this process's UID (custody-owner.ts; no caller can name another owner).
+export async function readHostCredential(path: string, forbiddenRoots: readonly string[], code: string) {
+  const uid = custodyOwner.service();
   requirePilot(uid !== undefined && isAbsolute(path) && resolve(path) === path && await realpath(path) === path
     && forbiddenRoots.every(root => !inside(root, path)), code);
   const directory = dirname(path);

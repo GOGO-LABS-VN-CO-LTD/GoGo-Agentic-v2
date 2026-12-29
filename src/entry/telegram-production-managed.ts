@@ -3,7 +3,9 @@ import { open } from 'node:fs/promises';
 import type { ClaimedPlanPorts } from '../persistence/telegram-planning-authority.ts';
 import type { ClaimedDispatch, ClaimedReceiptVerification } from '../persistence/telegram-planning-trusted.ts';
 import type { ClaimedStepDeployment } from '../reasoning/claimed-step.ts';
-import type { TelegramProductionConfig, TelegramProductionDeployment, TelegramReasoningDeployment } from './telegram-production-config.ts';
+import type { TelegramProductionConfig, TelegramProductionDeployment, TelegramReasoningDeployment, TelegramReasoningFactoryOutput }
+  from './telegram-production-config.ts';
+import { custodyOwner } from './custody-owner.ts';
 import { parseTelegramProductionConfig } from './telegram-production-doctor.ts';
 import { requireTelegramClaimedBundle } from './telegram-production-installation.ts';
 
@@ -25,7 +27,7 @@ export type TelegramControlAdapters = Readonly<{
   control?: Adapter<TelegramProductionDeployment['control']>;
 }>;
 export type TelegramReasoningAdapters = Readonly<{
-  reasoning?: Adapter<TelegramReasoningDeployment['reasoning']>;
+  reasoning?: Adapter<TelegramReasoningFactoryOutput>;
   claimedPlanning?: Adapter<ClaimedPlanPorts>;
   observation?: Adapter<ClaimedStepDeployment['observation']>;
   receipts?: Adapter<ClaimedReceiptVerification>;
@@ -38,16 +40,18 @@ export const telegramProductionManagedCodes = ['telegram_production_config_requi
   'telegram_production_config', 'telegram_production_isolation'] as const;
 const configLimit = 1 << 20;
 
-// The config file: a regular file (never followed through a link) owned by root or this service's UID, which nobody
-// else can write, at most 1 MiB. `uid` is injectable for tests only.
-export async function readManagedTelegramConfig(file: URL | string, uid: number | undefined = process.getuid?.()) {
+// The config file: a regular file (never followed through a link), at most 1 MiB, which nobody but its owner can write.
+// I6d 5b-1 review F-04 (shape §2): the one public config both service UIDs read belongs to root. A file owned by either
+// service could be rewritten by that service, the commission and pins it must verify included.
+export async function readManagedTelegramConfig(file: URL | string) {
+  const owner = custodyOwner.publicConfig();
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: unknown) => {
     throw new Error((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'telegram_production_config_required'
       : 'telegram_production_installation_untrusted');
   });
   try {
     const info = await handle.stat();
-    if (!info.isFile() || (info.mode & 0o022) !== 0 || (info.uid !== 0 && info.uid !== uid) || info.size > configLimit) {
+    if (!info.isFile() || (info.mode & 0o022) !== 0 || info.uid !== owner || info.size > configLimit) {
       throw new Error('telegram_production_installation_untrusted');
     }
     // Reserve one extra byte to detect growth past the limit, including after a short read.
@@ -72,16 +76,16 @@ function requirePorts<T extends object>(adapters: T, names: readonly (keyof T & 
   return adapters as Required<T>;
 }
 
-type LoadInput<T> = Readonly<{ configFile: URL | string; adapters: T; uid?: number | undefined }>;
+type LoadInput<T> = Readonly<{ configFile: URL | string; adapters: T }>;
 
 export async function loadManagedTelegramControl(input: LoadInput<TelegramControlAdapters>): Promise<TelegramProductionDeployment> {
-  const config = await readManagedTelegramConfig(input.configFile, 'uid' in input ? input.uid : process.getuid?.());
+  const config = await readManagedTelegramConfig(input.configFile);
   const ports = requirePorts(input.adapters, telegramControlManagedPorts);
   return { config, https: await ports.https(config), control: await ports.control(config) };
 }
 
 export async function loadManagedTelegramReasoning(input: LoadInput<TelegramReasoningAdapters>): Promise<TelegramReasoningDeployment> {
-  const config = await readManagedTelegramConfig(input.configFile, 'uid' in input ? input.uid : process.getuid?.());
+  const config = await readManagedTelegramConfig(input.configFile);
   // The reasoning process runs only from its commission.
   if (!config.reasoning) throw new Error('telegram_production_config');
   const ports = requirePorts(input.adapters, telegramReasoningManagedPorts);

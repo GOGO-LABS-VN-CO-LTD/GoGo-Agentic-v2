@@ -32,8 +32,13 @@ export function reasoningCommission(root: string, runtimeRoot: string) {
         ingress: { ...files, caFingerprint: 'a'.repeat(64), peerUri: brainIngressUri, socket: join(root, 'ingress.sock') },
         routes,
       },
-      artifactKeys: [{ purpose: 'store' as const, keyId: 'reasoning-store-v1', file: join(secrets, 'store.key') },
-        { purpose: 'observation' as const, keyId: 'claimed-observation-v1', file: join(secrets, 'observation.key') }],
+      // One key per capability (store seal+open, Goal artifacts seal, observation seal, snapshot open), base64 of 32 bytes.
+      artifactKeys: {
+        store: { keyId: 'reasoning-store-v1', file: join(secrets, 'store.key'), encoding: 'base64' as const },
+        goalArtifacts: { keyId: 'goal-artifacts-v1', file: join(secrets, 'goal-artifacts.key'), encoding: 'base64' as const },
+        observation: { keyId: 'claimed-observation-v1', file: join(secrets, 'observation.key'), encoding: 'base64' as const },
+        snapshot: { keyId: 'claimed-snapshot-v1', file: join(secrets, 'snapshot.key'), encoding: 'base64' as const },
+      },
       runtime: { root: runtimeRoot, window: 'window-1' },
       launcher: { slots: 2 },
     },
@@ -41,6 +46,10 @@ export function reasoningCommission(root: string, runtimeRoot: string) {
 }
 
 type Commission = ReturnType<typeof reasoningCommission>;
+
+// A key file as commissioned: one line, the base64 of 32 bytes (derived from the key ID, so tests can recompute it).
+export const artifactKeyBytes = (keyId: string) => Buffer.from(sha256(keyId), 'hex');
+export const artifactKeyText = (keyId: string) => artifactKeyBytes(keyId).toString('base64') + '\n';
 
 // Writes every reasoning custody file the commission names and returns the commission with the real CA fingerprint.
 export function writeReasoningCustody(commission: Commission, environmentId: string, database: Readonly<{ login: string; name: string }>) {
@@ -60,7 +69,7 @@ export function writeReasoningCustody(commission: Commission, environmentId: str
   put(reasoning.worker.credentialFile, 'reasoning-worker-credential\n');
   put(reasoning.journal.keyFile, 'j'.repeat(64));
   put(reasoning.appDsnFile, `postgresql://${database.login}:secret@127.0.0.1:1/${database.name}\n`);
-  for (const { file, keyId } of reasoning.artifactKeys) put(file, sha256(keyId));
+  for (const { file, keyId } of Object.values(reasoning.artifactKeys)) put(file, artifactKeyText(keyId));
   const caFingerprint = new X509Certificate(readFileSync(join(brain, 'ca.crt'))).fingerprint256.replaceAll(':', '').toLowerCase();
   return { ...commission, reasoning: { ...reasoning, brain: { ...reasoning.brain, broker: { ...reasoning.brain.broker, caFingerprint },
     ingress: { ...reasoning.brain.ingress, caFingerprint } } } };

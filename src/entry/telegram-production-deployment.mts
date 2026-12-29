@@ -5,7 +5,7 @@ import type { TelegramControlAdapters, TelegramReasoningAdapters } from './teleg
 import type { TelegramProductionDeployment, TelegramReasoningDeployment } from './telegram-production-config.ts';
 
 // I6d slice 1 F-04: the managed release module. It loads the commissioned config installed beside it
-// (`telegram-production.config.json`, root- or service-owned, not group/other-writable) and composes each process's
+// (`telegram-production.config.json`, root-owned, not group/other-writable; review F-04) and composes each process's
 // deployment from the commissioned adapters, then validates it. A port no slice has registered refuses with
 // `telegram_production_port_required:<port>` before any custody read, poll or spend. Whatever it returns, the
 // installation and the doctor still apply their own checks.

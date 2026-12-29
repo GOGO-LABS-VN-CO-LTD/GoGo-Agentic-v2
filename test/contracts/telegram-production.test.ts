@@ -28,6 +28,7 @@ import { loadManagedTelegramControl, loadManagedTelegramReasoning, readManagedTe
 import type { TelegramControlAdapters, TelegramReasoningAdapters } from '../../src/entry/telegram-production-managed.ts';
 import { telegramControlAdapters, telegramReasoningAdapters } from '../../src/entry/telegram-production-deployment.mts';
 import { reasoningCommission, writeReasoningCustody } from '../fixtures/telegram-reasoning-custody.ts';
+import { custodyOwner } from '../../src/entry/custody-owner.ts';
 import { installTelegramProduction } from '../../src/entry/telegram-production-installation.ts';
 import { installTelegramReasoning } from '../../src/entry/telegram-reasoning-installation.ts';
 import { reasoningWorkerDeployment } from '../../src/entry/reasoning-worker-config.ts';
@@ -277,6 +278,8 @@ void test('#574 F-04 managed config refuses growth beyond 1 MiB after stat', asy
   const file = join(root, 'config');
   const config = JSON.stringify(configInput());
   await writeFile(file, config + ' '.repeat((1 << 20) - Buffer.byteLength(config)), { mode: 0o600 });
+  // This process stands in for root, the config's owner (review F-04).
+  t.mock.method(custodyOwner, 'publicConfig', () => process.getuid?.() ?? 0);
   assert.deepEqual(await readManagedTelegramConfig(file), parseTelegramProductionConfig(configInput()));
   const handle = await open(file);
   t.after(() => handle.close());
@@ -297,7 +300,16 @@ void test('#574 I6d managed loaders load, validate and refuse missing ports befo
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tg-production-managed-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, 'telegram-production.config.json');
-  const uid = process.getuid?.();
+  const uid = process.getuid?.() ?? 0;
+  // Review F-04: the shared public config belongs to root. A file this service owns is refused by both loaders; for the
+  // rest of the test this process stands in for root.
+  await writeFile(file, JSON.stringify(configInput()), { mode: 0o644 });
+  const owner = t.mock.method(custodyOwner, 'publicConfig', () => 0);
+  await assert.rejects(loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters }),
+    { message: 'telegram_production_installation_untrusted' });
+  await assert.rejects(loadManagedTelegramControl({ configFile: file, adapters: telegramControlAdapters }),
+    { message: 'telegram_production_installation_untrusted' });
+  owner.mock.mockImplementation(() => uid);
   const ready = installed();
   const reasoning = reasoningPorts();
   const steps = reasoning.claimedSteps as unknown as Record<string, unknown>;
@@ -310,9 +322,9 @@ void test('#574 I6d managed loaders load, validate and refuse missing ports befo
     plannerDispatch: spy('plannerDispatch', () => steps.plannerDispatch), criticDispatch: spy('criticDispatch', () => steps.criticDispatch),
     attester: spy('attester', () => steps.attester) } as unknown as TelegramReasoningAdapters;
   const load = (change: Partial<Record<keyof TelegramReasoningAdapters, unknown>> = {}) =>
-    loadManagedTelegramReasoning({ configFile: file, adapters: { ...adapters, ...change } as TelegramReasoningAdapters, uid });
+    loadManagedTelegramReasoning({ configFile: file, adapters: { ...adapters, ...change } as TelegramReasoningAdapters });
   const loadControl = (change: Partial<Record<keyof TelegramControlAdapters, unknown>> = {}) =>
-    loadManagedTelegramControl({ configFile: file, adapters: { ...control, ...change } as TelegramControlAdapters, uid });
+    loadManagedTelegramControl({ configFile: file, adapters: { ...control, ...change } as TelegramControlAdapters });
   for (const loader of [load, loadControl]) {
     await rm(file, { force: true });
     await assert.rejects(loader(), { message: 'telegram_production_config_required' });
@@ -329,12 +341,12 @@ void test('#574 I6d managed loaders load, validate and refuse missing ports befo
     await chmod(file, 0o600);
   }
   await symlink(file, join(root, 'link.json'));
-  await assert.rejects(loadManagedTelegramReasoning({ configFile: join(root, 'link.json'), adapters, uid }),
+  await assert.rejects(loadManagedTelegramReasoning({ configFile: join(root, 'link.json'), adapters }),
     { message: 'telegram_production_installation_untrusted' });
-  if (uid !== 0) {
-    await assert.rejects(loadManagedTelegramReasoning({ configFile: file, adapters, uid: (uid ?? 0) + 1 }),
-      { message: 'telegram_production_installation_untrusted' });
-  }
+  // Owned by another UID than the commissioned owner.
+  owner.mock.mockImplementation(() => uid + 1);
+  await assert.rejects(loadManagedTelegramReasoning({ configFile: file, adapters }), { message: 'telegram_production_installation_untrusted' });
+  owner.mock.mockImplementation(() => uid);
   // Each process's ports, and nothing of the other's.
   assert.deepEqual(telegramControlManagedPorts, ['https', 'control']);
   assert.deepEqual(telegramReasoningManagedPorts, ['plannerDispatch', 'receipts', 'criticDispatch', 'attester', 'claimedPlanning',
@@ -353,14 +365,14 @@ void test('#574 I6d managed loaders load, validate and refuse missing ports befo
   await writeFile(file, JSON.stringify(configInput()));
   // The shipped release: the control process stops at its Bot API transport, the reasoning process at the claimed
   // planning factory.
-  await assert.rejects(loadManagedTelegramControl({ configFile: file, adapters: telegramControlAdapters, uid }),
+  await assert.rejects(loadManagedTelegramControl({ configFile: file, adapters: telegramControlAdapters }),
     { message: 'telegram_production_port_required:https' });
-  await assert.rejects(loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters, uid }),
+  await assert.rejects(loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters }),
     { message: 'telegram_production_port_required:claimedPlanning' });
   // The installations surface the loader's code (no path or text) instead of a bare "unavailable".
-  await assert.rejects(installTelegramProduction(() => loadManagedTelegramControl({ configFile: file, adapters: telegramControlAdapters, uid })),
+  await assert.rejects(installTelegramProduction(() => loadManagedTelegramControl({ configFile: file, adapters: telegramControlAdapters })),
     { message: 'telegram_production_port_required:https' });
-  await assert.rejects(installTelegramReasoning(() => loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters, uid })),
+  await assert.rejects(installTelegramReasoning(() => loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters })),
     { message: 'telegram_production_port_required:claimedPlanning' });
   // A partial claimed bundle from the reasoning adapters refuses at validation.
   await assert.rejects(load({ attester: () => ({ ...attesterTestPin, ca: undefined }) }), { message: 'telegram_production_claimed_bundle' });
@@ -392,7 +404,8 @@ void test('#574 I6d managed loaders load, validate and refuse missing ports befo
   for (const [name, value] of Object.entries(steps)) {
     assert.equal((deployment.reasoning.claimedSteps as unknown as Record<string, unknown>)[name], value, name);
   }
-  assert.equal(deployment.reasoning.brain, reasoning.brain);
+  // The installation, not the loader, owns the Brain binding (review F-08): the loader passes what the factory returned.
+  assert.equal((deployment.reasoning as unknown as { brain: unknown }).brain, reasoning.brain);
   // The control deployment carries no reasoning member and no Brain port.
   const controlDeployment = await loadControl();
   assert.deepEqual(Object.keys(controlDeployment).sort(), ['config', 'control', 'https']);
@@ -786,6 +799,10 @@ void test('#574 I6d the reasoning preload configures the worker from its own dep
     [deployment(reasoning({ scope: { ...gogo, productId: 'other-product' } })), env, 'telegram_production_isolation'],
     [deployment(reasoning({ policy: { environmentId, rolePolicy: { ...rolePolicy, policyId: 'other-policy' } } })), env, 'telegram_production_isolation'],
     [deployment(reasoning({ claimedSteps: undefined })), env, 'telegram_production_claimed_bundle'],
+    // Review F-05: the synthesis observation seals under another purpose's commissioned key (the snapshot key).
+    [deployment(reasoning({ claimedSteps: { ...(base.claimedSteps as Record<string, unknown>),
+      observation: { keyId: commission.reasoning.artifactKeys.snapshot.keyId, encryption: { seal: port } } } })), env,
+    'telegram_production_claimed_bundle'],
     [deployment(null), env, 'telegram_production_installation_unavailable'],
     [{ ...deployment(), config: { ...config, temporal: undefined } }, env, 'telegram_production_config'],
     [{ ...deployment(), config: bare }, env, 'telegram_production_config'],

@@ -38,10 +38,15 @@ const ipcClientPin = z.strictObject({ caFile: absolute, caFingerprint: digest, c
 // that process's custody reader and never by the control process. One Brain client pin per peer (broker, ingress).
 const brainClientRef = z.strictObject({ caFile: absolute, caFingerprint: digest, certFile: absolute, keyFile: absolute,
   clientUri: ipcPeerUri, peerUri: ipcPeerUri, socket: absolute });
-// Purpose-scoped artifact keys: the reasoning store, the Goal artifact intake and the synthesis observation seal. A key
-// serves the one purpose it is commissioned for.
-export const telegramReasoningKeyPurposes = ['store', 'goal-artifacts', 'observation'] as const;
-const artifactKeyRef = z.strictObject({ purpose: z.enum(telegramReasoningKeyPurposes), keyId: id, file: absolute });
+// Purpose-scoped artifact keys (I6d 5b-1 review F-05/F-06): one key per capability the reasoning process needs, each
+// usable only for what its purpose allows. The reasoning store seals and opens; the Goal artifact intake and the synthesis
+// observation seal only; the claimed planning snapshot opens only (snapshot-only `open`). Every key file holds the
+// base64 of exactly 32 bytes (AES-256-GCM, `ArtifactEncryption`).
+export const telegramReasoningKeyCapabilities = Object.freeze({
+  store: ['seal', 'open'], goalArtifacts: ['seal'], observation: ['seal'], snapshot: ['open'],
+} as const);
+export type TelegramReasoningKeyPurpose = keyof typeof telegramReasoningKeyCapabilities;
+const artifactKeyRef = z.strictObject({ keyId: id, file: absolute, encoding: z.literal('base64') });
 const TelegramReasoningCommissionSchema = z.strictObject({
   custodyRoot: absolute,
   // The worker identity the reasoning process must resolve to, and its credential.
@@ -53,7 +58,8 @@ const TelegramReasoningCommissionSchema = z.strictObject({
   brain: z.strictObject({ broker: brainClientRef, ingress: brainClientRef,
     routes: z.strictObject({ pins: z.array(z.record(z.string(), z.unknown())).min(1).max(32), imageDigest: digest,
       audience: z.string().min(1).max(256) }) }),
-  artifactKeys: z.array(artifactKeyRef).min(1).max(telegramReasoningKeyPurposes.length),
+  artifactKeys: z.strictObject({ store: artifactKeyRef, goalArtifacts: artifactKeyRef, observation: artifactKeyRef,
+    snapshot: artifactKeyRef }),
   runtime: z.strictObject({ root: absolute, window: id }),
   launcher: z.strictObject({ slots: z.int().min(1).max(16) }),
 });
@@ -141,10 +147,9 @@ export const TelegramProductionConfigSchema = z.strictObject({
         || [commission.custodyRoot, ...roots].some(root => within(root, commission.runtime.root) || within(commission.runtime.root, root))) {
       issue.addIssue({ code: 'custom', message: 'telegram_production_isolation' });
     }
-    // One key per purpose, and no key serves two purposes.
-    const keys = commission.artifactKeys;
-    if (new Set(keys.map(key => key.purpose)).size !== keys.length || new Set(keys.map(key => key.keyId)).size !== keys.length
-        || new Set(keys.map(key => key.file)).size !== keys.length) {
+    // No key serves two purposes: distinct key IDs and files.
+    const keys = Object.values(commission.artifactKeys);
+    if (new Set(keys.map(key => key.keyId)).size !== keys.length || new Set(keys.map(key => key.file)).size !== keys.length) {
       issue.addIssue({ code: 'custom', message: 'telegram_reasoning_key_purpose' });
     }
     // The Brain broker and ingress are distinct peers on distinct sockets, and neither is a claimed IPC peer or socket
@@ -187,7 +192,7 @@ export function telegramReasoningCustodyFiles(config: { claimedIpc?: ClaimedIpcF
   const { broker, ingress } = commission.brain;
   return [commission.worker.credentialFile, commission.appDsnFile, commission.journal.directory, commission.journal.witness,
     commission.journal.keyFile, ...[broker, ingress].flatMap(pin => [pin.caFile, pin.certFile, pin.keyFile]),
-    ...commission.artifactKeys.map(key => key.file),
+    ...Object.values(commission.artifactKeys).map(key => key.file),
     ...config.claimedIpc ? claimedIpcPins(config.claimedIpc).flatMap(pin => [pin.caFile, pin.certFile, pin.keyFile]) : []];
 }
 
@@ -248,9 +253,14 @@ export type TelegramProductionDeployment = {
 // I6d 5b-1 (tgp1b-i6d5b-shape.md §1): the reasoning process's deployment, from the same commissioned config through its
 // own loader and installed by its own preload (telegram-reasoning-preload.ts). The control process never materializes
 // it: it would have to read the worker's secrets. Its `brain` member is the G8 binding the reasoning entry verifies.
+// I6d 5b-1 review F-08 (Q3 ruling): what the reasoning factory supplies. The installation owns `brain`,
+// `workerCredential`, `journal`, `database` and `readiness` (from the reasoning custody), and the loader adds the two
+// claimed bundles from their own adapters; a factory supplies neither.
+export type TelegramReasoningInstalled = 'brain' | 'workerCredential' | 'journal' | 'database' | 'readiness';
+export type TelegramReasoningFactoryOutput = Omit<ReasoningWorkerDeployment, TelegramReasoningInstalled | 'claimedPlanning' | 'claimedSteps'>;
 export type TelegramReasoningDeployment = {
   config: unknown;
-  reasoning: ReasoningWorkerDeployment;
+  reasoning: TelegramReasoningFactoryOutput & Required<Pick<ReasoningWorkerDeployment, 'claimedPlanning' | 'claimedSteps'>>;
 };
 
 // I6d slice 1: what the doctor may learn about another service's key file. Metadata and an access probe only: the doctor

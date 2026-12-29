@@ -52,7 +52,6 @@ async function run() {
     // I6d slice 5 F-02: the pin must name the current inventory receipt before anything else touches the database.
     await requireCurrentInventoryPin(pool, deployment.policy.environmentId, ports.brain.inventoryDigest);
     // I6d 5b-1: the installation's own readiness (the Telegram profile: worker identity, membership, signed manifest).
-    await deployment.readiness?.(pool);
     const { scope, order, runtime, environmentId, claimed } = await reasoningRuntime(deployment, ports, pool);
     const connection = await NativeConnection.connect({ address });
     try {

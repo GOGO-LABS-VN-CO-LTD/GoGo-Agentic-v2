@@ -152,6 +152,7 @@ export class TelegramPlanningAttempts {
 
   readonly grant: IngressPolicy['grant'] = async (context, request) => {
     if (request.operation !== 'plan.publish' || request.resource.kind !== 'plan' || context !== this.worker) return undefined;
+    if (request.operation === 'plan.publish') return undefined;
     const planId = request.resource.resourceId;
     const rows = await this.broker.run(this.worker, { purpose: 'planning', action: 'read' }, async sql => (await sql.query(
       `SELECT grant_id, grant_revision, grant_revoke_epoch FROM v2.telegram_planning_attempts

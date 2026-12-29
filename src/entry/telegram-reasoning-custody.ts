@@ -53,9 +53,13 @@ const read = (config: TelegramProductionConfig, path: string) =>
 // Review F-06: a key file holds one line, the canonical base64 of exactly 32 bytes (AES-256-GCM). Anything else (hex, raw
 // bytes, a longer or shorter key, non-canonical padding) refuses. The returned key is the caller's to zero.
 const base64Key = /^[A-Za-z0-9+/]{43}=$/u;
-export async function readReasoningArtifactKey(config: TelegramProductionConfig, purpose: TelegramReasoningKeyPurpose) {
+function artifactKeyBinding(config: TelegramProductionConfig, purpose: TelegramReasoningKeyPurpose) {
   const ref = config.reasoning?.artifactKeys[purpose];
   if (!ref) return refuse('telegram_production_config');
+  return Object.freeze({ purpose, keyId: ref.keyId, file: ref.file, encoding: ref.encoding });
+}
+
+async function readReasoningArtifactKey(config: TelegramProductionConfig, ref: ReturnType<typeof artifactKeyBinding>) {
   const bytes = await read(config, ref.file);
   const text = bytes.toString('utf8').trim();
   bytes.fill(0);
@@ -78,10 +82,15 @@ type Capability<P extends TelegramReasoningKeyPurpose> = Readonly<{ keyId: strin
 // snapshot: open only), bound to the purpose's commissioned key ID. Each use re-reads the key under the full custody,
 // purpose, key ID and encoding checks; another key ID is refused.
 export function reasoningArtifactCapability<P extends TelegramReasoningKeyPurpose>(config: TelegramProductionConfig, purpose: P): Capability<P> {
-  const ref = config.reasoning?.artifactKeys[purpose];
-  if (!ref) return refuse('telegram_production_config');
-  const encryption = new ArtifactEncryption(async keyId => keyId === ref.keyId ? (await readReasoningArtifactKey(config, purpose)).key : undefined);
-  const allowed: readonly string[] = telegramReasoningKeyCapabilities[purpose];
+  const ref = artifactKeyBinding(config, purpose);
+  const encryption = new ArtifactEncryption(async keyId => {
+    if (keyId !== ref.keyId) return undefined;
+    const result = await readReasoningArtifactKey(config, ref);
+    if (result.keyId === ref.keyId) return result.key;
+    result.key.fill(0);
+    return undefined;
+  });
+  const allowed: readonly string[] = telegramReasoningKeyCapabilities[ref.purpose];
   const capability: Record<string, unknown> = { keyId: ref.keyId };
   if (allowed.includes('seal')) capability.seal = (keyId: string, plaintext: Uint8Array, binding: ArtifactBinding) => encryption.seal(keyId, plaintext, binding);
   if (allowed.includes('open')) capability.open = (keyId: string, sealed: Buffer, binding: ArtifactBinding) => encryption.open(keyId, sealed, binding);
@@ -120,7 +129,7 @@ export async function readTelegramReasoningCustody(config: TelegramProductionCon
   verifiedBrainBinding(brain, now);
   const artifactKeyIds = {} as Record<TelegramReasoningKeyPurpose, string>;
   for (const purpose of Object.keys(telegramReasoningKeyCapabilities) as TelegramReasoningKeyPurpose[]) {
-    const { keyId, key } = await readReasoningArtifactKey(config, purpose);
+    const { keyId, key } = await readReasoningArtifactKey(config, artifactKeyBinding(config, purpose));
     key.fill(0);
     artifactKeyIds[purpose] = keyId;
   }

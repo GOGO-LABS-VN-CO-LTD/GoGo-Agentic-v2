@@ -301,10 +301,10 @@ void test('#574 I6d managed loaders load, validate and refuse missing ports befo
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, 'telegram-production.config.json');
   const uid = process.getuid?.() ?? 0;
-  // Review F-04: the shared public config belongs to root. A file this service owns is refused by both loaders; for the
-  // rest of the test this process stands in for root.
+  assert.equal(custodyOwner.publicConfig(), 0);
+  // Both loaders must refuse an owner mismatch even when the test process runs as root.
   await writeFile(file, JSON.stringify(configInput()), { mode: 0o644 });
-  const owner = t.mock.method(custodyOwner, 'publicConfig', () => 0);
+  const owner = t.mock.method(custodyOwner, 'publicConfig', () => uid + 1);
   await assert.rejects(loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters }),
     { message: 'telegram_production_installation_untrusted' });
   await assert.rejects(loadManagedTelegramControl({ configFile: file, adapters: telegramControlAdapters }),

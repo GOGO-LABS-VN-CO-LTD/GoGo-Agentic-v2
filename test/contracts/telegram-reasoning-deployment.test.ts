@@ -219,6 +219,10 @@ void test('#574 I6d 5b-1 each artifact key purpose yields only its own capabilit
   const binding = { scope: gogo, brainId: 'brain-1', reference: { kind: 'artifact', id: 'artifact-1', digest: sha256(plaintext) } } as never;
   const sealed = await store.seal(store.keyId, plaintext, binding);
   assert.deepEqual(await store.open(store.keyId, sealed, binding), plaintext);
+  // A capability must still open its original ciphertext after the shared commission changes.
+  assert.ok(parsed.reasoning);
+  parsed.reasoning.artifactKeys.store = { ...parsed.reasoning.artifactKeys.goalArtifacts };
+  assert.deepEqual(await store.open(store.keyId, sealed, binding), plaintext);
   // Sealed under the commissioned observation key; another purpose's key ID is not this capability's.
   await assert.rejects(observation.seal(store.keyId, plaintext, binding), { message: 'artifact_key_unavailable' });
   const observed = await observation.seal(observation.keyId, plaintext, binding);

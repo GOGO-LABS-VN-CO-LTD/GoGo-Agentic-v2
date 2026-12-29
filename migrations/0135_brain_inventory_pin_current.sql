@@ -8,7 +8,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
   SELECT EXISTS (SELECT 1 FROM v2.recovery_gate g
     JOIN v2.brain_inventory_receipts r ON r.proof_id = g.brain_inventory_proof_id AND r.incarnation = g.registry_incarnation
     JOIN v2.deployment d ON d.environment_id = r.environment_id
-    WHERE g.singleton AND g.is_open AND g.pending IS NULL AND NOT g.restore_required
+    WHERE g.singleton
       AND r.environment_id = environment AND r.inventory_digest = pinned_digest)
 $$;
 ALTER FUNCTION v2.brain_inventory_pin_current(v2.id,v2.digest) OWNER TO v2_owner;

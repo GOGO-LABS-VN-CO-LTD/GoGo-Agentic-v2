@@ -13,6 +13,7 @@ import { claimedOnlyActivities, claimedOrdinaryRefusal, controlActivities, reaso
 import type { RunReasoning } from '../../src/temporal/activities.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import { claimedGoalWorkerOptions, goalWorkerOptions } from '../../src/temporal/worker.ts';
+import { reasoningQueueFor, workflowQueues } from '../../src/temporal/wire.ts';
 import { gogo } from '../contracts/fixtures.ts';
 import { pathFor, workerContext } from '../integration/temporal-fixture.ts';
 
@@ -117,9 +118,15 @@ void test('#574 I6d 5b-2A the claimed-only poller refuses every ordinary reasoni
       scope: gogo, buildId: 'reasoning-1', identity: 'telegram-reasoning', order, claimed: runner };
     const options = claimedGoalWorkerOptions(config);
     const ordinary = goalWorkerOptions({ ...config, notifyWorkflow: () => Promise.resolve() }, () => assert.fail('unexpected reasoning call'));
-    // The claimed-only poller takes the ordinary reasoning worker's namespace, queue and build ID, runs no workflow code,
-    // no relay plugin, and registers exactly the claimed step and the four refusals.
-    assert.deepEqual([options.namespace, options.taskQueue, options.buildId], [ordinary.namespace, ordinary.taskQueue, ordinary.buildId]);
+    // Review F-15: the claimed-only poller polls only the claimed reasoning queue, never the ordinary one, and the Telegram
+    // ingress starts a claimed Goal with that queue as its reasoning route (an ordinary Goal keeps the ordinary queue). It
+    // runs no workflow code, no relay plugin, and registers exactly the claimed step and the four refusals. The concurrent
+    // routing on a real server is in test/temporal/workflow.test.ts (integration-temporal-workflow).
+    const queues = workflowQueues('tg-production', gogo);
+    assert.deepEqual([options.namespace, options.taskQueue, ordinary.taskQueue], [ordinary.namespace, queues.claimedReasoning, queues.reasoning]);
+    assert.notEqual(queues.claimedReasoning, queues.reasoning);
+    assert.equal(reasoningQueueFor('tg-production', gogo, 'claimed'), options.taskQueue);
+    assert.equal(reasoningQueueFor('tg-production', gogo, undefined), ordinary.taskQueue);
     assert.equal(options.workflowsPath, undefined);
     assert.equal(options.plugins, undefined);
     assert.deepEqual(Object.keys(options.activities ?? {}).sort(), Object.keys(activities).sort());

@@ -314,7 +314,15 @@ void test('#574 I6d 5b-2A the reasoning worker verifier accepts only a live sign
   }
   // The pinned key must be an Ed25519 SPKI: another key type in the commission is refused at parse.
   const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  // Review F-16: the commissioned externalId is an `id`, the form the broker hashes for the provisioned binding: a trailing
+  // space or a value over 128 characters is refused at parse, not discovered as a missing binding at runtime.
   const second = staged(t);
+  for (const externalId of [reasoningWorkerExternalId + ' ', 'w'.repeat(129), ' ' + reasoningWorkerExternalId, '']) {
+    assert.equal(TelegramProductionConfigSchema.safeParse(configInput(second.root, second.commission, { reasoning: {
+      ...second.commission.reasoning, worker: { ...second.commission.reasoning.worker, externalId } } })).success, false, JSON.stringify(externalId));
+  }
+  assert.equal(TelegramProductionConfigSchema.safeParse(configInput(second.root, second.commission, { reasoning: {
+    ...second.commission.reasoning, worker: { ...second.commission.reasoning.worker, externalId: 'w'.repeat(128) } } })).success, true);
   assert.equal(TelegramProductionConfigSchema.safeParse(configInput(second.root, second.commission, { reasoning: {
     ...second.commission.reasoning, worker: { ...second.commission.reasoning.worker, proofPublicKeySpkiPem: rsa } } })).success, false);
 });

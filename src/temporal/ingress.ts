@@ -18,7 +18,7 @@ import { readRunCheckpoint } from '../persistence/run-checkpoint.ts';
 import { scopeKey, untilAborted } from '../persistence/postgres.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
 import { bindGoal } from './store.ts';
-import { ensureEnvelope, opaqueWorkflowId, project, workflowQueues } from './wire.ts';
+import { ensureEnvelope, opaqueWorkflowId, project, reasoningQueueFor, workflowQueues } from './wire.ts';
 import { allowsWorkflowDispatch, REDRIVE_SIGNAL, STATE_QUERY, WAKE_SIGNAL, WORKFLOW_TYPE } from './workflows/protocol.ts';
 import type { Snapshot } from './workflows/protocol.ts';
 import { snapshotSchema } from './workflows/schema.ts';
@@ -225,7 +225,8 @@ export class GoalIngress {
         } else status = 'closed';
       } else {
         const queue = workflowQueues(this.environmentId, path.scope);
-        const start = ensureEnvelope({ goal, reasoningQueue: queue.reasoning, ...(this.options.planning ? { planning: this.options.planning } : {}) });
+        const start = ensureEnvelope({ goal, reasoningQueue: reasoningQueueFor(this.environmentId, path.scope, this.options.planning),
+          ...(this.options.planning ? { planning: this.options.planning } : {}) });
         await this.client.connection.withDeadline(Date.now() + 3_000, () => this.client.workflow.signalWithStart(WORKFLOW_TYPE, {
           taskQueue: queue.control, workflowId: opaqueWorkflowId(goal), workflowIdReusePolicy: 'REJECT_DUPLICATE',
           args: [start], signal: WAKE_SIGNAL, signalArgs: [sequence],

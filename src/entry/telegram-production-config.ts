@@ -54,7 +54,7 @@ const TelegramReasoningCommissionSchema = z.strictObject({
   // The worker identity the reasoning process must resolve to, and its credential. I6d 5b-2A (tgp1b-i6d5b2-ruling.md Q1b):
   // the credential file holds a signed Ed25519 worker proof `{claims, signature}`; `externalId` is its identity binding
   // and `proofPublicKeySpkiPem` the issuer's public key, pinned here in the root-owned config and parsed as Ed25519 SPKI.
-  worker: z.strictObject({ actorId: id, principalId: id, credentialFile: absolute, externalId: z.string().min(1).max(512),
+  worker: z.strictObject({ actorId: id, principalId: id, credentialFile: absolute, externalId: id,
     proofPublicKeySpkiPem: z.string().max(512).refine(pem => {
       try { parseG5WorkerPublicKey(Buffer.from(pem, 'utf8')); return true; } catch { return false; }
     }) }),

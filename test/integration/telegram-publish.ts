@@ -452,9 +452,10 @@ export async function telegramPublishCase(t: TestContext, { admin, app, attester
       [scope, receipt.grant.grantId, delta]);
     assert.equal(rowCount, 1);
   }));
+  // The gate's denial (policy.ts decision): a pinned grant whose revoke epoch moved no longer resolves.
   const grantDenied = (error: unknown) => {
     const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown };
-    return /grant|revoke/u.test(String(code ?? message));
+    return message === 'denied' && code === 'grant_invalid_or_expired';
   };
   await revokeEpoch(1);
   try {

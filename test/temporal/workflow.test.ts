@@ -9,7 +9,7 @@ import { gogo } from '../contracts/fixtures.ts';
 import { test } from 'node:test';
 import { ApplicationFailure, CompleteAsyncError, Context } from '@temporalio/activity';
 import type { WorkflowHandle } from '@temporalio/client';
-import { claimedActivities, restoreCancellation } from '../../src/temporal/activities.ts';
+import { claimedActivities, claimedOnlyActivities, restoreCancellation } from '../../src/temporal/activities.ts';
 import type { ClaimedStepRunner } from '../../src/temporal/activities.ts';
 import type { WorkflowTestTiming } from '../../src/temporal/workflows/timing.ts';
 import { REDRIVE_SIGNAL, WAKE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
@@ -472,6 +472,140 @@ void test('Workflow behavior on the pinned Temporal server', {
         : { continuation: { ...base, reasoningQueue: id, planning: 'claimed', cursor: claimedCreate, wake: 1 } satisfies Snapshot }),
     }] });
     const settle = (signal: AbortSignal) => delay(4 * fastPollMs, undefined, { signal });
+
+    // I6d 5b-2A review F-14/F-15, rulings (a) and (d) (tgp1b-i6d5b2a-review.md): the two production reasoning profiles on
+    // their own routes, concurrently, against the pinned server. Control activities are faked on a test control queue;
+    // the reasoning queues are the profiles' own (`workflowQueues(...).reasoning` for the ordinary poller,
+    // `.claimedReasoning` for the claimed-only poller, which runs the real claimedOnlyActivities). Per trigger
+    // (`start_reasoning` in intake, planning and replanning; `start_approved_reasoning` in executing) a claimed Goal records
+    // the hard GOAL_REASONING_FENCED incident before any turn exists (holdRecovery: operation `poll`, no turn), keeps it
+    // across a worker restart, duplicate wakes and a real continue-as-new (which carries `planning: 'claimed'`), and its
+    // history never schedules reason, runRecoveryTurn, cancelWaiter or cleanupRecovery. A turn recorded earlier is fenced
+    // by the shared dispatch (holdRecovery: operation `reason`, with that turn). The ordinary Goal's turn arrives on the
+    // ordinary poller only. The legacy driver and pre-marker histories are covered by the offline replay in unit-A
+    // (a new execution on this server always takes the Recovery driver and records the marker).
+    await t.test('#574 I6d 5b-2A claimed Goals fence ordinary triggers on their own route while an ordinary Goal reasons', async st => {
+      const environmentId = 'route-5b2a';
+      const queues = workflowQueues(environmentId, gogo);
+      assert.notEqual(queues.claimedReasoning, queues.reasoning);
+      const controlQueue = 'claimed-fence-control';
+      const ordinaryNames = ['reason', 'runRecoveryTurn', 'cancelWaiter', 'cleanupRecovery'];
+      const workflowId = () => Context.current().info.workflowExecution?.workflowId ?? assert.fail('missing Workflow context');
+      const controls = new Map<string, Pending['control']>();
+      const holds = new Map<string, Incident[]>();
+      const arrivals: [string, string, string][] = [];
+      const signal = AbortSignal.any([st.signal, AbortSignal.timeout(120_000)]);
+      const control = {
+        ...unusedReconciliation, ...unusedRecovery,
+        poll: ({ cursor }) => {
+          const next = cursor.sequence === 1 ? controls.get(workflowId()) : undefined;
+          return Promise.resolve(next ? { kind: 'event', sequence: 2, fingerprint: claimedToken(2), control: next } : { kind: 'idle' });
+        },
+        commit: ({ pending }) => Promise.resolve({ kind: 'ok', cursor: { sequence: pending.sequence, token: claimedToken(pending.sequence) } }),
+        admit: () => Promise.resolve('blocked'),
+        timer: () => Promise.resolve('blocked'),
+        stall: () => Promise.resolve(),
+        holdRecovery: (_ref, incident) => {
+          holds.set(workflowId(), [...holds.get(workflowId()) ?? [], incident]);
+          return Promise.resolve('held' as const);
+        },
+        lookupRecovery: () => Promise.resolve(null),
+        recordRecovery: (_ref, incident) => Promise.resolve(record(incident)),
+      } satisfies Partial<ControlActivities & RecoveryActivities>;
+      const ordinaryPoller = {
+        runRecoveryTurn: () => { arrivals.push([workflowId(), 'ordinary', 'runRecoveryTurn']); return Promise.resolve('queued' as const); },
+        cleanupRecovery: () => { arrivals.push([workflowId(), 'ordinary', 'cleanupRecovery']); return Promise.resolve(); },
+        claimedPlanningStep: () => { arrivals.push([workflowId(), 'ordinary', 'claimedPlanningStep']); return assert.fail('claimed step on the ordinary route'); },
+      };
+      const runner: ClaimedStepRunner = () => assert.fail('the fenced Goals never ask a claimed step');
+      const claimedPoller = claimedOnlyActivities({ claimedCreate: () => assert.fail('no claimed create here') }, runner);
+      const workers = () => Promise.all([
+        Worker.create({ ...workerOptions, workflowsPath: testWorkflowsPath, taskQueue: controlQueue, activities: control,
+          interceptors: { workflowModules: [fileURLToPath(new URL('./force-rollover.ts', import.meta.url))] } }),
+        Worker.create({ connection, namespace, taskQueue: queues.reasoning, activities: ordinaryPoller, shutdownForceTime: '30 seconds' }),
+        Worker.create({ connection, namespace, taskQueue: queues.claimedReasoning, activities: claimedPoller, shutdownForceTime: '30 seconds' }),
+      ]);
+      const runAll = async (work: () => Promise<void>) => {
+        const [controlWorker, ordinaryWorker, claimedWorkerOnRoute] = await workers();
+        await controlWorker.runUntil(() => ordinaryWorker.runUntil(() => claimedWorkerOnRoute.runUntil(work)));
+      };
+      const turn = { trigger: { sequence: 1, token: claimedToken(1) }, generation: 1, incidentId: '3f0b9c1e-7d2a-4b8e-9c6f-1a2b3c4d5e6f' };
+      const cases = [
+        { id: 'fence-intake', phase: 'intake', control: { kind: 'start_reasoning' }, planning: true },
+        { id: 'fence-planning', phase: 'planning', control: { kind: 'start_reasoning' }, planning: true },
+        { id: 'fence-replanning', phase: 'replanning', control: { kind: 'start_reasoning' }, planning: true },
+        { id: 'fence-executing', phase: 'executing', control: { kind: 'start_approved_reasoning' }, planning: true },
+        { id: 'fence-recorded-turn', phase: 'reasoning', control: undefined, planning: true, turn },
+        { id: 'ordinary-goal', phase: 'intake', control: { kind: 'start_reasoning' }, planning: false },
+      ] as const;
+      const start = ({ id, phase, control: next, planning, ...rest }: typeof cases[number]) => {
+        if (next) controls.set(id, next);
+        const recorded = 'turn' in rest ? rest.turn : undefined;
+        const continuation: Snapshot = { ...base, reasoningQueue: planning ? queues.claimedReasoning : queues.reasoning, phase,
+          cursor: { sequence: 1, token: claimedToken(1) }, wake: 1,
+          ...(recorded ? { reasoning: true, reasoningTrigger: recorded.trigger, recovery: { kind: 'Active', generation: 1, parkGeneration: 0,
+            turn: recorded } } : {}),
+          ...(planning ? { planning: 'claimed' } : {}) };
+        return client.workflow.start(TEST_GOAL_WORKFLOW_TYPE, { workflowId: id, taskQueue: controlQueue, args: [{ goal: base.goal,
+          reasoningQueue: continuation.reasoningQueue, testTiming: { ...fastControlRetry, pollMs: fastPollMs }, continuation }] });
+      };
+      const fenced = (snapshot: Snapshot) => snapshot.recovery?.incident?.reason === 'GOAL_REASONING_FENCED' && snapshot.recovery.incident.hold;
+      const scheduled = async (handle: WorkflowHandle) => (await handle.fetchHistory()).events?.flatMap(event =>
+        event.activityTaskScheduledEventAttributes ? [event.activityTaskScheduledEventAttributes.activityType?.name ?? ''] : []) ?? [];
+      const handles = new Map<string, WorkflowHandle>();
+      const incidents = new Map<string, string>();
+      try {
+        await runAll(async () => {
+          for (const entry of cases) handles.set(entry.id, await start(entry));
+          for (const entry of cases.filter(item => item.planning)) {
+            const snapshot = await waitFor(handles.get(entry.id)!, signal, fenced);
+            assert.equal(snapshot.planning, 'claimed', entry.id);
+            const incident = snapshot.recovery?.incident ?? assert.fail(entry.id);
+            incidents.set(entry.id, incident.id);
+            const held = holds.get(entry.id)?.[0] ?? assert.fail(`${entry.id}: no holdRecovery`);
+            assert.deepEqual([held.mode, held.reason], ['hard', 'GOAL_REASONING_FENCED'], entry.id);
+            if ('turn' in entry) {
+              // The shared dispatch fences the recorded turn: the incident names it and the dispatch operation.
+              assert.equal(held.operation, 'reason', entry.id);
+              assert.deepEqual(held.turn, turn, entry.id);
+            } else {
+              // Ruling (d): fenced before newTurn, so no turn was minted and the operation is the poll.
+              assert.equal(held.operation, 'poll', entry.id);
+              assert.equal(held.turn, undefined, entry.id);
+              assert.equal(snapshot.recovery?.turn, undefined, entry.id);
+            }
+          }
+          // The ordinary Goal reasons on the ordinary route, served by the ordinary poller only.
+          await first.connection.withAbortSignal(signal, async () => {
+            while (!arrivals.some(([id, poller, name]) => id === 'ordinary-goal' && poller === 'ordinary' && name === 'runRecoveryTurn')) {
+              await delay(40, undefined, { signal });
+            }
+          });
+        });
+        // Restart every worker, then duplicate wakes and a real continue-as-new: the same incident, still claimed.
+        await runAll(async () => {
+          for (const [id, incidentId] of incidents) {
+            const handle = handles.get(id)!;
+            await handle.signal(WAKE_SIGNAL, 2);
+            await handle.signal(WAKE_SIGNAL, 2);
+            await settle(signal);
+            const predecessor = client.workflow.getHandle(id, (await handle.describe()).runId);
+            await handle.signal(WAKE_SIGNAL, -1);
+            const { handle: successor } = await waitForSuccessor(predecessor, signal);
+            const after = await waitFor(successor, signal, fenced);
+            assert.equal(after.planning, 'claimed', id);
+            assert.equal(after.recovery?.incident?.id, incidentId, id);
+            for (const run of [predecessor, successor]) {
+              assert.deepEqual((await scheduled(run)).filter(name => ordinaryNames.includes(name)), [], id);
+            }
+          }
+        });
+        assert.deepEqual(arrivals.filter(([id]) => id !== 'ordinary-goal'), []);
+        assert.ok(arrivals.every(([id, poller, name]) => id === 'ordinary-goal' && poller === 'ordinary' && name === 'runRecoveryTurn'));
+      } finally {
+        for (const handle of handles.values()) await safeTerminate(client.workflow.getHandle(handle.workflowId));
+      }
+    });
 
     const claimedParks: [string, ClaimedReply, (ask: ClaimedAsk) => ClaimedReply | null, string[]][] = [
       ['handoff', { kind: 'parked', stage: 'handoff', code: 'claimed_handoff_conflict' }, () => null, ['synthesize', 'seal']],

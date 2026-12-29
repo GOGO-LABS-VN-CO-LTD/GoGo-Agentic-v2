@@ -7,6 +7,7 @@ import { telegramIntakeGoalCreatedReply } from '../../src/entry/telegram.ts';
 import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority } from '../../src/persistence/postgres.ts';
 import { gogo } from '../contracts/fixtures.ts';
+import { workflowQueues } from '../../src/temporal/wire.ts';
 import { intakeEvidenceCases, intakeEvidenceState } from './telegram-intake-evidence.ts';
 import { telegramPlanningClaimCases } from './telegram-planning-claim.ts';
 import { telegramPlanningCommissionCases } from './telegram-planning-commission.ts';
@@ -21,7 +22,7 @@ import { telegramProductionLaneFixture, telegramText } from './fixtures/telegram
 // and GoalIngress's durable wake cursor are real.
 export async function telegramProductionLaneCase(t: TestContext, { admin, app, journal, owner, race }:
   { admin: ConnectionPool; app: ConnectionPool; journal: DenialAuthority; owner: TenantContext; race: ConnectionPool }) {
-  const { route, run, relay, temporal, sent, starts, startArgs, goal, workflow, state, intakeCommission } =
+  const { config, route, run, relay, temporal, sent, starts, startArgs, goal, workflow, state, intakeCommission } =
     await telegramProductionLaneFixture(admin, app, journal, owner);
   const commissioned = intakeCommission;
   const lane = { relay };
@@ -56,6 +57,9 @@ export async function telegramProductionLaneCase(t: TestContext, { admin, app, j
   assert.deepEqual([...starts].sort(), [workflow(501), workflow(503)].sort());
   // I6c-3 step 3: every production Goal starts on the claimed planning path (the workflow pins the flag in its snapshot).
   assert.deepEqual(startArgs.map(start => (start as { planning?: unknown }).planning), ['claimed', 'claimed']);
+  // I6d 5b-2A review F-15: and on the claimed reasoning route, which only the claimed-only poller polls.
+  const claimedQueue = workflowQueues(config.environmentId, gogo).claimedReasoning;
+  assert.deepEqual(startArgs.map(start => (start as { reasoningQueue?: unknown }).reasoningQueue), [claimedQueue, claimedQueue]);
   assert.deepEqual(await state(), { goals: 2, bindings: 2, behind: null });
   const decisions = await withConnection(admin, async sql => (await sql.query(`SELECT outcome FROM v2.policy_decisions
     WHERE operation='telegram.command.goal-status'`)).rows);

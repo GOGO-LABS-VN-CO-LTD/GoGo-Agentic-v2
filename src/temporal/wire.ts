@@ -23,9 +23,17 @@ export function ensureEnvelope<T>(value: T): T {
 
 export const waitDigest = (reference: EvidenceRef) => canonicalDigest(reference);
 export const opaqueWorkflowId = (goal: string) => `goal-${digest.parse(goal)}`;
+// I6d 5b-2A review F-15: a claimed Goal's reasoning activities go to their own queue. Only the claimed-only poller
+// polls it and it never polls the ordinary reasoning queue, so an ordinary Goal is never refused by the claimed profile
+// and a claimed Goal's ordinary trigger never reaches an ordinary worker, whatever runs in the namespace.
 export const workflowQueues = (environmentId: string, scope: Product) => {
   const namespaceKey = canonicalDigest({ environmentId: id.parse(environmentId), scope });
-  return { control: `v2-${namespaceKey}-goal-v1`, reasoning: `v2-${namespaceKey}-reasoning-v1` };
+  return { control: `v2-${namespaceKey}-goal-v1`, reasoning: `v2-${namespaceKey}-reasoning-v1`,
+    claimedReasoning: `v2-${namespaceKey}-reasoning-claimed-v1` };
+};
+export const reasoningQueueFor = (environmentId: string, scope: Product, planning: 'claimed' | undefined) => {
+  const queues = workflowQueues(environmentId, scope);
+  return planning === 'claimed' ? queues.claimedReasoning : queues.reasoning;
 };
 
 export function project(event: Event, record: unknown): Pending {

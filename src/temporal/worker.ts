@@ -87,7 +87,7 @@ export function claimedGoalWorkerOptions(config: Omit<WorkerConfig, 'claimed'> &
   if (typeof config.claimed !== 'function') throw new Error('claimed_step_port_required:runner');
   const queues = workflowQueues(config.environmentId, config.scope);
   return {
-    connection: config.connection, namespace: config.namespace, buildId: id.parse(config.buildId), taskQueue: queues.reasoning,
+    connection: config.connection, namespace: config.namespace, buildId: id.parse(config.buildId), taskQueue: queues.claimedReasoning,
     ...(config.identity && { identity: config.identity }),
     shutdownGraceTime: '20 seconds', shutdownForceTime: '30 seconds',
     activities: claimedOnlyActivities(config.order, config.claimed), maxConcurrentActivityTaskExecutions: 1,

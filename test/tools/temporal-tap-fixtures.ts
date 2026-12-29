@@ -24,9 +24,10 @@ export const legacyDispatchPlannerOnlyNames = [
 ] as const;
 
 export const closeUnadmittedName = '#497 Owner closes an approved Goal before admission';
+export const claimedPublishName = '#574 ordinary reasoning and claimed publication survive a lost publish ACK';
 export const dispatchPlannerOnlyNames = [
   ...legacyDispatchPlannerOnlyNames.slice(0, 5), closeUnadmittedName,
-  ...legacyDispatchPlannerOnlyNames.slice(5),
+  ...legacyDispatchPlannerOnlyNames.slice(5), claimedPublishName,
 ] as const;
 
 const legacyTransitionCloseNames = [
@@ -113,7 +114,7 @@ type PilotReport = { label: string; log: string } & (
 
 export function pilotReportsFor(slot: typeof pilotSlots[number]): PilotReport[] {
   const names = pilotNamesBySlot[slot];
-  const other = slot === critiqueASlot || slot === critiqueBSlot ? dispatchPlannerOnlyNames[0]! : critiqueNames[0];
+  const other = slot === critiqueASlot || slot === critiqueBSlot ? dispatchPlannerOnlyNames[0] : critiqueNames[0];
   const extra = 'G5 pilot resumes an approved dispatch after a worker restart';
   const base = pilotTap(names);
   const expanded = pilotTap([...names, extra]);

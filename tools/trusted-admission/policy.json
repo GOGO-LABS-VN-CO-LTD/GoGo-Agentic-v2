@@ -9,7 +9,7 @@
       "script": "test:v2:a",
       "title": "V2 unit A",
       "minimum": 1402,
-      "skipped": 53,
+      "skipped": 54,
       "conditionalCases": []
     },
     {
@@ -128,7 +128,7 @@
       "kind": "tap",
       "script": "test:temporal-pilot-planner-only:it",
       "title": "Temporal G5 pilot dispatch and planner",
-      "minimum": 17,
+      "minimum": 18,
       "pilotCases": [
         "#245 G5 approved pilot task reaches durable dispatchability",
         "#327 production dispatch preload keeps the off-host attempt bound through replay",
@@ -146,7 +146,8 @@
         "#331 G5 rejects a different served model before candidate custody",
         "#331 G5 credential and switch refusals happen before provider start",
         "#331 G5 restart settles a retained authenticated planner response once",
-        "#374 G5 prepare grants a fresh turn to an old Goal"
+        "#374 G5 prepare grants a fresh turn to an old Goal",
+        "#574 ordinary reasoning and claimed publication survive a lost publish ACK"
       ]
     },
     {

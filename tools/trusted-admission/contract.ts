@@ -155,6 +155,7 @@ const caseLabels = {
     '#538 G5 resumes the same run after pre-publish denial',
     '#545 G5 reissues expired caller grants without a deployment transition',
     '#544 G5 resumes a pre-#503 denial with Owner proof',
+    '#587 G5 resumes the CP2 tuple after three renewals',
   ],
   'integration-postgres-c': [
     ...['ready', 'queued', 'revoked', 'fenced'].map(mode => `#365 production dispatch and planning: ${mode}`),

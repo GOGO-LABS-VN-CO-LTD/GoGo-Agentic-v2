@@ -25,8 +25,8 @@ export const v2UnitShards = [
     script: 'test:v2:b',
     title: 'V2 unit B',
     conditionalCases: v2GuestCases,
-    minimum: 1687,
-    skipped: 67,
+    minimum: 1688,
+    skipped: 68,
     gate: 'Run V2 unit B',
   },
 ] as const;
@@ -114,7 +114,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:b:recovery:resume',
     title: 'PostgreSQL G5 recovery resume',
-    minimum: 6,
+    minimum: 7,
     requiredCases: [
       '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
       '#497 Owner releases a stopped claim after caller grant expiry',
@@ -122,6 +122,7 @@ export const integrationShards = [
       '#538 G5 resumes the same run after pre-publish denial',
       '#545 G5 reissues expired caller grants without a deployment transition',
       '#544 G5 resumes a pre-#503 denial with Owner proof',
+      '#587 G5 resumes the CP2 tuple after three renewals',
     ],
     gate: 'Reject a skipped or empty integration run',
   },

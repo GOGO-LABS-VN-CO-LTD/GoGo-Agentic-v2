@@ -708,7 +708,10 @@ void test('#558 inspect admits only the exact recovery cut-over to the protected
   const current = find(source.slot);
   assert.ok(current?.kind === 'tap');
   assert.deepEqual(current, current.minimum === source.minimum ? source : reduced);
-  assert.deepEqual(find(destination.slot), destination);
+  // #587 later raised the live resume slot by its own protected case; the cut-over itself stays the 6-case destination.
+  const raised: Tap = { ...destination, minimum: 7,
+    requiredCases: [...moved, '#587 G5 resumes the CP2 tuple after three renewals'] };
+  assert.deepEqual(find(destination.slot), raised);
   const policyWith = (recovery: Tap, resume: Tap | undefined) => JSON.stringify({ ...protectedPolicy,
     roster: protectedPolicy.roster.flatMap(gate => gate.slot === source.slot ? [recovery]
       : gate.slot === destination.slot ? (resume ? [resume] : []) : [gate]) });

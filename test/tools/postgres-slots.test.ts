@@ -84,8 +84,10 @@ const prePublishReleaseCase = '#499 Owner releases pre-publish denials with zero
 const d1RecoveryCase = '#538 G5 resumes the same run after pre-publish denial';
 const sameDeploymentCase = '#545 G5 reissues expired caller grants without a deployment transition';
 const legacyAbsenceCase = '#544 G5 resumes a pre-#503 denial with Owner proof';
+const renewedResumeCase = '#587 G5 resumes the CP2 tuple after three renewals';
 const recoveryResumeCases = [
   diagnosticCase, stoppedClaimReleaseCase, prePublishReleaseCase, d1RecoveryCase, sameDeploymentCase, legacyAbsenceCase,
+  renewedResumeCase,
 ];
 const recoveryCases = [
   ...authorityCases['b-recovery'],
@@ -145,7 +147,7 @@ void test('#480 CI matrix publishes the PostgreSQL admission shards', () => {
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
   const expected = [['a-entry', 12], ['a', 203], ['b-publication', 12], ['b-publication-reconcile', 10], ['b-recovery', 10],
-    ['b-recovery-resume', 6], ['c', 11]] as const;
+    ['b-recovery-resume', 7], ['c', 11]] as const;
   assert.deepEqual(include.filter(({ name }) => name.startsWith('integration-postgres-')).map(({ name }) => name),
     expected.map(([suffix]) => `integration-postgres-${suffix}`));
   for (const [suffix, minimum] of expected) {
@@ -186,7 +188,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     ['b:publication', publication, 'PostgreSQL G5 publication', 12, publicationCases],
     ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 10, reconciliationCases],
     ['b:recovery', recovery, 'PostgreSQL G5 recovery', 10, recoveryCases],
-    ['b:recovery:resume', recoveryResume, 'PostgreSQL G5 recovery resume', 6, recoveryResumeCases],
+    ['b:recovery:resume', recoveryResume, 'PostgreSQL G5 recovery resume', 7, recoveryResumeCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 11, slotCCases],
   ] as const) {
     const slot = `integration-postgres-${suffix.replaceAll(':', '-')}`;
@@ -209,7 +211,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     }
   }
 
-  assert.equal(observedG5Cases.size, 49);
+  assert.equal(observedG5Cases.size, 50);
   assert.ok(slotA.every(name => !observedG5Cases.has(name)));
   assert.ok(!slotA.includes(diagnosticCase));
   assert.deepEqual(slotA.sort(), [...slotACases].sort());

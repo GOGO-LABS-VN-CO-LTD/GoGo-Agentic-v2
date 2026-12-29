@@ -225,7 +225,7 @@ export class GoalIngress {
         } else status = 'closed';
       } else {
         const queue = workflowQueues(this.environmentId, path.scope);
-        const start = ensureEnvelope({ goal, reasoningQueue: reasoningQueueFor(this.environmentId, path.scope, this.options.planning),
+        const start = ensureEnvelope({ goal, reasoningQueue: reasoningQueueFor(this.environmentId, path.scope, undefined),
           ...(this.options.planning ? { planning: this.options.planning } : {}) });
         await this.client.connection.withDeadline(Date.now() + 3_000, () => this.client.workflow.signalWithStart(WORKFLOW_TYPE, {
           taskQueue: queue.control, workflowId: opaqueWorkflowId(goal), workflowIdReusePolicy: 'REJECT_DUPLICATE',

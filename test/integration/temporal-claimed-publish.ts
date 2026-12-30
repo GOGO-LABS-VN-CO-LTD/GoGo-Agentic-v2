@@ -109,7 +109,7 @@ import type { TemporalTopology } from './temporal-topology.ts';
 
 // Probe switches (CI-only RED branches flip exactly one of these lines; each must stay a unique single line).
 const ORDINARY_RUNNER_CALLS_PROVIDER = true;
-const CRITIQUE_WAITS_FOR_ATTESTER = true;
+const CRITIQUE_WAITS_FOR_ATTESTER = false;
 const ACK_LOSS_AFTER_PUBLISH_COMMIT = true;
 const REPLACE_WORKER_A_FOR_RETRY = true;
 

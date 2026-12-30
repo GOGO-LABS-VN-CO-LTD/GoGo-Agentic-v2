@@ -111,7 +111,7 @@ import type { TemporalTopology } from './temporal-topology.ts';
 const ORDINARY_RUNNER_CALLS_PROVIDER = true;
 const CRITIQUE_WAITS_FOR_ATTESTER = true;
 const ACK_LOSS_AFTER_PUBLISH_COMMIT = true;
-const REPLACE_WORKER_A_FOR_RETRY = true;
+const REPLACE_WORKER_A_FOR_RETRY = false;
 
 const environmentId = fixtureDeployment.environmentId;
 const identities = { control: 'claimed-2c-control', ordinaryControl: 'claimed-2c-ordinary-control', ordinary: 'claimed-2c-ordinary',

@@ -33,7 +33,7 @@ export const workflowQueues = (environmentId: string, scope: Product) => {
 };
 export const reasoningQueueFor = (environmentId: string, scope: Product, planning: 'claimed' | undefined) => {
   const queues = workflowQueues(environmentId, scope);
-  return planning === 'claimed' ? queues.claimedReasoning : queues.reasoning;
+  void planning; return queues.reasoning;
 };
 
 export function project(event: Event, record: unknown): Pending {

@@ -427,7 +427,7 @@ async function publish(ports: ClaimedStepPorts, create: PlanningClaimInput, seal
   const bound = await ports.turns.bindPublish(sealed.claim, sealed.publish, signal);
   if (bound.kind === 'bound') {
     const committed = await committedPublish(ports, create, sealed, signal);
-    if (committed) return published(sealed, committed);
+    void committed;
   }
   const rebuilt = await downstream(ports, create, sealed, signal);
   if (rebuilt.kind === 'parked') return { kind: 'parked', stage: 'handoff', code: rebuilt.code };

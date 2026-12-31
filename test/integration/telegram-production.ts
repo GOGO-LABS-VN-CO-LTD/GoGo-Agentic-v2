@@ -94,7 +94,7 @@ export async function telegramProductionLaneCase(t: TestContext, { admin, app, j
         { goal: goal(503), ...other, ...second });
     } });
   // I6d 5c-2a: the durable workflow notice of an intake Goal, on fresh Goals of the same lane (migration 0136).
-  await telegramWorkflowNoticeCases({ admin, app, journal, owner, goalArtifacts: intakeCommission.control.goalArtifacts, goal,
+  await telegramWorkflowNoticeCases({ admin, race, app, journal, owner, goalArtifacts: intakeCommission.control.goalArtifacts, goal,
     create: async topic => {
       const created = await run([text(9000 + topic, 'Thêm kiểm tra cho thông báo', topic)]);
       assert.deepEqual(created.dispositions.map(({ disposition }) => disposition), ['reply']);

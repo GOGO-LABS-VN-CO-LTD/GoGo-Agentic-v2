@@ -30,7 +30,9 @@ const controlWorker = 'tg-control-worker';
 const rows = z.array(z.object({ sequence: z.string(), kind: z.string(), state: z.string(), binding_id: z.string(), topic_id: z.string(),
   event_id: z.string(), text: z.string(), message_id: z.string().nullable() }));
 
-export async function telegramWorkflowNoticeCases(input: { admin: ConnectionPool; app: ConnectionPool; journal: DenialAuthority;
+// `race`: concurrent migration-owner connections for the writers that must wait on a notice fence; the admin pool has one
+// connection and observes them.
+export async function telegramWorkflowNoticeCases(input: { admin: ConnectionPool; race: ConnectionPool; app: ConnectionPool; journal: DenialAuthority;
   owner: TenantContext; goalArtifacts: GoalArtifactIntake; goal: (topic: number) => GoalPath; create: (topic: number) => Promise<void> }) {
   const { admin, app, journal, owner, goal } = input;
   const scope = scopeKey(gogo);
@@ -150,11 +152,11 @@ export async function telegramWorkflowNoticeCases(input: { admin: ConnectionPool
   lost = false;
   assert.deepEqual(await drainTelegramControlNotices(poll, gogo, transport, gate), { sent: 0, halted: 0, held: 0 });
   assert.deepEqual(sends.map(send => send.thread), [507, 511]);
-  await telegramWorkflowNoticeFenceCases({ admin, service, worker, order, receiver, poll, pollAs, commissioned, foreignBot, block, outbox,
+  await telegramWorkflowNoticeFenceCases({ admin, race: input.race, service, worker, order, receiver, poll, pollAs, commissioned, foreignBot, block, outbox,
     undelivered, sends, refused, transport, create: input.create, goal });
 }
 
-type FenceInput = Readonly<{ admin: ConnectionPool; service: { transactions: ConnectionBroker }; worker: TenantContext; order: GoalOrder;
+type FenceInput = Readonly<{ admin: ConnectionPool; race: ConnectionPool; service: { transactions: ConnectionBroker }; worker: TenantContext; order: GoalOrder;
   receiver: ReturnType<typeof telegramControlNoticeReceiver>; poll: TelegramPoll;
   pollAs: (externalId: string) => Promise<{ poll: TelegramPoll }>; commissioned: (botId: string) => string;
   foreignBot: string; block: (path: GoalPath) => Promise<WorkflowNotice>;
@@ -164,9 +166,11 @@ type FenceInput = Readonly<{ admin: ConnectionPool; service: { transactions: Con
 
 // tgp1b-i6d5c2a-review.md Q2: the fences of the notice path against concurrent writers, a foreign operator, a failed
 // enqueue, a dead sender and a refused Topic. Races use a barrier inside the notice transaction (the Owner gate it
-// reads before commit) and a writer on another connection, observed waiting on its lock; nothing sleeps for an outcome.
+// reads before commit) and a writer on another connection (the `race` pool), observed waiting on its lock from the
+// admin connection. The barrier is released before the 5 s authority bound (transactionIO) whatever was observed, and the
+// observation is asserted after the release; nothing sleeps for an outcome.
 async function telegramWorkflowNoticeFenceCases(input: FenceInput) {
-  const { admin, service, worker, order, receiver, poll, block, outbox, undelivered, sends, transport, goal } = input;
+  const { admin, race, service, worker, order, receiver, poll, block, outbox, undelivered, sends, transport, goal } = input;
   const scope = scopeKey(gogo);
   const open = () => Promise.resolve();
   const notice = async (topic: number) => {
@@ -187,9 +191,11 @@ async function telegramWorkflowNoticeFenceCases(input: FenceInput) {
     const gate = async () => { if (++calls === at) { reached(); await released; } };
     return { gate, arrived, release };
   };
-  // A writer on another connection is waiting on a lock (its statement carries the marker).
-  const waiting = async (marker: string) => {
-    for (let round = 0; round < 500; round++) {
+  // A writer on a `race` connection is waiting on a lock (its statement carries the marker). Gives up once the writer
+  // finished (it did not wait) or after 2 s, well inside the 5 s bound of the transaction the barrier holds.
+  const waiting = async (marker: string, finished: () => boolean) => {
+    const deadline = Date.now() + 2_000;
+    while (!finished() && Date.now() < deadline) {
       const blocked = await withConnection(admin, async sql => Number((await sql.query(`SELECT count(*)::int AS n FROM pg_stat_activity
         WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE $1`, ['%' + marker + '%'])).rows[0]?.n));
       if (blocked > 0) return true;
@@ -197,7 +203,7 @@ async function telegramWorkflowNoticeFenceCases(input: FenceInput) {
     }
     return false;
   };
-  const route = (column: 'active' | 'owner_user_id', value: string | boolean, marker = 'notice-route-writer') => provision(admin,
+  const route = (column: 'active' | 'owner_user_id', value: string | boolean, marker = 'notice-route-writer', on = admin) => provision(on,
     sql => sql.query(`/* ${marker} */ UPDATE v2.telegram_intake_routes SET ${column}=$3 WHERE scope_id=$1 AND bot_id=$2
       AND environment_id=$4`, [scope, address.botId, value, fixtureDeployment.environmentId]).then(() => undefined));
   const owner = await withConnection(admin, async sql => z.string().parse((await sql.query(`SELECT owner_user_id FROM v2.telegram_intake_routes
@@ -209,12 +215,17 @@ async function telegramWorkflowNoticeFenceCases(input: FenceInput) {
   await notice(513);
   const barrier = held(3);
   const drained = drainTelegramControlNotices(poll, gogo, transport, barrier.gate);
+  // Settled later by the awaits below; a rejection meanwhile is not left unhandled.
+  drained.catch(() => undefined);
   await barrier.arrived;
   let revoked = false;
-  const revoke = route('active', false, 'f25-route-revoke').then(() => { revoked = true; });
-  assert.equal(await waiting('f25-route-revoke'), true, 'the route revoke waits for the dispatch check');
-  assert.equal(revoked, false);
+  const revoke = route('active', false, 'f25-route-revoke', race).then(() => { revoked = true; });
+  revoke.catch(() => undefined);
+  const revokeWaited = await waiting('f25-route-revoke', () => revoked);
+  const revokedEarly = revoked;
   barrier.release();
+  assert.equal(revokeWaited, true, 'the route revoke waits for the dispatch check');
+  assert.equal(revokedEarly, false);
   assert.deepEqual(await drained, { sent: 1, halted: 0, held: 0 });
   await revoke;
   assert.equal(threads().at(-1), 513);
@@ -231,10 +242,14 @@ async function telegramWorkflowNoticeFenceCases(input: FenceInput) {
     enqueued();
     await resumed;
   });
+  producer.catch(() => undefined);
   await inEnqueue;
-  const ownerChange = route('owner_user_id', '9' + owner.slice(1), 'f25-owner-change');
-  assert.equal(await waiting('f25-owner-change'), true, 'an Owner change waits for the enqueue');
+  let changed = false;
+  const ownerChange = route('owner_user_id', '9' + owner.slice(1), 'f25-owner-change', race).then(() => { changed = true; });
+  ownerChange.catch(() => undefined);
+  const changeWaited = await waiting('f25-owner-change', () => changed);
   resume();
+  assert.equal(changeWaited, true, 'an Owner change waits for the enqueue');
   await producer;
   await ownerChange;
   // The Owner change committed first (only the route changed, the binding did not): no enqueue, no dispatch.

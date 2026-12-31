@@ -221,7 +221,7 @@ CREATE FUNCTION v2.telegram_intake_notice_dispatch(p_scope text, p_goal text, p_
   p_sequence bigint, p_event text, p_attempt uuid) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
-  IF NOT v2.telegram_intake_notice_route(p_scope, p_goal, p_binding, p_chat, p_topic) THEN RETURN NULL; END IF;
+  IF NOT v2.telegram_intake_notice_route(p_scope, p_goal, p_binding, p_chat, p_topic) THEN RETURN false; END IF;
   RETURN EXISTS (SELECT 1 FROM v2.telegram_outbox o
     WHERE (o.scope_id, o.goal_id, o.sequence, o.binding_id, o.event_id, o.kind, o.attempt)
       = (p_scope, p_goal, p_sequence, p_binding, p_event, 'status', p_attempt) AND o.state = 'sending');

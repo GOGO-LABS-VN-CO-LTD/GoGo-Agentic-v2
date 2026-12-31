@@ -127,7 +127,7 @@ export async function pollTelegramProduction(lanes: Readonly<{ once: TelegramOnc
       report({ status: result.status, offset: result.offset,
         dispositions: result.dispositions.map(({ updateId, disposition }) => ({ updateId, disposition })) });
       const drained = await lanes.notices();
-      if (drained.sent || drained.halted) report({ status: 'notified', ...drained });
+      if (drained.sent || drained.halted || drained.held) report({ status: 'notified', ...drained });
     } catch (error) {
       const code = error instanceof Error && (pollCodes.has(error.message) || error.message.startsWith('telegram_'))
         ? error.message : 'telegram_production_poll_failed';

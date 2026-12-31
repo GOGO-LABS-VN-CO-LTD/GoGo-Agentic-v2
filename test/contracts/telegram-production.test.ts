@@ -59,7 +59,9 @@ import { doctorTelegramProduction, hostKeyCustody, openTelegramProductionHost, p
   telegramReasoningReadiness }
   from '../../src/entry/telegram-production-doctor.ts';
 import { telegramProductionDisabled } from '../../src/entry/telegram-production-lane.ts';
-import { telegramControlNoticeReceiver } from '../../src/entry/telegram-control-notices.ts';
+import { drainTelegramControlNotices, telegramControlNoticeReceiver } from '../../src/entry/telegram-control-notices.ts';
+import { TelegramSendRejected } from '../../src/telegram/get-updates.ts';
+import type { TelegramBotTransport } from '../../src/telegram/get-updates.ts';
 import { blockReasons } from '../../src/temporal/workflows/protocol.ts';
 import type { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
@@ -69,7 +71,7 @@ import { telegramControlFactory, telegramControlGoalArtifacts } from '../../src/
 import { telegramControlWorkerCredentialCode } from '../../src/entry/telegram-reasoning-worker-proof.ts';
 import { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { Worker } from '@temporalio/worker';
-import { generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { gogo, owner, productB, session } from './fixtures.ts';
 import { requireTelegramPlanningClaims, telegramPlanningManifestBytes } from '../../src/planning/telegram-planning-manifest.ts';
@@ -1656,4 +1658,48 @@ void test('#574 I6d 5c-2 the control factory reads proof, intake key and provisi
   dsn(commission.intakeProvision.login, config.database.name);
   await assert.rejects(provision(), database);
   assert.ok(peer.contacts >= 1, 'the commissioned endpoint was contacted');
+});
+
+// tgp1b-i6d5c2a-review.md F-26, F-28: one notice pass over two intake Goals. A Topic Telegram refuses (400), or a pin
+// not current at dispatch, keeps that Goal's row pending and the pass goes on to the next Goal; a refusal of the bot or
+// chat (403) stops the pass before the next Goal.
+void test('#574 I6d 5c-2a a refused Topic or a moved pin holds its Goal and the notice pass continues', async () => {
+  const goals = ['a'.repeat(64), 'b'.repeat(64)].map(hex => 'tg-' + hex);
+  const pass = async (refusal: number | 'retry') => {
+    const state = new Map(goals.map(goal => [goal, 'pending']));
+    const finished: string[] = [];
+    const query = (statement: string, parameters: unknown[] = []) => {
+      const goal = String(parameters[1]);
+      const rows = statement.includes('telegram_intake_notice_goals')
+        ? (parameters[0] === '' ? goals.map((goalId, index) => ({ goal_id: goalId,
+          binding_id: 'g5-telegram-intake-goal-' + sha256(goalId), chat_id: '-1001', topic_id: String(701 + index) })) : [])
+        : statement.includes('telegram_intake_notice_head')
+          ? (state.get(goal) === 'pending' ? [{ sequence: '1', state: 'pending', event_id: 'event-1', payload: { text: 'Goal đang bị chặn' } }] : [])
+          : statement.includes('start_telegram_intake_notice') ? [{ attempt: randomUUID() }]
+            : statement.includes('telegram_intake_notice_dispatch') ? [{ allowed: refusal === 'retry' && goal === goals[0] ? null : true }]
+              : statement.includes('finish_telegram_intake_notice') ? [{ finished: true }] : assert.fail(statement);
+      if (statement.includes('finish_telegram_intake_notice')) {
+        finished.push(`${goal.slice(3, 4)}:${String(parameters[4])}`);
+        if (parameters[4] === 'sent') state.set(goal, 'sent');
+      }
+      return Promise.resolve({ rows, rowCount: rows.length });
+    };
+    const poll = { exclusive: <T>(work: () => Promise<T>) => work(), withBot: <T>(work: (sql: { query: typeof query }) => Promise<T>) => work({ query }) };
+    const threads: number[] = [];
+    const transport: TelegramBotTransport = request => {
+      const thread = (request.body as { message_thread_id: number }).message_thread_id;
+      threads.push(thread);
+      if (thread === 701 && typeof refusal === 'number') {
+        return Promise.resolve({ status: refusal, body: { ok: false, error_code: refusal, description: 'refused' } });
+      }
+      return Promise.resolve({ status: 200, body: { ok: true, result: { message_id: 900 + threads.length } } });
+    };
+    const result = await drainTelegramControlNotices(poll as never, gogo, transport, () => Promise.resolve()).catch((error: unknown) => error);
+    return { result, threads, finished };
+  };
+  assert.deepEqual(await pass(400), { result: { sent: 1, halted: 0, held: 1 }, threads: [701, 702], finished: ['a:released', 'b:sent'] });
+  assert.deepEqual(await pass('retry'), { result: { sent: 1, halted: 0, held: 1 }, threads: [702], finished: ['a:released', 'b:sent'] });
+  const stopped = await pass(403);
+  assert.ok(stopped.result instanceof TelegramSendRejected && stopped.result.status === 403);
+  assert.deepEqual([stopped.threads, stopped.finished], [[701], ['a:released']]);
 });

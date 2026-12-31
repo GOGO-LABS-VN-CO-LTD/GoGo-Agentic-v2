@@ -7,6 +7,7 @@
 --     built here from the stored notice code. A retry of the same event finds its own row.
 --   * the sender (the poll operator under the bot's poll lease) drains `status` rows of its own bot in Goal sequence,
 --     claiming a row before the request leaves the process and recording the message ID only on a confirmed send.
+--     The operator is the one commissioned for this (environment, Product, bot), not any poll operator of the Product.
 -- No other caller and no other kind gains access: `enqueue_telegram_outbox` still refuses every kind but plan_ready.
 
 -- The producer: a service worker of this Product on its notice relay purpose (the purpose deliverNotice claims under).
@@ -32,29 +33,56 @@ CREATE POLICY telegram_outbox_notice_producer_read ON v2.telegram_outbox FOR SEL
 CREATE POLICY telegram_outbox_notice_producer_append ON v2.telegram_outbox FOR INSERT TO v2_policy
   WITH CHECK (environment_id = v2.setting('environment') AND v2.telegram_notice_producer(scope_id) AND kind = 'status'
     AND state = 'pending' AND binding_id ~ '^g5-telegram-intake-goal-[0-9a-f]{64}$');
-CREATE POLICY telegram_outbox_notice_sender_read ON v2.telegram_outbox FOR SELECT TO v2_policy
-  USING (environment_id = v2.setting('environment') AND v2.telegram_poll_operator(scope_id, bot_id));
-CREATE POLICY telegram_outbox_notice_sender_write ON v2.telegram_outbox FOR UPDATE TO v2_policy
-  USING (environment_id = v2.setting('environment') AND v2.telegram_poll_operator(scope_id, bot_id) AND kind = 'status'
-    AND binding_id ~ '^g5-telegram-intake-goal-[0-9a-f]{64}$')
-  WITH CHECK (environment_id = v2.setting('environment') AND v2.telegram_poll_operator(scope_id, bot_id) AND kind = 'status'
-    AND binding_id ~ '^g5-telegram-intake-goal-[0-9a-f]{64}$');
 GRANT EXECUTE ON FUNCTION v2.telegram_poll_operator(text,text) TO v2_policy;
 
+-- The sender: the poll operator of the bot bound to this session, authenticated by the external identity commissioned
+-- for exactly this (environment, Product, bot): `telegram-poll-` + the canonical digest of {botId, environmentId, scope}
+-- (telegram-production-config.ts telegramPollOperator), with its identity binding active at the session's epoch. A
+-- poll operator resolved for another bot of the Product never acts on this bot's rows.
+CREATE FUNCTION v2.telegram_notice_sender(row_scope text, row_bot text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, v2, pg_temp AS $$
+  SELECT v2.telegram_poll_operator(row_scope, row_bot)
+    AND v2.setting('external_digest') = encode(sha256(convert_to('telegram-poll-' || encode(sha256(convert_to('{"botId":'
+      || to_json(row_bot)::text || ',"environmentId":' || to_json(v2.setting('environment'))::text || ',"scope":'
+      || to_json(row_scope)::text || '}', 'UTF8')), 'hex'), 'UTF8')), 'hex')
+    AND EXISTS (SELECT 1 FROM v2.identity_bindings i
+      WHERE (i.channel, i.external_digest, i.scope_id, i.principal_id, i.actor_id) = ('worker', v2.setting('external_digest'), row_scope,
+        v2.setting('principal'), v2.setting('actor')) AND i.active AND i.epoch::text = v2.setting('epoch'))
+$$;
+CREATE POLICY telegram_outbox_notice_sender_read ON v2.telegram_outbox FOR SELECT TO v2_policy
+  USING (environment_id = v2.setting('environment') AND v2.telegram_notice_sender(scope_id, bot_id));
+CREATE POLICY telegram_outbox_notice_sender_write ON v2.telegram_outbox FOR UPDATE TO v2_policy
+  USING (environment_id = v2.setting('environment') AND v2.telegram_notice_sender(scope_id, bot_id) AND kind = 'status'
+    AND binding_id ~ '^g5-telegram-intake-goal-[0-9a-f]{64}$')
+  WITH CHECK (environment_id = v2.setting('environment') AND v2.telegram_notice_sender(scope_id, bot_id) AND kind = 'status'
+    AND binding_id ~ '^g5-telegram-intake-goal-[0-9a-f]{64}$');
+
 -- The Goal's own active intake binding (0100 derives its ID from the Goal), whose single allowed user is the active
--- route's Owner on the same environment, bot, chat and Product. Locked for share until the caller commits, so a
--- revoke (an UPDATE of the same row) waits for an enqueue or a dispatch check in flight, or makes it fail.
+-- route's Owner on the same environment, bot, chat and Product. Both halves are held until the caller commits: every
+-- route of the binding's chat is fenced first with the shared form of 0114's route write-side key (a revoke or an
+-- Owner change of the route takes it exclusively), then route, Owner and binding are read again under it and the
+-- binding row is locked for share (a binding revoke waits). A writer that committed first is seen; one that comes
+-- later waits for the enqueue or the dispatch check in flight to commit.
 CREATE FUNCTION v2.telegram_intake_notice_binding(p_scope text, p_goal text)
 RETURNS TABLE (binding_id text, bot_id text, chat_id text, topic_id text)
-LANGUAGE sql VOLATILE SET search_path = pg_catalog, v2, pg_temp AS $$
-  SELECT b.binding_id::text, b.bot_id, b.chat_id, b.topic_id
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, v2, pg_temp AS $$
+DECLARE
+  fenced record;
+  binding text := 'g5-telegram-intake-goal-' || encode(sha256(convert_to(p_scope || chr(10) || p_goal, 'UTF8')), 'hex');
+BEGIN
+  FOR fenced IN SELECT DISTINCT r.environment_id, r.route_id FROM v2.telegram_bindings b JOIN v2.telegram_intake_routes r
+      ON (r.environment_id, r.bot_id, r.chat_id, r.scope_id) = (b.environment_id, b.bot_id, b.chat_id, b.scope_id)
+    WHERE b.binding_id = binding AND b.environment_id = v2.setting('environment') ORDER BY r.route_id LOOP
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended('telegram-planning-manifest:' || fenced.environment_id || ':'
+      || fenced.route_id, 0));
+  END LOOP;
+  RETURN QUERY SELECT b.binding_id::text, b.bot_id, b.chat_id, b.topic_id
   FROM v2.telegram_bindings b JOIN v2.telegram_intake_routes r
     ON (r.environment_id, r.bot_id, r.chat_id, r.scope_id) = (b.environment_id, b.bot_id, b.chat_id, b.scope_id) AND r.active
-  WHERE b.binding_id = 'g5-telegram-intake-goal-' || encode(sha256(convert_to(p_scope || chr(10) || p_goal, 'UTF8')), 'hex')
-    AND b.active AND b.review_ref IS NULL AND b.environment_id = v2.setting('environment')
+  WHERE b.binding_id = binding AND b.active AND b.review_ref IS NULL AND b.environment_id = v2.setting('environment')
     AND (b.scope_id, b.goal_id) = (p_scope, p_goal) AND b.allowed_user_ids = ARRAY[r.owner_user_id]
-  FOR SHARE OF b
-$$;
+  FOR SHARE OF b;
+END $$;
 
 -- The notice code the relay derives from the event (store.ts deliverNotice): the event's reference names a block
 -- reason, or the notice is a reasoning reconciliation notice. Kept equal to `blockReasons` (protocol.ts) by a test.
@@ -104,13 +132,14 @@ BEGIN
   RETURN queued;
 END $$;
 
--- The sender's fence: the poll operator of the binding's bot, the Goal's binding still the one the row was pinned to.
+-- The sender's fence: the commissioned poll operator of the binding's bot, the Goal's binding still the one the row was
+-- pinned to.
 CREATE FUNCTION v2.telegram_intake_notice_route(p_scope text, p_goal text, p_binding text, p_chat text, p_topic text) RETURNS boolean
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE
   bound record;
 BEGIN
-  IF NOT v2.telegram_poll_operator(p_scope, v2.setting('telegram_bot')) THEN
+  IF NOT v2.telegram_notice_sender(p_scope, v2.setting('telegram_bot')) THEN
     RAISE EXCEPTION 'telegram_notice_sender' USING ERRCODE = '42501';
   END IF;
   SELECT * INTO bound FROM v2.telegram_intake_notice_binding(p_scope, p_goal);
@@ -127,7 +156,7 @@ CREATE FUNCTION v2.telegram_intake_notice_goals(p_after text)
 RETURNS TABLE (goal_id text, binding_id text, chat_id text, topic_id text)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
-  IF NOT v2.telegram_poll_operator(v2.selected_scope(), v2.setting('telegram_bot')) THEN
+  IF NOT v2.telegram_notice_sender(v2.selected_scope(), v2.setting('telegram_bot')) THEN
     RAISE EXCEPTION 'telegram_notice_sender' USING ERRCODE = '42501';
   END IF;
   RETURN QUERY SELECT DISTINCT ON (o.goal_id) o.goal_id::text, b.binding_id::text, b.chat_id, b.topic_id
@@ -184,12 +213,15 @@ BEGIN
   RETURN claimed;
 END $$;
 
--- The dispatch check: the claimed row is still this sender's and the binding still current, locked until commit.
+-- The dispatch check: the claimed row is still this sender's and the binding still current, locked until commit. NULL:
+-- the binding, its route or its Owner is no longer the pinned one; nothing was sent, so the caller releases its claim
+-- (the row stays pending for the pin, sent once if the same pin is restored) and stops that Goal. false: the claim is
+-- not this attempt's.
 CREATE FUNCTION v2.telegram_intake_notice_dispatch(p_scope text, p_goal text, p_binding text, p_chat text, p_topic text,
   p_sequence bigint, p_event text, p_attempt uuid) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
-  IF NOT v2.telegram_intake_notice_route(p_scope, p_goal, p_binding, p_chat, p_topic) THEN RETURN false; END IF;
+  IF NOT v2.telegram_intake_notice_route(p_scope, p_goal, p_binding, p_chat, p_topic) THEN RETURN NULL; END IF;
   RETURN EXISTS (SELECT 1 FROM v2.telegram_outbox o
     WHERE (o.scope_id, o.goal_id, o.sequence, o.binding_id, o.event_id, o.kind, o.attempt)
       = (p_scope, p_goal, p_sequence, p_binding, p_event, 'status', p_attempt) AND o.state = 'sending');
@@ -200,7 +232,7 @@ CREATE FUNCTION v2.finish_telegram_intake_notice(p_scope text, p_goal text, p_bi
   p_result text, p_message bigint, p_attempt uuid) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
-  IF NOT v2.telegram_poll_operator(p_scope, v2.setting('telegram_bot')) THEN
+  IF NOT v2.telegram_notice_sender(p_scope, v2.setting('telegram_bot')) THEN
     RAISE EXCEPTION 'telegram_notice_sender' USING ERRCODE = '42501';
   END IF;
   IF p_result NOT IN ('sent','released','unknown','obsolete') OR (p_result = 'sent') <> (p_message IS NOT NULL) THEN
@@ -219,6 +251,7 @@ END $$;
 
 GRANT CREATE ON SCHEMA v2 TO v2_policy;
 ALTER FUNCTION v2.telegram_notice_producer(text) OWNER TO v2_policy;
+ALTER FUNCTION v2.telegram_notice_sender(text,text) OWNER TO v2_policy;
 ALTER FUNCTION v2.telegram_intake_notice_binding(text,text) OWNER TO v2_policy;
 ALTER FUNCTION v2.telegram_notice_code(text) OWNER TO v2_policy;
 ALTER FUNCTION v2.enqueue_telegram_workflow_notice(text,text,text,text) OWNER TO v2_policy;
@@ -230,6 +263,7 @@ ALTER FUNCTION v2.telegram_intake_notice_dispatch(text,text,text,text,text,bigin
 ALTER FUNCTION v2.finish_telegram_intake_notice(text,text,text,bigint,text,bigint,uuid) OWNER TO v2_policy;
 REVOKE CREATE ON SCHEMA v2 FROM v2_policy;
 REVOKE ALL ON FUNCTION v2.telegram_notice_producer(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION v2.telegram_notice_sender(text,text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION v2.telegram_intake_notice_binding(text,text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION v2.telegram_notice_code(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION v2.enqueue_telegram_workflow_notice(text,text,text,text) FROM PUBLIC;

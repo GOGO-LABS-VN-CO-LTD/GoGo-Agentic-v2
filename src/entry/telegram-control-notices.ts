@@ -5,6 +5,7 @@ import { enqueueTelegramWorkflowNotice, pendingTelegramIntakeNotices, PostgresTe
   from '../persistence/telegram-intake-notices.ts';
 import type { TelegramPoll } from '../persistence/telegram-poll.ts';
 import type { TelegramBotTransport } from '../telegram/get-updates.ts';
+import { TelegramSendRejected } from '../telegram/get-updates.ts';
 import { drainTelegramOutbox } from '../telegram/outbox.ts';
 import type { OwnerNoticeReceiver } from '../temporal/worker.ts';
 
@@ -18,28 +19,40 @@ export function telegramControlNoticeReceiver(broker: ConnectionBroker, worker: 
   return async notice => { await enqueueTelegramWorkflowNotice(broker, worker, product, notice); };
 }
 
-export type TelegramControlNoticeDrain = Readonly<{ sent: number; halted: number }>;
+// `held`: Goals whose head row waits (its pin not current at dispatch, or Telegram refused that Topic), still pending.
+export type TelegramControlNoticeDrain = Readonly<{ sent: number; halted: number; held: number }>;
+
+// Telegram's 400 refuses this request in this chat Topic (closed or deleted Topic, a message it will not take). 401,
+// 403, 404 and 429 concern the bot, its token or the chat as a whole: every later Goal would get the same answer.
+const topicRefusal = (error: unknown) => error instanceof TelegramSendRejected && error.status === 400;
 
 // One bounded pass under the bot's poll lease: each intake Goal with a `status` row drains in Goal sequence, the Owner's
 // gate read before each claim and again inside the dispatch check. A row whose send may have reached Telegram becomes
-// delivery_unknown and halts its Goal (never resent); a Telegram rejection releases the row and stops the pass.
+// delivery_unknown and halts its Goal (never resent). A Topic Telegram refuses keeps its row pending and the pass moves
+// to the next Goal; a refusal of the bot or chat, a closed gate or a lost lease stops the pass.
 export async function drainTelegramControlNotices(poll: TelegramPoll, product: Product, transport: TelegramBotTransport,
   gate: () => Promise<void>): Promise<TelegramControlNoticeDrain> {
   return poll.exclusive(async () => {
     let sent = 0;
     let halted = 0;
+    let held = 0;
     let after = '';
     for (;;) {
       const routes = await pendingTelegramIntakeNotices(poll, product, after);
       for (const route of routes) {
         await gate();
+        after = route.path.goalId;
         const result = await drainTelegramOutbox(new PostgresTelegramIntakeNotices(poll, route), transport,
-          { chatId: route.chatId, topicId: route.topicId }, gate);
+          { chatId: route.chatId, topicId: route.topicId }, gate).catch((error: unknown) => {
+          if (topicRefusal(error)) return undefined;
+          throw error;
+        });
+        if (!result) { held++; continue; }
         sent += result.sent.length;
         if (result.halted) halted++;
-        after = route.path.goalId;
+        if (result.deferred !== undefined) held++;
       }
-      if (routes.length < 32) return { sent, halted };
+      if (routes.length < 32) return { sent, halted, held };
     }
   });
 }

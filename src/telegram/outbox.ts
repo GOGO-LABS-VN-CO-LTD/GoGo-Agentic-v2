@@ -52,12 +52,16 @@ export interface TelegramOutboxStore {
   // pending -> sending, committed before the request leaves the process. Returns the attempt id
   // that alone may finish this claim, or null when the row cannot be claimed.
   start(sequence: number): Promise<string | null>;
-  // Validate the live ticket and gate under the binding lock. Commit before contacting Telegram.
-  canDispatch(eventId: string, gate: () => Promise<void>): Promise<boolean>;
+  // Validate the live ticket and gate under the binding lock. Commit before contacting Telegram. false: the row is
+  // obsolete for good. 'retry' (a store whose pin can come back, the intake notices): nothing was sent and the row is
+  // kept for its pin; the drain releases the claim and stops this run.
+  canDispatch(eventId: string, gate: () => Promise<void>): Promise<boolean | 'retry'>;
   finish(sequence: number, attempt: string, result: { kind: 'sent'; messageId: number } | { kind: 'released' } | { kind: 'unknown' } | { kind: 'obsolete' }): Promise<void>;
 }
 
-export type TelegramDrainResult = { sent: number[]; halted: null | { state: 'delivery_unknown' | 'stale'; sequence: number } };
+export type TelegramDrainResult = { sent: number[]; halted: null | { state: 'delivery_unknown' | 'stale'; sequence: number };
+  // The row released back to pending because its pin was not current at dispatch.
+  deferred?: number };
 
 export async function drainTelegramOutbox(store: TelegramOutboxStore, transport: TelegramBotTransport,
   route: { chatId: string; topicId: string }, gate: () => Promise<void>, limit = 16): Promise<TelegramDrainResult> {
@@ -70,12 +74,16 @@ export async function drainTelegramOutbox(store: TelegramOutboxStore, transport:
     await gate();
     const attempt = await store.start(head.sequence);
     if (!attempt) throw new Error('telegram_outbox_claim_lost');
-    let allowed: boolean;
+    let allowed: boolean | 'retry';
     try {
       allowed = await store.canDispatch(head.eventId, gate);
     } catch (error) {
       await store.finish(head.sequence, attempt, { kind: 'released' });
       throw error;
+    }
+    if (allowed === 'retry') {
+      await store.finish(head.sequence, attempt, { kind: 'released' });
+      return { sent, halted: null, deferred: head.sequence };
     }
     if (!allowed) {
       await store.finish(head.sequence, attempt, { kind: 'obsolete' });

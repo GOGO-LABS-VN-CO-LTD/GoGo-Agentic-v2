@@ -84,14 +84,17 @@ export class PostgresTelegramIntakeNotices implements TelegramOutboxStore {
   }
 
   // The claimed row is still this sender's and the binding current; the gate is read inside the same transaction,
-  // which holds the binding until commit, before any request leaves the process.
-  async canDispatch(eventId: string, gate: () => Promise<void>): Promise<boolean> {
+  // which holds the route and the binding until commit, before any request leaves the process. A pin that is no longer
+  // current (NULL from 0136) is 'retry': the row waits for its pin, never obsolete after the relay ACKed it upstream.
+  async canDispatch(eventId: string, gate: () => Promise<void>): Promise<boolean | 'retry'> {
     const [position, attempt] = [...this.#claims].at(-1) ?? [];
     if (position === undefined || attempt === undefined) return false;
     return this.poll.withBot(async sql => {
       const { rows } = await sql.query('SELECT v2.telegram_intake_notice_dispatch($1,$2,$3,$4,$5,$6,$7,$8) AS allowed',
         [...this.#route, position, id.parse(eventId), attempt]);
-      if (rows[0]?.allowed !== true) return false;
+      const allowed = rows[0]?.allowed;
+      if (allowed === null) return 'retry';
+      if (allowed !== true) return false;
       await transactionIO(gate);
       return true;
     });

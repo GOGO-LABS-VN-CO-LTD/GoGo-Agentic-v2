@@ -433,3 +433,20 @@ for (const scenario of ['open', 'read revoked', 'expired', 'answered'] as const)
     if (sends) assert.equal(connectionsAtSend, 1, 'only the poll lease may remain during HTTPS');
   });
 }
+
+// tgp1b-i6d5c2a-review.md F-26: a store whose pin can come back answers 'retry' at dispatch. Nothing is sent, the claim
+// is released to pending (never obsolete) and the run stops there; the next pass sends it once.
+void test('#574 I6d 5c-2a a pin lost between claim and dispatch releases the row and stops the run', async () => {
+  const { rows, calls, store } = memoryOutbox(['status', 'later']);
+  let current = false;
+  const pinned = { ...store, async canDispatch(eventId: string, gate: () => Promise<void>) {
+    return current ? store.canDispatch(eventId, gate) : 'retry' as const;
+  } };
+  const { sent, transport } = recordingTransport([accepted(41), accepted(42)]);
+  assert.deepEqual(await drainTelegramOutbox(pinned, transport, route, open), { sent: [], halted: null, deferred: 1 });
+  assert.deepEqual([sent.length, rows.map(row => [row.state, row.messageId ?? null]), calls.filter(call => call.startsWith('finish'))],
+    [0, [['pending', null], ['pending', null]], ['finish:1:released']]);
+  current = true;
+  assert.deepEqual(await drainTelegramOutbox(pinned, transport, route, open), { sent: [1, 2], halted: null });
+  assert.deepEqual(rows.map(row => [row.state, row.messageId]), [['sent', 41], ['sent', 42]]);
+});

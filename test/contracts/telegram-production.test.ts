@@ -1665,7 +1665,7 @@ void test('#574 I6d 5c-2 the control factory reads proof, intake key and provisi
 // chat (403) stops the pass before the next Goal.
 void test('#574 I6d 5c-2a a refused Topic or a moved pin holds its Goal and the notice pass continues', async () => {
   const goals = ['a'.repeat(64), 'b'.repeat(64)].map(hex => 'tg-' + hex);
-  const pass = async (refusal: number | 'retry') => {
+  const pass = async (refusal: number | 'retry', description: string) => {
     const state = new Map(goals.map(goal => [goal, 'pending']));
     const finished: string[] = [];
     const query = (statement: string, parameters: unknown[] = []) => {
@@ -1690,16 +1690,25 @@ void test('#574 I6d 5c-2a a refused Topic or a moved pin holds its Goal and the 
       const thread = (request.body as { message_thread_id: number }).message_thread_id;
       threads.push(thread);
       if (thread === 701 && typeof refusal === 'number') {
-        return Promise.resolve({ status: refusal, body: { ok: false, error_code: refusal, description: 'refused' } });
+        return Promise.resolve({ status: refusal, body: { ok: false, error_code: refusal, description } });
       }
       return Promise.resolve({ status: 200, body: { ok: true, result: { message_id: 900 + threads.length } } });
     };
     const result = await drainTelegramControlNotices(poll as never, gogo, transport, () => Promise.resolve()).catch((error: unknown) => error);
     return { result, threads, finished };
   };
-  assert.deepEqual(await pass(400), { result: { sent: 1, halted: 0, held: 1 }, threads: [701, 702], finished: ['a:released', 'b:sent'] });
-  assert.deepEqual(await pass('retry'), { result: { sent: 1, halted: 0, held: 1 }, threads: [702], finished: ['a:released', 'b:sent'] });
-  const stopped = await pass(403);
-  assert.ok(stopped.result instanceof TelegramSendRejected && stopped.result.status === 403);
-  assert.deepEqual([stopped.threads, stopped.finished], [[701], ['a:released']]);
+  for (const description of ['Bad Request: message thread not found', 'Bad Request: TOPIC_CLOSED', 'Bad Request: topic deleted']) {
+    assert.deepEqual(await pass(400, description), { result: { sent: 1, halted: 0, held: 1 }, threads: [701, 702], finished: ['a:released', 'b:sent'] });
+  }
+  assert.deepEqual(await pass('retry', ''), { result: { sent: 1, halted: 0, held: 1 }, threads: [702], finished: ['a:released', 'b:sent'] });
+  for (const [status, description, expected] of [
+    [400, 'Bad Request: chat not found', 'Bad Request: chat not found'],
+    [400, 'Bad Request: refused /bot1234:Token_marker/sendMessage', 'Bad Request: refused /bot[redacted]/sendMessage'],
+    [403, 'Forbidden', 'Forbidden'],
+  ] as const) {
+    const stopped = await pass(status, description);
+    assert.ok(stopped.result instanceof TelegramSendRejected);
+    assert.deepEqual([stopped.result.status, stopped.result.description], [status, expected]);
+    assert.deepEqual([stopped.threads, stopped.finished], [[701], ['a:released']]);
+  }
 });

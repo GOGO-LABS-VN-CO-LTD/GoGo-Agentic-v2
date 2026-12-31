@@ -22,9 +22,9 @@ export function telegramControlNoticeReceiver(broker: ConnectionBroker, worker: 
 // `held`: Goals whose head row waits (its pin not current at dispatch, or Telegram refused that Topic), still pending.
 export type TelegramControlNoticeDrain = Readonly<{ sent: number; halted: number; held: number }>;
 
-// Telegram's 400 refuses this request in this chat Topic (closed or deleted Topic, a message it will not take). 401,
-// 403, 404 and 429 concern the bot, its token or the chat as a whole: every later Goal would get the same answer.
-const topicRefusal = (error: unknown) => error instanceof TelegramSendRejected && error.status === 400;
+// Only a known Topic refusal lets the same bot continue sending to other Goals in this chat.
+const topicRefusal = (error: unknown) => error instanceof TelegramSendRejected && error.status === 400
+  && /^(?:Bad Request: )?(?:message thread not found|TOPIC_(?:CLOSED|DELETED)|topic (?:is )?(?:closed|deleted))$/iu.test(error.description);
 
 // One bounded pass under the bot's poll lease: each intake Goal with a `status` row drains in Goal sequence, the Owner's
 // gate read before each claim and again inside the dispatch check. A row whose send may have reached Telegram becomes

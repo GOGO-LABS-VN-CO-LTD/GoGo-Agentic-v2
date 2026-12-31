@@ -68,6 +68,7 @@ RETURNS TABLE (binding_id text, bot_id text, chat_id text, topic_id text)
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE
   fenced record;
+  locked_routes text[] := '{}';
   binding text := 'g5-telegram-intake-goal-' || encode(sha256(convert_to(p_scope || chr(10) || p_goal, 'UTF8')), 'hex');
 BEGIN
   FOR fenced IN SELECT DISTINCT r.environment_id, r.route_id FROM v2.telegram_bindings b JOIN v2.telegram_intake_routes r
@@ -75,11 +76,13 @@ BEGIN
     WHERE b.binding_id = binding AND b.environment_id = v2.setting('environment') ORDER BY r.route_id LOOP
     PERFORM pg_advisory_xact_lock_shared(hashtextextended('telegram-planning-manifest:' || fenced.environment_id || ':'
       || fenced.route_id, 0));
+    locked_routes := array_append(locked_routes, fenced.route_id::text);
   END LOOP;
   RETURN QUERY SELECT b.binding_id::text, b.bot_id, b.chat_id, b.topic_id
   FROM v2.telegram_bindings b JOIN v2.telegram_intake_routes r
     ON (r.environment_id, r.bot_id, r.chat_id, r.scope_id) = (b.environment_id, b.bot_id, b.chat_id, b.scope_id) AND r.active
   WHERE b.binding_id = binding AND b.active AND b.review_ref IS NULL AND b.environment_id = v2.setting('environment')
+    AND r.route_id = ANY (locked_routes)
     AND (b.scope_id, b.goal_id) = (p_scope, p_goal) AND b.allowed_user_ids = ARRAY[r.owner_user_id]
   FOR SHARE OF b;
 END $$;

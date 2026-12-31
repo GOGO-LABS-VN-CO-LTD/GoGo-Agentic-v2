@@ -8,7 +8,7 @@ import { drainTelegramControlNotices, telegramControlNoticeReceiver } from '../.
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import type { GoalArtifactIntake } from '../../src/persistence/commands.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
-import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool, DenialAuthority, Sql } from '../../src/persistence/postgres.ts';
 import { enqueueTelegramWorkflowNotice, pendingTelegramIntakeNotices, PostgresTelegramIntakeNotices }
   from '../../src/persistence/telegram-intake-notices.ts';
@@ -18,9 +18,10 @@ import { TelegramPoll } from '../../src/persistence/telegram-poll.ts';
 import type { TelegramBotTransport } from '../../src/telegram/get-updates.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import type { WorkflowNotice } from '../../src/temporal/store.ts';
-import { gogo, productB } from '../contracts/fixtures.ts';
+import { gogo, grant, grantRef, productB } from '../contracts/fixtures.ts';
 import { address } from '../fixtures/telegram-review.ts';
-import { fixtureDeployment, provision } from './pg-fixture.ts';
+import { goalResource } from '../../src/persistence/ingress-policy.ts';
+import { fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
 
 // I6d 5c-2a (#574, tgp1b-i6d5c-shape.md test row "notice"; migration 0136) against real RLS: a workflow block notice on
 // an intake Goal becomes one durable `status` row on the Goal's intake binding before the relay ACKs it, and the poll
@@ -44,8 +45,9 @@ export async function telegramWorkflowNoticeCases(input: { admin: ConnectionPool
       VALUES ('worker',$1,$2,$3,$2,$4,true)`, [sha256(controlWorker), controlWorker, scope, owner.scopeEpoch]);
   });
   const policy = { environmentId: fixtureDeployment.environmentId, rolePolicy: fixtureDeployment.rolePolicy };
-  const service = new PrincipalBroker(app, journal, policy, () => Promise.resolve({ channel: 'worker' as const, externalId: controlWorker,
-    sessionId: controlWorker }));
+  const workerBroker = (externalId: string) => new PrincipalBroker(app, journal, policy,
+    () => Promise.resolve({ channel: 'worker' as const, externalId, sessionId: externalId }));
+  const service = workerBroker(controlWorker);
   const worker = await service.resolve(undefined, gogo);
   const commands = new Commands(service.transactions, { gate: new PolicyGate(service), grant: () => Promise.resolve(undefined) },
     input.goalArtifacts);
@@ -65,7 +67,7 @@ export async function telegramWorkflowNoticeCases(input: { admin: ConnectionPool
     }
   });
   const pollAs = async (externalId: string) => {
-    const brokered = new PrincipalBroker(app, journal, policy, () => Promise.resolve({ channel: 'worker' as const, externalId, sessionId: externalId }));
+    const brokered = workerBroker(externalId);
     return { broker: brokered, poll: new TelegramPoll(app, brokered.transactions, await brokered.resolve(undefined, gogo), address.botId) };
   };
   const { broker: operators, poll } = await pollAs(commissioned(address.botId));
@@ -144,7 +146,22 @@ export async function telegramWorkflowNoticeCases(input: { admin: ConnectionPool
 
   // The Telegram reply is lost after the request left: delivery_unknown, and no later pass sends it again.
   await input.create(511);
-  await block(goal(511));
+  const second = await block(goal(511));
+  assert.equal(second.code, first.code);
+  await assert.rejects(enqueueTelegramWorkflowNotice(service.transactions, worker, gogo, { ...first, path: second.path }),
+    /telegram_notice_source/);
+  assert.deepEqual([await outbox(second.path), (await outbox(first.path)).length], [[], 1]);
+
+  // A copied Goal from another environment retains its source event and its local routing tuple.
+  const sourceEnvironment = (environment: string) => withConnection(admin, async sql => {
+    assert.equal((await sql.query(`UPDATE v2.goals SET body=jsonb_set(body,'{environmentId}',to_jsonb($3::text))
+      WHERE (scope_id,goal_id)=($1,$2)`, [scope, second.path.goalId, environment])).rowCount, 1);
+  });
+  await sourceEnvironment('restore-fixture');
+  try {
+    await assert.rejects(enqueueTelegramWorkflowNotice(service.transactions, worker, gogo, second), /telegram_notice_source/);
+    assert.deepEqual(await outbox(second.path), []);
+  } finally { await sourceEnvironment(fixtureDeployment.environmentId); }
   assert.equal(await order.deliverNotice(goal(511), receiver), true);
   lost = true;
   await assert.rejects(drainTelegramControlNotices(poll, gogo, transport, gate), /telegram_delivery_unknown/);
@@ -152,8 +169,34 @@ export async function telegramWorkflowNoticeCases(input: { admin: ConnectionPool
   lost = false;
   assert.deepEqual(await drainTelegramControlNotices(poll, gogo, transport, gate), { sent: 0, halted: 0, held: 0 });
   assert.deepEqual(sends.map(send => send.thread), [507, 511]);
+  // Record two reasoning events under the commissioned reasoning worker's own Goal grant.
+  const reasoningHead = async (path: GoalPath) => {
+    const broker = workerBroker('planning-worker');
+    const reasoningWorker = await broker.resolve(undefined, gogo);
+    const ref = grantRef('tg-reasoning-notice');
+    const permission = grant(reasoningWorker.principal.subject, { version: 1, capabilityId: ref.grantId, action: 'record',
+      purpose: 'reason', exportAllowed: false, resource: goalResource(path) }, ref.grantId);
+    await provision(admin, sql => storeGrant(sql, { ...permission, kind: 'direct', grantor: owner.principal.subject,
+      policyVersion: fixtureDeployment.rolePolicy.policyId, expiresAt: '2999-01-01T00:00:00Z' }, owner));
+    const recorder = new Commands(broker.transactions, { gate: new PolicyGate(broker),
+      grant: () => Promise.resolve(ref) }, input.goalArtifacts);
+    for (const code of ['provider_busy', 'reconciliation_required']) {
+      await recorder.recordReasoningNotice(reasoningWorker, path, { sequence: 1, attempt: randomUUID(), provider: 'codex', code });
+    }
+    const events = await withConnection(admin, async sql => (await sql.query(`SELECT n.code,o.event_id FROM v2.outbox o
+      JOIN v2.reasoning_notices n USING (scope_id,goal_id,event_id)
+      WHERE (o.scope_id,o.goal_id)=($1,$2) AND o.delivery_channel='reasoning-notice' ORDER BY o.sequence`, [scope, path.goalId])).rows);
+    assert.deepEqual(events.map(row => row.code), ['provider_busy', 'reconciliation_required']);
+    const code = 'GOAL_REASONING_RECONCILIATION_REQUIRED';
+    await assert.rejects(enqueueTelegramWorkflowNotice(service.transactions, worker, gogo,
+      { path, eventId: z.string().parse(events[0]?.event_id), code }), /telegram_notice_source/);
+    assert.deepEqual(await outbox(path), []);
+    assert.equal(await order.deliverNotice(path, receiver), true);
+    assert.deepEqual((await outbox(path)).map(row => [row.sequence, row.event_id, row.text]),
+      [['1', events[1]?.event_id, 'Goal đang bị chặn: ' + code]]);
+  };
   await telegramWorkflowNoticeFenceCases({ admin, race: input.race, service, worker, order, receiver, poll, pollAs, commissioned, foreignBot, block, outbox,
-    undelivered, sends, refused, transport, create: input.create, goal });
+    undelivered, sends, refused, transport, reasoningHead, create: input.create, goal });
 }
 
 type FenceInput = Readonly<{ admin: ConnectionPool; race: ConnectionPool; service: { transactions: ConnectionBroker }; worker: TenantContext; order: GoalOrder;
@@ -162,7 +205,7 @@ type FenceInput = Readonly<{ admin: ConnectionPool; race: ConnectionPool; servic
   foreignBot: string; block: (path: GoalPath) => Promise<WorkflowNotice>;
   outbox: (path: GoalPath) => Promise<z.infer<typeof rows>>; undelivered: (path: GoalPath) => Promise<number>;
   sends: { thread: number; text: string }[]; refused: Set<number>; transport: TelegramBotTransport;
-  create: (topic: number) => Promise<void>; goal: (topic: number) => GoalPath }>;
+  reasoningHead: (path: GoalPath) => Promise<void>; create: (topic: number) => Promise<void>; goal: (topic: number) => GoalPath }>;
 
 // tgp1b-i6d5c2a-review.md Q2: the fences of the notice path against concurrent writers, a foreign operator, a failed
 // enqueue, a dead sender and a refused Topic. Races use a barrier inside the notice transaction (the Owner gate it
@@ -211,23 +254,30 @@ async function telegramWorkflowNoticeFenceCases(input: FenceInput) {
   const binding = (path: GoalPath, change: string) => provision(admin, sql => sql.query(`UPDATE v2.telegram_bindings SET ${change}
     WHERE scope_id=$1 AND goal_id=$2`, [scope, path.goalId]).then(() => undefined));
 
+  const observeWriter = async <T>(operation: Promise<T>, arrived: Promise<void>, release: () => void,
+    marker: string, write: () => Promise<void>) => {
+    let finished = false;
+    let writer: Promise<void> | undefined;
+    try {
+      await Promise.race([arrived, operation.then(() => assert.fail('operation finished before barrier: ' + marker))]);
+      writer = write().finally(() => { finished = true; });
+      assert.equal(await Promise.race([waiting(marker, () => finished), writer.then(() => false)]), true,
+        'statement must wait on the held lock: ' + marker);
+      assert.equal(finished, false, 'statement finished before release: ' + marker);
+    } finally {
+      release();
+      await Promise.allSettled([operation, writer]);
+    }
+    await writer;
+    return operation;
+  };
   // F-25, the notice transaction first: a route revoke waits for the dispatch check to commit, and the send goes out.
   await notice(513);
   const barrier = held(3);
   const drained = drainTelegramControlNotices(poll, gogo, transport, barrier.gate);
-  // Settled later by the awaits below; a rejection meanwhile is not left unhandled.
-  drained.catch(() => undefined);
-  await barrier.arrived;
-  let revoked = false;
-  const revoke = route('active', false, 'f25-route-revoke', race).then(() => { revoked = true; });
-  revoke.catch(() => undefined);
-  const revokeWaited = await waiting('f25-route-revoke', () => revoked);
-  const revokedEarly = revoked;
-  barrier.release();
-  assert.equal(revokeWaited, true, 'the route revoke waits for the dispatch check');
-  assert.equal(revokedEarly, false);
-  assert.deepEqual(await drained, { sent: 1, halted: 0, held: 0 });
-  await revoke;
+  const result = await observeWriter(drained, barrier.arrived, barrier.release, 'f25-route-revoke',
+    () => route('active', false, 'f25-route-revoke', race));
+  assert.deepEqual(result, { sent: 1, halted: 0, held: 0 });
   assert.equal(threads().at(-1), 513);
   await route('active', true);
   // The same on the enqueue: a route revoke waits for the producer's transaction to commit.
@@ -242,16 +292,8 @@ async function telegramWorkflowNoticeFenceCases(input: FenceInput) {
     enqueued();
     await resumed;
   });
-  producer.catch(() => undefined);
-  await inEnqueue;
-  let changed = false;
-  const ownerChange = route('owner_user_id', '9' + owner.slice(1), 'f25-owner-change', race).then(() => { changed = true; });
-  ownerChange.catch(() => undefined);
-  const changeWaited = await waiting('f25-owner-change', () => changed);
-  resume();
-  assert.equal(changeWaited, true, 'an Owner change waits for the enqueue');
-  await producer;
-  await ownerChange;
+  await observeWriter(producer, inEnqueue, resume, 'f25-owner-change',
+    () => route('owner_user_id', '9' + owner.slice(1), 'f25-owner-change', race));
   // The Owner change committed first (only the route changed, the binding did not): no enqueue, no dispatch.
   await assert.rejects(enqueueTelegramWorkflowNotice(service.transactions, worker, gogo, queued).then(() => 'enqueued'), /telegram_notice_unbound/);
   const before = sends.length;
@@ -345,24 +387,35 @@ async function telegramWorkflowNoticeFenceCases(input: FenceInput) {
 
   // Another attempt neither dispatches nor finishes the claim; once its holder is gone, the next pass under the lease
   // records the orphan 'sending' row as delivery_unknown and sends nothing.
-  await notice(527);
-  const [dead] = await pendingTelegramIntakeNotices(poll, gogo, '');
-  assert.ok(dead && dead.path.goalId === goal(527).goalId);
-  const holder = new PostgresTelegramIntakeNotices(poll, dead);
-  const row = await holder.head();
-  assert.ok(row?.state === 'pending');
-  const claim = await holder.start(row.sequence);
-  assert.ok(claim);
-  const stranger = randomUUID();
-  const dispatched = await poll.withBot((sql: Sql) => sql.query('SELECT v2.telegram_intake_notice_dispatch($1,$2,$3,$4,$5,$6,$7,$8) AS allowed',
-    [scope, dead.path.goalId, dead.bindingId, dead.chatId, dead.topicId, row.sequence, row.eventId, stranger]));
-  assert.equal(dispatched.rows[0]?.allowed, false);
-  await assert.rejects(new PostgresTelegramIntakeNotices(poll, dead).finish(row.sequence, stranger, { kind: 'sent', messageId: 1 }),
-    /telegram_outbox_claim_lost/);
-  assert.deepEqual(await states(527), [['sending', null]]);
+  await input.create(527);
+  await input.reasoningHead(goal(527));
+  const successor = await block(goal(527));
+  assert.equal(await order.deliverNotice(goal(527), receiver), true);
+  const preseeded = await outbox(goal(527));
+  assert.deepEqual(preseeded.map(row => [row.sequence, row.state]), [['1', 'pending'], ['2', 'pending']]);
+  assert.equal(preseeded[1]?.event_id, successor.eventId);
+  await poll.exclusive(async () => {
+    await assert.rejects(poll.exclusive(open), /telegram_poll_busy/);
+    const [dead] = await pendingTelegramIntakeNotices(poll, gogo, '');
+    assert.ok(dead && dead.path.goalId === goal(527).goalId);
+    const holder = new PostgresTelegramIntakeNotices(poll, dead);
+    const row = await holder.head();
+    assert.ok(row?.state === 'pending');
+    const claim = await holder.start(row.sequence);
+    assert.ok(claim);
+    const stranger = randomUUID();
+    const dispatched = await poll.withBot((sql: Sql) => sql.query('SELECT v2.telegram_intake_notice_dispatch($1,$2,$3,$4,$5,$6,$7,$8) AS allowed',
+      [scope, dead.path.goalId, dead.bindingId, dead.chatId, dead.topicId, row.sequence, row.eventId, stranger]));
+    assert.equal(dispatched.rows[0]?.allowed, false);
+    await assert.rejects(new PostgresTelegramIntakeNotices(poll, dead).finish(row.sequence, stranger, { kind: 'sent', messageId: 1 }),
+      /telegram_outbox_claim_lost/);
+    assert.deepEqual(await states(527), [['sending', null], ['pending', null]]);
+  });
   const quiet = sends.length;
-  assert.deepEqual(await drainTelegramControlNotices(poll, gogo, transport, open), { sent: 0, halted: 1, held: 0 });
-  assert.deepEqual([sends.length, await states(527)], [quiet, [['delivery_unknown', null]]]);
+  for (const pass of ['recover orphan', 'retry with pending successor']) {
+    assert.deepEqual(await drainTelegramControlNotices(poll, gogo, transport, open), { sent: 0, halted: 1, held: 0 }, pass);
+    assert.deepEqual([sends.length, await states(527)], [quiet, [['delivery_unknown', null], ['pending', null]]], pass);
+  }
 
   // F-28: Telegram refuses the Topic of the first Goal in the pass; the next Goal is still sent, the refused row stays
   // pending with no message ID; a closed gate stops both.
@@ -370,13 +423,47 @@ async function telegramWorkflowNoticeFenceCases(input: FenceInput) {
   await notice(531);
   const [first, second] = [529, 531].sort((a, b) => goal(a).goalId.localeCompare(goal(b).goalId)) as [number, number];
   input.refused.add(first);
-  assert.deepEqual(await drainTelegramControlNotices(poll, gogo, transport, open), { sent: 1, halted: 0, held: 1 });
+  assert.deepEqual(await drainTelegramControlNotices(poll, gogo, transport, open), { sent: 1, halted: 1, held: 1 });
   assert.deepEqual([await states(first), (await states(second))[0]?.[0]], [[['pending', null]], 'sent']);
   const closed = sends.length;
   await assert.rejects(drainTelegramControlNotices(poll, gogo, transport, () => Promise.reject(new Error('telegram_gate_closed'))),
     /telegram_gate_closed/);
   assert.equal(sends.length, closed);
   input.refused.delete(first);
-  assert.deepEqual(await drainTelegramControlNotices(poll, gogo, transport, open), { sent: 1, halted: 0, held: 0 });
+  assert.deepEqual(await drainTelegramControlNotices(poll, gogo, transport, open), { sent: 1, halted: 1, held: 0 });
   assert.deepEqual(await states(first), [['sent', String(7000 + sends.length)]]);
+
+  // A route replacement commits while the producer is waiting for A's shared lock. Its final read sees active B,
+  // which was absent from the lock scan. Only a new transaction may use B.
+  await input.create(533);
+  const replacementSource = await block(goal(533));
+  const swap = held(1);
+  const replacementId = randomUUID();
+  const originalId = await withConnection(admin, async sql => z.string().parse((await sql.query(
+    'SELECT route_id FROM v2.telegram_intake_routes WHERE (environment_id,bot_id,scope_id)=($1,$2,$3) AND active',
+    [fixtureDeployment.environmentId, address.botId, scope])).rows[0]?.route_id));
+  const replacing = provision(race, async sql => {
+    assert.equal((await sql.query('UPDATE v2.telegram_intake_routes SET active=false WHERE route_id=$1 AND active',
+      [originalId])).rowCount, 1);
+    await sql.query(`INSERT INTO v2.telegram_intake_routes
+      (route_id,environment_id,bot_id,chat_id,scope_id,owner_user_id,repository,base_ref,allowed_paths)
+      SELECT $2,environment_id,bot_id,chat_id,scope_id,owner_user_id,repository,base_ref,allowed_paths
+      FROM v2.telegram_intake_routes WHERE route_id=$1`, [originalId, replacementId]);
+    await swap.gate();
+  });
+  try {
+    await observeWriter(replacing, swap.arrived, swap.release, 'f25-replaced-route', async () => {
+      const result = await service.transactions.run(worker, { purpose: 'jobs', action: 'read' }, sql => sql.query(
+        '/* f25-replaced-route */ SELECT v2.enqueue_telegram_workflow_notice($1,$2,$3,$4) AS sequence',
+        [scope, replacementSource.path.goalId, replacementSource.eventId, replacementSource.code]));
+      assert.deepEqual(result.rows, [{ sequence: null }]);
+    });
+    assert.deepEqual(await outbox(goal(533)), []);
+    assert.equal(await enqueueTelegramWorkflowNotice(service.transactions, worker, gogo, replacementSource), 1);
+  } finally {
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query('DELETE FROM v2.telegram_intake_routes WHERE route_id=$1', [replacementId]);
+      await sql.query('UPDATE v2.telegram_intake_routes SET active=true WHERE route_id=$1', [originalId]);
+    }));
+  }
 }

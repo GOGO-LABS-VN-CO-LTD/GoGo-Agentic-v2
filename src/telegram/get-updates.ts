@@ -34,15 +34,21 @@ const sentMessage = z.object({ ok: z.literal(true), result: z.object({ message_i
 
 // Telegram answered with an explicit client error, so it did not accept the message.
 export class TelegramSendRejected extends Error {
-  constructor(readonly status: number) { super('telegram_reply_rejected'); }
+  readonly description: string;
+  constructor(readonly status: number, description: string) {
+    super('telegram_reply_rejected');
+    this.description = description.replace(/[0-9]{1,20}:[A-Za-z0-9_-]+/gu, '[redacted]');
+  }
 }
 
 export async function sendTopicMessage(transport: TelegramBotTransport, chatId: string, topicId: string, text: string,
   replyMarkup?: TelegramInlineKeyboard) {
   const response = await transport({ method: 'sendMessage', body: {
     chat_id: chatId, message_thread_id: Number(topicId), text, ...(replyMarkup && { reply_markup: replyMarkup }) } });
-  if (response.status >= 400 && response.status < 500
-      && rejectedReply.safeParse(response.body).data?.error_code === response.status) throw new TelegramSendRejected(response.status);
+  if (response.status >= 400 && response.status < 500) {
+    const rejection = rejectedReply.safeParse(response.body).data;
+    if (rejection?.error_code === response.status) throw new TelegramSendRejected(response.status, rejection.description);
+  }
   const parsed = sentMessage.safeParse(response.body);
   if (response.status !== 200 || !parsed.success) throw new Error('telegram_reply_unconfirmed');
   return parsed.data.result.message_id;

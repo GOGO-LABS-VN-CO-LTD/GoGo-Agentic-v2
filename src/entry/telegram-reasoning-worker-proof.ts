@@ -13,15 +13,15 @@ import type { TelegramProductionConfig } from './telegram-production-config.ts';
 // identity it answers carries the signed sessionId. The control process holds its own proof and UID; both name
 // `claims.worker` of the signed planning manifest (doctor). Any mismatch refuses with one code and no claim text.
 export const telegramReasoningWorkerCredentialCode = 'telegram_reasoning_worker_credential';
+// I6d 5c-2 (tgp1b-i6d5c-shape.md "5c-2" row 1): the control worker's verifier is the same check under the control
+// commission: its own external ID and issuer pin, the same subject (the signed manifest's `claims.worker`).
+export const telegramControlWorkerCredentialCode = 'telegram_control_worker_credential';
 
-function refuse(): never {
-  throw new Error(telegramReasoningWorkerCredentialCode);
-}
+type WorkerCommission = Readonly<{ actorId: string; principalId: string; externalId: string; proofPublicKeySpkiPem: string }>;
 
-export function telegramReasoningWorkerVerifier(config: TelegramProductionConfig, now: () => number = Date.now): CredentialVerifier<string> {
-  const commission = config.reasoning;
-  if (!commission) throw new Error('telegram_production_config');
-  const { worker } = commission;
+function workerProofVerifier(config: TelegramProductionConfig, worker: WorkerCommission, code: string,
+  now: () => number): CredentialVerifier<string> {
+  const refuse = (): never => { throw new Error(code); };
   const key = parseG5WorkerPublicKey(Buffer.from(worker.proofPublicKeySpkiPem, 'utf8'));
   const policyDigest = rolePolicyDigest(config.rolePolicy);
   const subject = Object.freeze({ actorId: worker.actorId, principalId: worker.principalId });
@@ -35,4 +35,16 @@ export function telegramReasoningWorkerVerifier(config: TelegramProductionConfig
         || claims.policyDigest !== policyDigest || !signedIdentityProofValid(key, proof, now())) return refuse();
     return Promise.resolve({ channel: 'worker' as const, externalId: claims.externalId, sessionId: claims.sessionId });
   };
+}
+
+export function telegramReasoningWorkerVerifier(config: TelegramProductionConfig, now: () => number = Date.now): CredentialVerifier<string> {
+  const commission = config.reasoning;
+  if (!commission) throw new Error('telegram_production_config');
+  return workerProofVerifier(config, commission.worker, telegramReasoningWorkerCredentialCode, now);
+}
+
+export function telegramControlWorkerVerifier(config: TelegramProductionConfig, now: () => number = Date.now): CredentialVerifier<string> {
+  const commission = config.control;
+  if (!commission) throw new Error('telegram_production_config');
+  return workerProofVerifier(config, commission.worker, telegramControlWorkerCredentialCode, now);
 }

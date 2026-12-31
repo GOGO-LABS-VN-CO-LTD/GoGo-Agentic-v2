@@ -53,6 +53,19 @@ const read = (config: TelegramProductionConfig, path: string) =>
 // Review F-06: a key file holds one line, the canonical base64 of exactly 32 bytes (AES-256-GCM). Anything else (hex, raw
 // bytes, a longer or shorter key, non-canonical padding) refuses. The returned key is the caller's to zero.
 const base64Key = /^[A-Za-z0-9+/]{43}=$/u;
+// I6d 5c-2: the same rule for the control process's intake key, under its own refusal code.
+export function decodeCommissionedArtifactKey(bytes: Buffer, encoding: string, code: string) {
+  const text = bytes.toString('utf8').trim();
+  bytes.fill(0);
+  if (encoding !== 'base64' || !base64Key.test(text)) return refuse(code);
+  const key = Buffer.from(text, 'base64');
+  if (key.byteLength !== 32 || key.toString('base64') !== text) {
+    key.fill(0);
+    return refuse(code);
+  }
+  return key;
+}
+
 function artifactKeyBinding(config: TelegramProductionConfig, purpose: TelegramReasoningKeyPurpose) {
   const ref = config.reasoning?.artifactKeys[purpose];
   if (!ref) return refuse('telegram_production_config');
@@ -60,15 +73,7 @@ function artifactKeyBinding(config: TelegramProductionConfig, purpose: TelegramR
 }
 
 async function readReasoningArtifactKey(config: TelegramProductionConfig, ref: ReturnType<typeof artifactKeyBinding>) {
-  const bytes = await read(config, ref.file);
-  const text = bytes.toString('utf8').trim();
-  bytes.fill(0);
-  if (ref.encoding !== 'base64' || !base64Key.test(text)) return refuse(telegramReasoningArtifactKeyCode);
-  const key = Buffer.from(text, 'base64');
-  if (key.byteLength !== 32 || key.toString('base64') !== text) {
-    key.fill(0);
-    return refuse(telegramReasoningArtifactKeyCode);
-  }
+  const key = decodeCommissionedArtifactKey(await read(config, ref.file), ref.encoding, telegramReasoningArtifactKeyCode);
   return { keyId: ref.keyId, key };
 }
 

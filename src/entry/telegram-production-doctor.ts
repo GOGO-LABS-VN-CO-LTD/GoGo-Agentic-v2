@@ -4,6 +4,7 @@ import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { Client, Connection } from '@temporalio/client';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
+import { sameSubject } from '../contracts/scope.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest } from '../contracts/policy.ts';
 import type { RolePolicy } from '../contracts/policy.ts';
 import { FileDenialJournal } from '../persistence/journal.ts';
@@ -164,6 +165,24 @@ const grantRow = z.object({ body: z.object({ grantId: z.string(), revision: z.nu
   expiresAt: z.iso.datetime({ offset: true }) }) });
 
 const identity = new Set(['worker:service']);
+
+// I6d 5c-2 (tgp1b-i6d5c2-ruling.md R3, R4): the control worker's one resolution path, for the doctor and the runtime
+// alike. The proof is read from the control custody just before the broker resolves it (a renewed proof takes effect at
+// the next resolution); the verifier checks it against the control commission; the resolved context is used only as a
+// `worker:service` of the commissioned control subject (the signed manifest's `claims.worker`, checked by the doctor).
+export async function resolveTelegramControlWorker(workers: PrincipalBroker<string>,
+  control: Pick<TelegramProductionDeployment['control'], 'readWorkerCredential'>, config: TelegramProductionConfig) {
+  const commissioned = config.control?.worker;
+  try {
+    if (!commissioned) throw new Error('telegram_production_config');
+    const resolved = await workers.resolve(await control.readWorkerCredential(), config.scope);
+    if (!identity.has(resolved.channel + ':' + resolved.principal.role) || !sameSubject(resolved.principal.subject, commissioned)) {
+      throw new Error('worker');
+    }
+    return resolved;
+  } catch { throw new Error('telegram_production_worker_identity'); }
+}
+
 const namespaceRow = z.object({ namespaceInfo: z.object({ name: z.string() }) });
 
 // The route Owner holds an active owner membership reachable from Telegram in this Product.
@@ -327,16 +346,9 @@ export async function doctorTelegramProduction(host: TelegramProductionDoctorHos
     if (!config.reasoning) refuse('telegram_production_brain_unbound');
     // I6d slice 1: the private keys this worker must not read.
     if (!await keyCustodyHeld(config, host.keyCustody).catch(() => false)) refuse('telegram_production_key_custody');
+    if (!config.control) refuse('telegram_production_config');
     const workers = new PrincipalBroker(pool, journal, policyDeployment, control.verifyWorker);
-    const worker = await check(async () => {
-      const resolved = await workers.resolve(control.workerCredential, config.scope);
-      if (!identity.has(resolved.channel + ':' + resolved.principal.role)) throw new Error('worker');
-      return resolved;
-    }, 'telegram_production_worker_identity');
-    const commands = control.commands as unknown as Record<string, unknown>;
-    if (!['resolvePlanDigests', 'resolveDecision', 'resolveReplan'].every(name => typeof commands[name] === 'function')) {
-      refuse('telegram_production_planning_authority');
-    }
+    const worker = await check(() => resolveTelegramControlWorker(workers, control, config), 'telegram_production_worker_identity');
     await planningWorkerChecks(config, route, workers, worker, routeOwner);
   }
   await check(() => host.verifyBot(), 'telegram_bot_identity');

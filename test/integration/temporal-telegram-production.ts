@@ -91,7 +91,7 @@ export async function telegramProductionTemporalCase(t: TestContext, topology: T
     pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' }, keyCustody: unusedKeyCustody,
     close: () => Promise.resolve() };
   // TGP-P1b: commissioned intake Brain, key and readers; the lane writes each request's direct evidence itself.
-  const commissioned = await commissionTelegramIntakeEvidence(topology.admin, gogo, owner, 'temporal-lane');
+  const commissioned = await commissionTelegramIntakeEvidence(topology.admin, gogo, owner, 'temporal-lane', route);
   const { once, lane } = telegramProductionLanes(host, { control: commissioned.control }, client);
   const run = (updates: unknown[]) => {
     pending = updates;

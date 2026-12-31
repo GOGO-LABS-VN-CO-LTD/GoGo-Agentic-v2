@@ -39,7 +39,7 @@ import { loadManagedTelegramControl, loadManagedTelegramReasoning, readManagedTe
   telegramReasoningManagedPorts } from '../../src/entry/telegram-production-managed.ts';
 import type { TelegramControlAdapters, TelegramReasoningAdapters } from '../../src/entry/telegram-production-managed.ts';
 import { telegramControlAdapters, telegramReasoningAdapters } from '../../src/entry/telegram-production-deployment.mts';
-import { artifactKeyBytes, reasoningCommission, reasoningWorker, reasoningWorkerExternalId, signWorkerProof, workerProofPublicPem,
+import { artifactKeyBytes, artifactKeyText, reasoningCommission, reasoningWorker, reasoningWorkerExternalId, signWorkerProof, workerProofPublicPem,
   writeReasoningCustody }
   from '../fixtures/telegram-reasoning-custody.ts';
 import { buildReasoningRelease, closedLoopbackPort, countingPeer } from '../fixtures/telegram-reasoning-release.ts';
@@ -55,7 +55,8 @@ import { reasoningWorkerDeployment } from '../../src/entry/reasoning-worker-conf
 import { fixtureDeployment } from '../integration/pg-fixture.ts';
 import { inventoryPinPath, writeBrainMaterial } from '../brain/reasoning-worker-brain-fixture.ts';
 import type { TelegramProductionDoctorHost } from '../../src/entry/telegram-production-doctor.ts';
-import { doctorTelegramProduction, hostKeyCustody, openTelegramProductionHost, parseTelegramProductionConfig, telegramReasoningReadiness }
+import { doctorTelegramProduction, hostKeyCustody, openTelegramProductionHost, parseTelegramProductionConfig, resolveTelegramControlWorker,
+  telegramReasoningReadiness }
   from '../../src/entry/telegram-production-doctor.ts';
 import { telegramProductionDisabled } from '../../src/entry/telegram-production-lane.ts';
 import { telegramControlNoticeReceiver } from '../../src/entry/telegram-control-notices.ts';
@@ -64,6 +65,11 @@ import type { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
+import { telegramControlFactory, telegramControlGoalArtifacts } from '../../src/entry/telegram-control-factories.ts';
+import { telegramControlWorkerCredentialCode } from '../../src/entry/telegram-reasoning-worker-proof.ts';
+import { PrincipalBroker } from '../../src/persistence/policy.ts';
+import { Worker } from '@temporalio/worker';
+import { generateKeyPairSync } from 'node:crypto';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { gogo, owner, productB, session } from './fixtures.ts';
 import { requireTelegramPlanningClaims, telegramPlanningManifestBytes } from '../../src/planning/telegram-planning-manifest.ts';
@@ -133,6 +139,7 @@ type Facts = { appOnly?: boolean; login?: string; database?: string; dbDigest?: 
 
 // The deployment's pinned Owner key (test key) and the planning manifest it signed for the profile's route.
 const ownerKey = planningTestKey();
+const controlWorkerExternalId = 'telegram-control-worker';
 const manifestFor = (config: TelegramProductionConfig, change: (claims: TelegramPlanningClaims) => void = () => {}) => {
   const claims = planningTestClaims({ environmentId: config.environmentId, scope: config.scope, route: telegramProductionRoute(config),
     signerKeyId: ownerKey.signerKeyId, policyVersion: config.rolePolicy.policyId });
@@ -169,7 +176,7 @@ function fakePool(config: TelegramProductionConfig, facts: Facts = {}): Connecti
           database: facts.database ?? config.database.name });
         else if (statement.includes('v2.lock_open_gate')) rows.push({ ready: true });
         else if (statement.includes('v2.resolve_principal')) {
-          if (args[0] === 'worker' && args[1] === sha256('control')) {
+          if (args[0] === 'worker' && (args[1] === sha256('control') || args[1] === sha256(controlWorkerExternalId))) {
             rows.push({ scope_id: scopeKey(config.scope), actor_id: 'worker', principal_id: 'worker', role: 'service', epoch: 1 });
           } else if (args[0] !== 'gogo_telegram') rows.push({ scope_id: scopeKey(config.scope), actor_id: 'poll', principal_id: 'poll', role: 'service', epoch: 1 });
           else if (facts.owner !== false) rows.push({ scope_id: scopeKey(config.scope), actor_id: 'owner', principal_id: 'owner', role: 'owner', epoch: 1 });
@@ -234,10 +241,10 @@ void test('#574 TGP-P1 production config shares no G5 pilot login, namespace or 
 // The installed control deployment the doctor checks beside the host: worker identity and planning ports.
 const port = () => Promise.reject(new Error('fixture'));
 const workerSession = () => Promise.resolve({ channel: 'worker', externalId: 'control', sessionId: 'control' });
+// I6d 5c-2: the worker proof is read per resolution; the control deployment carries no plan authority (ruling R1).
 const installed = () => ({
-  control: { workerCredential: 'control', verifyWorker: workerSession,
-    grant: port, notifyWorkflow: port, commands: { resolvePlanDigests: port, resolveDecision: port, resolveReplan: port },
-    goalArtifacts: emptyGoalIntake },
+  control: { readWorkerCredential: () => Promise.resolve('control'), verifyWorker: workerSession,
+    grant: port, goalArtifacts: { ...emptyGoalIntake, provision: port }, close: () => Promise.resolve() },
 }) as unknown as Pick<TelegramProductionDeployment, 'control'>;
 // I6d 5b-1: the reasoning process's own deployment: its G8 binding and the complete claimed bundle (test doubles; the
 // port values are later slices). Only the reasoning loader and installation see it.
@@ -962,12 +969,17 @@ void test('#574 TGP-P1 the host reads its DSN, token and journal key from files 
   await assert.rejects(open('postgres://gogo_telegram_app:x@localhost/gogo_telegram'), { message: 'telegram_bot_identity' });
 });
 
-const intakeControl = { goalArtifacts: emptyGoalIntake, intakeKeyId: 'telegram-intake-key',
-  intakeReaders: [{ scope: gogo, principalId: 'planner-worker', actorId: 'planner-worker', purpose: 'planning', export: true }] };
+const intakeReadersFixture = [{ scope: gogo, principalId: 'planner-worker', actorId: 'planner-worker', purpose: 'planning', export: true }];
+// I6d 5c-2: the control factory's intake builder, on a pool and sealer that must never be reached here.
+const intakeControl = (host: TelegramProductionDoctorHost) => ({ goalArtifacts: telegramControlGoalArtifacts({ environmentId, route: host.route,
+  keyId: 'telegram-intake-key', readers: intakeReadersFixture, pool: emptyGoalIntake.pool, encryption: emptyGoalIntake.encryption }) });
+// A Telegram Owner of the profile's Product (the create's caller).
+const telegramOwner = { ...cli, channel: 'gogo_telegram', telegram: { botId: bot.botId, chatId: intake.chatId, topicId: '7',
+  userId: intake.ownerUserId } } as unknown as TenantContext;
 
 void test('#574 TGP-P1 the poll lane composes intake, bound Topics and wake; P2 paths stay disabled with a reason', async () => {
   const host = fakeHost(configInput());
-  const once = telegramProductionOnceConfig(host, { control: intakeControl });
+  const once = telegramProductionOnceConfig(host, { control: intakeControl(host) });
   assert.deepEqual(once.host?.intakeRoute, host.route);
   assert.equal(typeof once.host?.bound?.dispatch, 'function');
   assert.equal(typeof once.wake, 'function');
@@ -975,7 +987,7 @@ void test('#574 TGP-P1 the poll lane composes intake, bound Topics and wake; P2 
   // trusted provisioner (not the generic one) writes its lineage, ACLs and direct origin after the create commits.
   const goal = { version: 1, path: { scope: gogo, goalId: 'tg-' + 'a'.repeat(64) }, environmentId, owner, phase: 'intake',
     workflowSequence: 0, projectionLag: 0, objective: 'Sửa câu chào', createdAt: '2026-12-25T08:00:00.000Z' } as const;
-  const staged = await once.intake.resolve(cli, goal);
+  const staged = await once.intake.resolve(telegramOwner, goal);
   assert.equal(staged.length, 1);
   const [artifact] = staged;
   assert.ok(artifact && 'bytes' in artifact);
@@ -988,7 +1000,16 @@ void test('#574 TGP-P1 the poll lane composes intake, bound Topics and wake; P2 
   for (const port of ['resolvePlanDigests', 'resolveDecision', 'resolveReplan']) {
     await assert.rejects(authority[port]!(), { message: telegramProductionDisabled.decisions }, port);
   }
-  assert.equal(typeof telegramProductionLanes(host, { control: intakeControl }).lane.relay, 'function');
+  const lanes = telegramProductionLanes(host, { control: intakeControl(host) });
+  assert.equal(typeof lanes.lane.relay, 'function');
+  // I6d 5c-2: the poll path's workflow notice sender.
+  assert.equal(typeof lanes.notices, 'function');
+  // The resolver serves a Telegram Owner creating its own Goal of this Product and environment, nothing else.
+  for (const [label, context, target] of [['a CLI session', cli, goal], ['another environment', telegramOwner, { ...goal, environmentId: 'g5-pilot' }],
+    ['another owner', telegramOwner, { ...goal, owner: { actorId: 'other', principalId: 'other' } }],
+    ['another Product', telegramOwner, { ...goal, path: { ...goal.path, scope: productB } }]] as const) {
+    await assert.rejects(once.intake.resolve(context, target), { message: 'evidence_denied' }, label);
+  }
 });
 
 void test('#574 TGP-P1 provisioned grants are read live: a Goal provisioned later resolves, a removed grant does not', async t => {
@@ -999,14 +1020,21 @@ void test('#574 TGP-P1 provisioned grants are read live: a Goal provisioned late
   const provision = (grants: unknown[]) => writeFile(file, JSON.stringify({ version: 1, grants }), { mode: 0o600 });
   const grant = provisionedGrant({ scope: gogo }, () => readFile(file));
   const request = (operation: string, resourceId: string, scope = gogo) => ({ operation, resource: { kind: 'goal', scope, resourceId } }) as never;
-  const status = (goalId: string) => grant(cli, request('telegram.command.goal-status', goalId));
+  const status = (goalId: string) => grant(telegramOwner, request('telegram.command.goal-status', goalId));
   // No file yet: nothing resolves.
   assert.equal(await status('goal-1'), undefined);
   await provision([{ goalId: 'goal-1', operation: 'telegram.command.goal-status', grant: ref('status-1') }]);
   assert.deepEqual(await status('goal-1'), ref('status-1'));
   assert.equal(await status('goal-2'), undefined);
-  assert.equal(await grant(cli, request('telegram.command.goal-approve', 'goal-1')), undefined);
-  assert.equal(await grant(cli, request('telegram.command.goal-status', 'goal-1', { ...gogo, productId: 'other' })), undefined);
+  assert.equal(await grant(telegramOwner, request('telegram.command.goal-approve', 'goal-1')), undefined);
+  assert.equal(await grant(telegramOwner, request('telegram.command.goal-status', 'goal-1', { ...gogo, productId: 'other' })), undefined);
+  // I6d 5c-2 (ruling R2): bound to the caller before the file is read. A worker, a CLI Owner or a Telegram caller that is
+  // not an Owner gets nothing for the exact operation and Goal of the one matching entry.
+  const worker = { ...cli, channel: 'worker', principal: { ...cli.principal, role: 'service' } } as unknown as TenantContext;
+  const member = { ...telegramOwner, principal: { ...telegramOwner.principal, role: 'member' } } as unknown as TenantContext;
+  for (const [label, caller] of [['worker', worker], ['CLI Owner', cli], ['Telegram member', member]] as const) {
+    assert.equal(await grant(caller, request('telegram.command.goal-status', 'goal-1')), undefined, label);
+  }
   // Provisioning adds a Goal after startup; the same resolver sees it.
   await provision([{ goalId: 'goal-1', operation: 'telegram.command.goal-status', grant: ref('status-1') },
     { goalId: 'goal-2', operation: 'telegram.command.goal-status', grant: ref('status-2') }]);
@@ -1024,17 +1052,17 @@ void test('#574 TGP-P1 workers refuse without a reasoning commission and with a 
   const host = fakeHost(configInput());
   const notify = () => Promise.resolve();
   const port = () => Promise.reject(new Error('fixture'));
-  const deployment = (notifyWorkflow: unknown = notify) => ({
+  const deployment = (provision: unknown = notify) => ({
     config: {}, https: () => assert.fail('no Bot API'),
-    control: { workerCredential: 'control', verifyWorker: port, grant: port, notifyWorkflow,
-      commands: { resolvePlanDigests: port, resolveDecision: port, resolveReplan: port }, goalArtifacts: emptyGoalIntake },
+    control: { readWorkerCredential: port, verifyWorker: port, grant: port, goalArtifacts: { ...emptyGoalIntake, provision },
+      close: notify },
   }) as unknown as TelegramProductionDeployment;
   const connection = {} as never;
   // I6d 5b-1: without the reasoning commission there is no isolated reasoning process to pair with.
   await assert.rejects(createTelegramProductionWorkers(fakeHost(withoutReasoning(configInput())), deployment(), connection),
     { message: 'telegram_production_isolation' });
   await assert.rejects(createTelegramProductionWorkers(host, deployment(null), connection),
-    { message: 'telegram_production_port_required:notifyWorkflow' });
+    { message: 'telegram_production_port_required:provision' });
 });
 
 // I6d slice 5 (tgp1b-i6d-design.md row 5), 5b-1: the profile's reasoning process installs `{ config, reasoning }` from its
@@ -1495,4 +1523,137 @@ void test('#574 I6d 5c-2a the workflow notice receiver acknowledges only a durab
     /telegram_notice_scope/);
   await assert.rejects(receive({ ...notice, code: 'GOAL_UNKNOWN' as never }));
   assert.deepEqual(calls, []);
+});
+
+// I6d 5c-2 (tgp1b-i6d5c-shape.md test rows 3-5; tgp1b-i6d5c2-ruling.md R3, R4, row 4 wording): the control factory on real
+// custody files. Built before any file exists (it reads nothing); then every use reads its file again under the control
+// UID's custody rules. Proof: rotated between two resolutions of one factory, the next resolution carries the new signed
+// session; a reasoning, expired, foreign-pin or foreign-scope proof refuses before any worker starts. Intake key: sealing
+// re-reads it, so a mode, owner, link or content change after the factory was built, or another key ID, refuses at that
+// use with zero artifact write (no connection to the provisioning endpoint). Provisioning DSN: an app-login or
+// wrong-database DSN refuses before any connection; the commissioned one is the endpoint actually contacted.
+void test('#574 I6d 5c-2 the control factory reads proof, intake key and provisioning DSN from custody at each use', async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'tgc-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const uid = process.getuid?.() ?? 0;
+  const custodyRoot = join(root, 'c');
+  await mkdir(custodyRoot, { mode: 0o700 });
+  const peer = await countingPeer(server => server.listen(0, '127.0.0.1'));
+  t.after(() => peer.server.close());
+  const peerPort = (peer.server.address() as AddressInfo).port;
+  const config = parseTelegramProductionConfig(configInput(custodyRoot));
+  const commission = config.control!;
+  const control = telegramControlFactory(config);
+  t.after(() => control.close());
+  assert.deepEqual(Object.keys(control).sort(), ['close', 'goalArtifacts', 'grant', 'intakeKeyId', 'intakeReaders', 'readWorkerCredential',
+    'verifyWorker']);
+  assert.deepEqual([Object.keys(control.goalArtifacts.encryption), 'open' in control.goalArtifacts.encryption], [['seal'], false]);
+  const secrets = join(custodyRoot, 'secrets');
+  await mkdir(secrets, { mode: 0o700 });
+  const put = (file: string, value: string) => { writeFileSync(file, value, { mode: 0o600 }); chmodSync(file, 0o600); };
+  const minutes = (n: number) => new Date(Date.now() + n * 60_000).toISOString();
+  const claims: SignedIdentityClaims = { channel: 'worker', externalId: controlWorkerExternalId, sessionId: 'control-session-1',
+    subject: { ...reasoningWorker }, scope: gogo, environmentId, policyDigest: rolePolicyDigest(rolePolicy), expiresAt: minutes(20) };
+  const proof = (change: Partial<SignedIdentityClaims> = {}, key?: Parameters<typeof signWorkerProof>[1]) =>
+    put(commission.worker.credentialFile, signWorkerProof({ ...claims, ...change }, key) + '\n');
+  const dsn = (login: string, name: string) => put(commission.intakeProvision.dsnFile, `postgresql://${login}:secret@127.0.0.1:${peerPort}/${name}\n`);
+  put(commission.intakeKey.file, artifactKeyText(commission.intakeKey.keyId));
+  dsn(commission.intakeProvision.login, config.database.name);
+  proof();
+
+  // Proof (row 3): the doctor's and the runtime's one resolution path, on one factory.
+  const host = fakeHost(configInput(custodyRoot));
+  const workers = new PrincipalBroker(host.pool, host.journal, { environmentId, rolePolicy }, control.verifyWorker);
+  const first = await resolveTelegramControlWorker(workers, control, host.config);
+  assert.deepEqual([first.sessionId, first.channel, first.principal.role, first.principal.subject], ['control-session-1', 'worker', 'service',
+    { ...reasoningWorker }]);
+  proof({ sessionId: 'control-session-2' });
+  assert.equal((await resolveTelegramControlWorker(workers, control, host.config)).sessionId, 'control-session-2');
+  const other = generateKeyPairSync('ed25519');
+  const identity = { message: 'telegram_production_worker_identity' };
+  for (const [label, change, key] of [['reasoning proof', { externalId: reasoningWorkerExternalId }, undefined],
+    ['expired', { expiresAt: minutes(-1) }, undefined], ['beyond 30 minutes', { expiresAt: minutes(45) }, undefined],
+    ['another Product', { scope: productB }, undefined], ['another policy pin', { policyDigest: 'a'.repeat(64) }, undefined],
+    ['another environment', { environmentId: 'g5-pilot' }, undefined], ['another subject', { subject: { actorId: 'other', principalId: 'other' } }, undefined],
+    ['another issuer', {}, other.privateKey]] as const) {
+    proof(change, key);
+    await assert.rejects(resolveTelegramControlWorker(workers, control, host.config), identity, label);
+  }
+  await assert.rejects(Promise.resolve().then(() => control.verifyWorker(signWorkerProof({ ...claims, expiresAt: minutes(-1) }))),
+    { message: telegramControlWorkerCredentialCode });
+  // A3: the database binding resolves another subject than the commissioned control worker.
+  proof();
+  const drifted = { ...configInput(custodyRoot), control: { ...commission, worker: { ...commission.worker, actorId: 'other', principalId: 'other' } } };
+  await assert.rejects(resolveTelegramControlWorker(workers, control, parseTelegramProductionConfig(drifted)), identity);
+  // A2: the proof file changed to another mode, owner or a link refuses at the next resolution.
+  chmodSync(commission.worker.credentialFile, 0o640);
+  await assert.rejects(resolveTelegramControlWorker(workers, control, host.config), identity, 'mode');
+  chmodSync(commission.worker.credentialFile, 0o600);
+  const service = t.mock.method(custodyOwner, 'service', () => uid + 1);
+  await assert.rejects(resolveTelegramControlWorker(workers, control, host.config), identity, 'foreign UID');
+  service.mock.restore();
+  // The runtime resolves before any Temporal worker: an expired proof starts none; a valid one starts exactly one, with
+  // the notice receiver bound to the resolved context.
+  const created: unknown[] = [];
+  t.mock.method(Worker, 'create', (options: unknown) => { created.push(options); return Promise.resolve({}); });
+  const deployment = { config: configInput(custodyRoot), https: () => assert.fail('no Bot API'), control } as unknown as TelegramProductionDeployment;
+  proof({ expiresAt: minutes(-1) });
+  await assert.rejects(createTelegramProductionWorkers(host, deployment, {} as never), identity);
+  proof({ externalId: reasoningWorkerExternalId });
+  await assert.rejects(createTelegramProductionWorkers(host, deployment, {} as never), identity);
+  assert.equal(created.length, 0);
+  proof();
+  await createTelegramProductionWorkers(host, deployment, {} as never);
+  assert.equal(created.length, 1);
+  assert.equal(typeof (created[0] as { activities?: unknown }).activities, 'object');
+  // The doctor reads the proof just before it resolves, the same way.
+  assert.equal((await doctorTelegramProduction(host, { control })).status, 'ready');
+  proof({ expiresAt: minutes(-1) });
+  await assert.rejects(doctorTelegramProduction(host, { control }), identity);
+  proof();
+
+  // Intake key (row 4): seal re-reads the commissioned key; only an opener holding the key bytes reads it back.
+  const plaintext = Buffer.from('telegram intake request');
+  const binding = { scope: gogo, brainId: 'telegram-intake', reference: { evidenceId: 'goal-1', revision: 1, digest: sha256(plaintext) } } as never;
+  const keyId = commission.intakeKey.keyId;
+  const opener = new ArtifactEncryption(requested => Promise.resolve(requested === keyId ? artifactKeyBytes(keyId) : undefined));
+  const seal = () => control.goalArtifacts.encryption.seal(keyId, plaintext, binding);
+  assert.deepEqual(await opener.open(keyId, await seal(), binding), plaintext);
+  await assert.rejects(opener.open(keyId, await seal(), { ...binding as object, brainId: 'other' } as never));
+  await assert.rejects(control.goalArtifacts.encryption.seal('telegram-intake-v2', plaintext, binding), { message: 'artifact_key_unavailable' });
+  const keyFile = commission.intakeKey.file;
+  const goal = { version: 1, path: { scope: gogo, goalId: 'tg-' + 'b'.repeat(64) }, environmentId, owner: telegramOwner.principal.subject,
+    phase: 'intake', workflowSequence: 0, projectionLag: 0, objective: 'Sửa câu chào', createdAt: '2026-12-25T08:00:00.000Z' } as const;
+  const [artifact] = await control.goalArtifacts.resolve(telegramOwner, goal);
+  assert.ok(artifact && 'bytes' in artifact && artifact.keyId === keyId);
+  const provision = () => control.goalArtifacts.provision({ ...artifact, path: goal.path });
+  const custodyCode = { message: 'telegram_control_custody' };
+  for (const [label, change, restore, code] of [
+    ['mode 0640', () => chmod(keyFile, 0o640), () => chmod(keyFile, 0o600), custodyCode],
+    ['behind a link', async () => { await rename(keyFile, keyFile + '.real'); await symlink(keyFile + '.real', keyFile); },
+      async () => { await rm(keyFile); await rename(keyFile + '.real', keyFile); }, custodyCode],
+    ['malformed (hex)', () => put(keyFile, artifactKeyBytes(keyId).toString('hex') + '\n'), () => put(keyFile, artifactKeyText(keyId)),
+      { message: 'telegram_control_intake_key' }],
+    ['foreign UID', () => { t.mock.method(custodyOwner, 'service', () => uid + 1); }, () => { t.mock.restoreAll(); }, custodyCode],
+  ] as const) {
+    await change();
+    try {
+      await assert.rejects(seal(), code, label);
+      await assert.rejects(provision(), code, label + ' provision');
+    } finally { await restore(); }
+  }
+  assert.equal(peer.contacts, 0, 'no artifact write reached the provisioning endpoint');
+
+  // Provisioning DSN (row 5): another login (the app login) or database refuses before any connection; the commissioned
+  // DSN is the endpoint contacted (it answers no PostgreSQL here, so the pool refuses with the same redacted code).
+  const database = { message: 'telegram_control_database_binding' };
+  for (const [login, name] of [[config.database.login, config.database.name], ['g5_exec_app', config.database.name],
+    [commission.intakeProvision.login, 'gogo_g5']] as const) {
+    dsn(login, name);
+    await assert.rejects(provision(), database, `${login}/${name}`);
+  }
+  assert.equal(peer.contacts, 0);
+  dsn(commission.intakeProvision.login, config.database.name);
+  await assert.rejects(provision(), database);
+  assert.ok(peer.contacts >= 1, 'the commissioned endpoint was contacted');
 });

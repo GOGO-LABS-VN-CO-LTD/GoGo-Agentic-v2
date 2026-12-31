@@ -81,7 +81,7 @@ export async function telegramProductionLaneFixture(admin: ConnectionPool, app: 
     verifyBot: () => Promise.resolve(), gate: () => Promise.resolve(),
     pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' }, keyCustody: unusedKeyCustody,
     close: () => Promise.resolve() };
-  const intakeCommission = await commissionTelegramIntakeEvidence(admin, gogo, owner.principal.subject, readerTag);
+  const intakeCommission = await commissionTelegramIntakeEvidence(admin, gogo, owner.principal.subject, readerTag, route);
   const { once, lane } = telegramProductionLanes(host, { control: intakeCommission.control });
   const run = (updates: unknown[]) => {
     pending = updates;

@@ -22,8 +22,9 @@ function deploymentShape(value: unknown): value is TelegramProductionDeployment 
   const { https, control } = value as Partial<Record<keyof TelegramProductionDeployment, unknown>>;
   if (typeof https !== 'function' || typeof control !== 'object' || control === null) return false;
   // TGP-P1b: the intake key and the commissioned intake readers come with the deployment; none is a default.
-  const { intakeKeyId, intakeReaders } = control as Partial<Record<keyof TelegramProductionDeployment['control'], unknown>>;
-  return id.safeParse(intakeKeyId).success && TelegramIntakeReadersSchema.safeParse(intakeReaders).success;
+  // I6d 5c-2: and the control ports' release, which the entry calls on every exit.
+  const { intakeKeyId, intakeReaders, close } = control as Partial<Record<keyof TelegramProductionDeployment['control'], unknown>>;
+  return id.safeParse(intakeKeyId).success && TelegramIntakeReadersSchema.safeParse(intakeReaders).success && typeof close === 'function';
 }
 
 // I6d slice 1 (tgp1b-i6d-design.md): ingress of this profile always starts Goals on the claimed path, so the reasoning

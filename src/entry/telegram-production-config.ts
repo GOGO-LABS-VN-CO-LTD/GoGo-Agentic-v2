@@ -8,7 +8,7 @@ import type { TenantContext } from '../contracts/identity.ts';
 import { RolePolicySchema } from '../contracts/policy.ts';
 import type { PolicyRequest } from '../contracts/policy.ts';
 import { digest, id, ProductSchema, sameScope } from '../contracts/scope.ts';
-import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
+import type { GoalArtifactIntake } from '../persistence/commands.ts';
 import type { TelegramIntakeReader } from '../planning/telegram-intake-evidence.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { CredentialVerifier } from '../persistence/policy.ts';
@@ -18,7 +18,6 @@ import { TelegramIntakeReadersSchema } from '../planning/telegram-intake-evidenc
 import type { TelegramIntakeRoute } from '../persistence/telegram-intake.ts';
 import type { TelegramBotTransport } from '../telegram/get-updates.ts';
 import type { TelegramHttps } from '../telegram/host-transport.ts';
-import type { OwnerNoticeReceiver } from '../temporal/worker.ts';
 import type { ClaimedReasoningWorkerDeployment } from './reasoning-worker-config.ts';
 import { ManagedTelegramBotSchema } from './telegram-config.ts';
 import type { ManagedTelegramBot } from './telegram-config.ts';
@@ -289,9 +288,16 @@ export const TelegramProductionGrantsSchema = z.strictObject({
 // Provisioned grants only, read live: a Goal provisioned after startup resolves without a restart, and a grant
 // provisioning removed resolves to nothing. A grant still listed but revoked in the database fails at the gate.
 // An unreadable or malformed file resolves no grant.
+// I6d 5c-2 (ruling R2): every provisioned grant is a Telegram Owner's Topic command grant, so the lookup is bound to the
+// caller before any file read: only a Telegram Owner of this Product resolves one. A worker (or any other caller) gets
+// none, even for the exact operation and Goal of a single matching entry; the transaction gate still checks the grant
+// is live and this caller's.
 export function provisionedGrant(config: Pick<TelegramProductionConfig, 'scope'>,
   read: () => Promise<Buffer>): IngressPolicy['grant'] {
-  return async (_context: TenantContext, { operation, resource }: Readonly<PolicyRequest>): Promise<GrantRef | undefined> => {
+  return async (context: TenantContext, { operation, resource }: Readonly<PolicyRequest>): Promise<GrantRef | undefined> => {
+    if (context.channel !== 'gogo_telegram' || context.principal.role !== 'owner' || !sameScope(context.principal.scope, config.scope)) {
+      return undefined;
+    }
     if (resource.kind !== 'goal' || !sameScope(resource.scope, config.scope)) return undefined;
     const bytes = await read().catch(() => undefined);
     if (!bytes) return undefined;
@@ -303,23 +309,30 @@ export function provisionedGrant(config: Pick<TelegramProductionConfig, 'scope'>
   };
 }
 
+// I6d 5c-2: the control process's one Goal artifact intake: a live resolver and the trusted direct-intake provisioner.
+export type TelegramControlGoalArtifacts = GoalArtifactIntake & { provision: NonNullable<GoalArtifactIntake['provision']> };
+
 // What the trusted installation module supplies the control process besides the config file: its worker identity and
-// the planning, authority and provider ports of the control worker. Keys stay behind these ports.
+// the ports of the control worker. Keys stay behind these ports.
+// I6d 5c-2 (tgp1b-i6d5c2-ruling.md R1, R3): built from the config alone (telegram-control-factories.ts). The worker proof
+// is read from custody on every resolution (`readWorkerCredential`), never held. The control worker's Commands carry the
+// intake and no plan authority: P1 serves no admission, decision or replan through it, and Commands refuses those by name.
+// What needs the opened host (the resolved worker context and the notice receiver bound to it) is bound by the entry.
 export type TelegramProductionDeployment = {
   // The commissioned config file content, parsed by the entry; and the Bot API HTTPS adapter.
   config: unknown;
   https: TelegramHttps;
   control: {
-    workerCredential: string;
+    readWorkerCredential(): Promise<string>;
     verifyWorker: CredentialVerifier<string>;
     grant: IngressPolicy['grant'];
-    commands: CommandAuthority;
-    goalArtifacts: GoalArtifactIntake;
+    goalArtifacts: TelegramControlGoalArtifacts;
     // TGP-P1b: the artifact key the Telegram request is sealed with, in the Product's commissioned `telegram-intake`
     // Brain, and the commissioned memberships that read it (planner, critic, critique verifier, Owner).
     intakeKeyId: string;
     intakeReaders: readonly TelegramIntakeReader[];
-    notifyWorkflow: OwnerNoticeReceiver;
+    // Ends what the ports opened lazily (the intake provisioning pool); safe before any use.
+    close(): Promise<void>;
   };
 };
 

@@ -12,12 +12,16 @@ import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import type { TelegramIntakeRoute } from '../../src/persistence/telegram-intake.ts';
 import { telegramIntakeArtifact, telegramIntakeBrain, telegramIntakeFreshUntil } from '../../src/planning/telegram-intake-evidence.ts';
 import type { TelegramIntakeReader } from '../../src/planning/telegram-intake-evidence.ts';
-import { provision } from './pg-fixture.ts';
+import { fixtureDeployment, provision } from './pg-fixture.ts';
+import { telegramControlGoalArtifacts } from '../../src/entry/telegram-control-factories.ts';
 
 // TGP-P1b (#574): the commissioned part of the Telegram intake evidence, as the production installer leaves it: the
 // Product's `telegram-intake` Brain row, a 32-byte key behind the sealer, and the exact reader memberships. Sources,
 // documents, ACLs, artifacts, bindings and origins are written only by the code under test.
+// I6d 5c-2: `control.goalArtifacts` is the control factory's own intake builder (resolver and direct provisioner) over
+// this commission, on the migration owner's pool.
 export async function commissionTelegramIntakeEvidence(admin: ConnectionPool, scope: Product, owner: Subject, label: string,
+  route: TelegramIntakeRoute,
   readers: readonly TelegramIntakeReader[] = [{ scope, principalId: owner.principalId, actorId: owner.actorId, purpose: 'command', export: false }]) {
   const keyId = `telegram-intake-key-${label}`;
   const brain: Brain = { version: 1, kind: 'product', scope, brainId: telegramIntakeBrain, ownerPrincipalId: owner.principalId, keyId };
@@ -32,8 +36,9 @@ export async function commissionTelegramIntakeEvidence(admin: ConnectionPool, sc
   const reference = { evidenceId: 'commission-probe', revision: 1, digest: sha256(probe) };
   const binding = { scope, brainId: telegramIntakeBrain, reference };
   assert.deepEqual(await encryption.open(keyId, await encryption.seal(keyId, probe, binding), binding), probe);
-  const goalArtifacts = { pool: admin, encryption, resolve: () => Promise.reject(new Error('fixture_resolve_unused')) };
-  return { keyId, encryption, readers, control: { goalArtifacts, intakeKeyId: keyId, intakeReaders: readers } };
+  const goalArtifacts = telegramControlGoalArtifacts({ environmentId: fixtureDeployment.environmentId, route, keyId, readers, pool: admin,
+    encryption });
+  return { keyId, key, encryption, readers, control: { goalArtifacts, intakeKeyId: keyId, intakeReaders: readers } };
 }
 
 const counts = z.object({ sources: z.int(), documents: z.int(), source_acl: z.int(), document_acl: z.int(), artifacts: z.int(),
@@ -60,8 +65,11 @@ const sqlState = (error: unknown) => error instanceof Error && 'code' in error ?
 
 // After the production lane created `goal` from a Telegram request: the 0109 function under real roles, a replay after
 // a revoke, a rollback midway and an uncommissioned Product, all against the rows the lane itself wrote.
+// I6d 5c-2: `provisioner` is the one the lane wrote with (the control factory's, on its provisioning login, in the
+// production lane case), so the replay after a revoke and the midway rollback run through that very path.
 export async function intakeEvidenceCases(admin: ConnectionPool, app: ConnectionPool, commissioned: Awaited<ReturnType<typeof commissionTelegramIntakeEvidence>>,
-  goal: Goal, route: TelegramIntakeRoute, readerCount: number) {
+  goal: Goal, route: TelegramIntakeRoute, readerCount: number,
+  provisioner = directIntakeProvisioner(admin, commissioned.encryption, commissioned.readers)) {
   const scope = goal.path.scope;
   const artifact = { ...telegramIntakeArtifact(goal, route, commissioned.keyId), path: goal.path };
   const digest = artifact.evidence.ref.digest;
@@ -89,7 +97,6 @@ export async function intakeEvidenceCases(admin: ConnectionPool, app: Connection
     assert.equal((await sql.query(`UPDATE v2.documents SET source_acl_revision=2,body=$4 WHERE (scope_id,brain_id,document_id)=($1,$2,$3)`,
       [...key, { ...artifact.documents[0]!.document, source: { ...source, aclRevision: 2 } }])).rowCount, 1);
   });
-  const provisioner = directIntakeProvisioner(admin, commissioned.encryption, commissioned.readers);
   await provisioner(artifact);
   assert.deepEqual(await intakeEvidenceState(admin, goal.path), { sources: 1, documents: 1, source_acl: readerCount, document_acl: readerCount,
     artifacts: 1, bindings: 1, inputs: 1, directs: 1, far: true, pending: 0 });

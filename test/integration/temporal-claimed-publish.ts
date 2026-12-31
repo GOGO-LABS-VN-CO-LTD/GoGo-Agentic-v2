@@ -520,7 +520,7 @@ async function qualifyIn(t: TestContext, topology: TemporalTopology, directory: 
     verifyBot: credentials.verifyBot, gate, pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' },
     keyCustody: unusedKeyCustody, close: () => Promise.resolve() };
   const intakeCommission = await step('setup-intake-commission',
-    () => commissionTelegramIntakeEvidence(topology.admin, scope, ownerContext.principal.subject, 'claimed-2c'));
+    () => commissionTelegramIntakeEvidence(topology.admin, scope, ownerContext.principal.subject, 'claimed-2c', route));
   const { once } = telegramProductionLanes(host, { control: intakeCommission.control }, client);
   const poll = (updates: unknown[]) => { pending = updates; return telegramOnce(once); };
   const goalKeys = [scopeId, claimedGoal.goalId];

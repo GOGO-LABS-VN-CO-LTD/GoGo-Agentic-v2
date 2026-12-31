@@ -1,3 +1,4 @@
+import { telegramControlGoalArtifacts } from '../../src/entry/telegram-control-factories.ts';
 import { unusedKeyCustody } from '../fixtures/key-custody.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import assert from 'node:assert/strict';
@@ -270,7 +271,8 @@ type ProductionProvisioning = { statusGrants: string[]; gateOpen?: boolean; onRe
 // Loaded on use, so the cases before #574 do not depend on the production modules.
 // The commissioned intake evidence of the production lane: its provisioner writes through this recording connection,
 // which accepts the lineage, binding and direct origin of each request and logs the Goal it provisioned.
-function intakeEvidenceControl(provisioned: string[]) {
+// I6d 5c-2: the control factory's own intake builder (resolver and direct provisioner) over that connection.
+function intakeEvidenceControl(provisioned: string[], route: typeof intakeRoute) {
   const connection = { release: () => undefined, query: (statement: string, parameters: unknown[] = []) => {
     if (statement.includes('record_direct_intake_origin')) provisioned.push(String(parameters[1]));
     if (statement.includes('jsonb_agg')) return Promise.resolve({ rows: [{ lineage: [] }], rowCount: 1 });
@@ -278,9 +280,10 @@ function intakeEvidenceControl(provisioned: string[]) {
   } };
   const pool = { connect: () => Promise.resolve(connection), end: () => Promise.resolve() };
   const encryption = new ArtifactEncryption(() => Promise.resolve(Buffer.alloc(32, 7)));
-  return { goalArtifacts: { ...emptyGoalIntake, pool, encryption }, intakeKeyId: 'telegram-intake-key',
-    intakeReaders: [{ scope: gogo, principalId: cli.principal.subject.principalId, actorId: cli.principal.subject.actorId,
-      purpose: 'command', export: false }] };
+  const intakeReaders = [{ scope: gogo, principalId: cli.principal.subject.principalId, actorId: cli.principal.subject.actorId,
+    purpose: 'command', export: false }];
+  return { goalArtifacts: telegramControlGoalArtifacts({ environmentId: fixtureDeployment.environmentId, route,
+    keyId: 'telegram-intake-key', readers: intakeReaders, pool, encryption }), intakeKeyId: 'telegram-intake-key', intakeReaders };
 }
 
 async function productionFixtureHost(pool: ConnectionPool, transport: TelegramBotTransport, client: Client, route: typeof intakeRoute,
@@ -527,7 +530,7 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
   const production574 = production && (() => lanes574 ??= (async () => {
     const { telegramProductionLanes } = await import('../../src/entry/telegram-production.ts');
     return telegramProductionLanes(await productionFixtureHost(f.pool, transport, temporal, route, production),
-      { control: intakeEvidenceControl(provisioned) }, temporal);
+      { control: intakeEvidenceControl(provisioned, route) }, temporal);
   })());
   // The relay runs on its own timer in production: here one pass, with no Telegram call at all.
   const relay = async () => {

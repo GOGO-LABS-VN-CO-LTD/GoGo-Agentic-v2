@@ -175,7 +175,7 @@ void test('#574 TGP-P1b an installed deployment configures the entry once; a fai
   assert.equal(await runTelegramProductionCli(['doctor'], line => lines.push(line)), 1);
   const config = { profile: 'telegram-production', environmentId: 'tg-production' };
   const control = { intakeKeyId: 'telegram-intake-key', intakeReaders: [{ scope: gogo, principalId: 'planner', actorId: 'planner',
-    purpose: 'planning', export: true }] };
+    purpose: 'planning', export: true }], close: () => Promise.resolve() };
   // I6d slice 1: the complete claimed bundle (test doubles for the ports; values are later slices).
   const fn = () => Promise.resolve(undefined);
   const claimedSteps = { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn, open: fn } }, receipts: { verify: fn },
@@ -198,7 +198,9 @@ void test('#574 TGP-P1b an installed deployment configures the entry once; a fai
   // The intake key and the commissioned readers are part of the installed deployment: absent, empty or duplicated,
   // nothing is configured.
   for (const partial of [{}, { ...control, intakeKeyId: undefined }, { ...control, intakeReaders: [] },
-    { ...control, intakeReaders: [...control.intakeReaders, { ...control.intakeReaders[0]!, actorId: 'other' }] }]) {
+    { ...control, intakeReaders: [...control.intakeReaders, { ...control.intakeReaders[0]!, actorId: 'other' }] },
+    // I6d 5c-2: no release of the control ports.
+    { ...control, close: undefined }]) {
     await assert.rejects(installTelegramProduction(() => ({ ...deployment, control: partial }) as never),
       { message: 'telegram_production_installation_unavailable' });
   }

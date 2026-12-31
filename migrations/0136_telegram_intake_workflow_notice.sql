@@ -181,7 +181,7 @@ BEGIN
   IF NOT v2.telegram_intake_notice_route(p_scope, p_goal, p_binding, p_chat, p_topic) THEN RETURN; END IF;
   -- No row lock: FOR UPDATE would apply the sender's UPDATE policy and hide a head of another kind. The route's
   -- per-Goal advisory lock (held to commit) already serializes this with the producer and with start.
-  SELECT * INTO head FROM v2.telegram_outbox o WHERE (o.scope_id, o.goal_id) = (p_scope, p_goal) AND o.state NOT IN ('sent','obsolete')
+  SELECT * INTO head FROM v2.telegram_outbox o WHERE (o.scope_id, o.goal_id) = (p_scope, p_goal) AND o.state NOT IN ('sent','obsolete','delivery_unknown')
     ORDER BY o.sequence LIMIT 1;
   IF NOT FOUND THEN RETURN; END IF;
   IF head.state = 'sending' AND head.kind = 'status' THEN

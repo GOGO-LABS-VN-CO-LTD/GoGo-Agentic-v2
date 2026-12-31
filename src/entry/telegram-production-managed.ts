@@ -80,6 +80,8 @@ type LoadInput<T> = Readonly<{ configFile: URL | string; adapters: T }>;
 
 export async function loadManagedTelegramControl(input: LoadInput<TelegramControlAdapters>): Promise<TelegramProductionDeployment> {
   const config = await readManagedTelegramConfig(input.configFile);
+  // I6d 5c-1: the control process runs only from its commission (checked whole by the config schema), before any port.
+  if (!config.control) throw new Error('telegram_production_config');
   const ports = requirePorts(input.adapters, telegramControlManagedPorts);
   return { config, https: await ports.https(config), control: await ports.control(config) };
 }

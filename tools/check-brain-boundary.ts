@@ -50,6 +50,8 @@ const brokerModules = new Map<string, ReadonlySet<string>>([
   // Owner 2026-12-26: the worker's one client of the GitHub snapshot reader (the reader lives outside src/).
   ['src/context/snapshot-ipc-client.ts', new Set(['node:tls'])],
   ['src/brain/ingress-ipc-server.ts', new Set(['node:tls', 'node:net', 'node:https'])],
+  // I6d 5c-1 (tgp1b-i6d5c-shape.md): the control process's one Bot API client (api.telegram.org); no other module carries it.
+  ['src/telegram/bot-api-https.ts', new Set(['node:https'])],
 ]);
 const openRouterTransport = new Set(['src/reasoning/api-turn.ts']);
 const ambientObject = /^(?:globalThis|global|window|self|navigator)$/;

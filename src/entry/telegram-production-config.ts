@@ -14,6 +14,7 @@ import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { CredentialVerifier } from '../persistence/policy.ts';
 import type { ConnectionPool, DenialAuthority } from '../persistence/postgres.ts';
 import { TelegramIntakeRouteSchema, telegramIntakeRouteId } from '../persistence/telegram-intake.ts';
+import { TelegramIntakeReadersSchema } from '../planning/telegram-intake-evidence.ts';
 import type { TelegramIntakeRoute } from '../persistence/telegram-intake.ts';
 import type { TelegramBotTransport } from '../telegram/get-updates.ts';
 import type { TelegramHttps } from '../telegram/host-transport.ts';
@@ -49,15 +50,17 @@ export const telegramReasoningKeyCapabilities = Object.freeze({
 } as const);
 export type TelegramReasoningKeyPurpose = keyof typeof telegramReasoningKeyCapabilities;
 const artifactKeyRef = z.strictObject({ keyId: id, file: absolute, encoding: z.literal('base64') });
+// The issuer's Ed25519 public key of a signed worker proof, pinned in the root-owned config (5b-2A Q1b).
+const workerProofPin = z.string().max(512).refine(pem => {
+  try { parseG5WorkerPublicKey(Buffer.from(pem, 'utf8')); return true; } catch { return false; }
+});
 const TelegramReasoningCommissionSchema = z.strictObject({
   custodyRoot: absolute,
   // The worker identity the reasoning process must resolve to, and its credential. I6d 5b-2A (tgp1b-i6d5b2-ruling.md Q1b):
   // the credential file holds a signed Ed25519 worker proof `{claims, signature}`; `externalId` is its identity binding
   // and `proofPublicKeySpkiPem` the issuer's public key, pinned here in the root-owned config and parsed as Ed25519 SPKI.
   worker: z.strictObject({ actorId: id, principalId: id, credentialFile: absolute, externalId: id,
-    proofPublicKeySpkiPem: z.string().max(512).refine(pem => {
-      try { parseG5WorkerPublicKey(Buffer.from(pem, 'utf8')); return true; } catch { return false; }
-    }) }),
+    proofPublicKeySpkiPem: workerProofPin }),
   // F-03: the one DSN source of the reasoning process, validated and used for its pool.
   appDsnFile: absolute,
   // Its own denial journal (directory, witness and HMAC key), apart from the control process's.
@@ -71,6 +74,18 @@ const TelegramReasoningCommissionSchema = z.strictObject({
   launcher: z.strictObject({ slots: z.int().min(1).max(16) }),
 });
 export type TelegramReasoningCommission = z.infer<typeof TelegramReasoningCommissionSchema>;
+// I6d 5c-1 (tgp1b-i6d5c-shape.md "5c-1"): the control process's commission. Public facts and references to the control
+// UID's own custody files (under `custodyRoot`): its worker identity (the planning subject of the signed manifest,
+// its own external binding, issuer pin and signed proof file), the direct-intake provisioning login and its DSN file
+// (never the app login), the one intake artifact key (seal only) and the exact intake reader roster, all in the
+// commissioned Product. A control release requires it; the reasoning process never reads it.
+const TelegramControlCommissionSchema = z.strictObject({
+  worker: z.strictObject({ actorId: id, principalId: id, credentialFile: absolute, externalId: id, proofPublicKeySpkiPem: workerProofPin }),
+  intakeProvision: z.strictObject({ login: sqlName, dsnFile: absolute }),
+  intakeKey: artifactKeyRef,
+  intakeReaders: TelegramIntakeReadersSchema,
+});
+export type TelegramControlCommission = z.infer<typeof TelegramControlCommissionSchema>;
 const hostPort = z.string().regex(/^(?:127\.0\.0\.1|\[::1\]|localhost|[a-z0-9.-]{1,253}):[1-9][0-9]{0,4}$/u);
 
 // Names owned by the G5 pilot host. The production profile runs beside it and shares none of them.
@@ -119,6 +134,9 @@ export const TelegramProductionConfigSchema = z.strictObject({
   // I6d 5b-1: the reasoning process's commission. Optional here like the other later-slice sections; the reasoning loader
   // requires it, and the control doctor requires its presence (public facts only).
   reasoning: TelegramReasoningCommissionSchema.optional(),
+  // I6d 5c-1: the control process's commission. Optional in the shared schema, so the reasoning process still parses a
+  // config written for its own contract; the control loader and installation require it.
+  control: TelegramControlCommissionSchema.optional(),
 }).superRefine((config, issue) => {
   // I6d slice 2 F-02 (slice 3: with the supervisor; slice 4: the attester): the adapter, the verifier, the supervisor and
   // the attester are distinct peers on
@@ -142,7 +160,35 @@ export const TelegramProductionConfigSchema = z.strictObject({
   }
   // Lexical containment here; the doctor repeats it on real paths.
   const custody = [config.database.appDsnFile, config.journal.directory, config.journal.witness, config.journal.keyFile,
-    config.gateFile, config.credentialRoot, config.grantsFile, ...telegramProductionProviderKeys(config)];
+    config.gateFile, config.credentialRoot, config.grantsFile, ...telegramProductionProviderKeys(config), ...telegramControlCustodyFiles(config)];
+  const control = config.control;
+  if (control) {
+    // The intake provisioning login is its own: never the app login (which may not hold v2_provision) nor the G5 pilot's,
+    // and its DSN is its own file.
+    const provision = control.intakeProvision;
+    if (provision.login === config.database.login || provision.login === g5PilotReserved.appLogin
+        || provision.dsnFile === config.database.appDsnFile) {
+      issue.addIssue({ code: 'custom', message: 'telegram_production_isolation' });
+    }
+    // Every intake reader belongs to the commissioned Product.
+    if (control.intakeReaders.some(reader => !sameScope(reader.scope, config.scope))) {
+      issue.addIssue({ code: 'custom', message: 'telegram_control_intake_reader' });
+    }
+    const files = telegramControlCustodyFiles(config);
+    if (new Set(files).size !== files.length) issue.addIssue({ code: 'custom', message: 'telegram_control_custody_file' });
+  }
+  if (control && config.reasoning) {
+    // Two service bindings: the control worker resolves through its own external ID, never the reasoning worker's (each
+    // subject is matched to the signed manifest's worker when it resolves), and the intake key serves no reasoning purpose
+    // (distinct key ID and file).
+    if (control.worker.externalId === config.reasoning.worker.externalId) {
+      issue.addIssue({ code: 'custom', message: 'telegram_control_worker_binding' });
+    }
+    const reasoningKeys = Object.values(config.reasoning.artifactKeys);
+    if (reasoningKeys.some(key => key.keyId === control.intakeKey.keyId || key.file === control.intakeKey.file)) {
+      issue.addIssue({ code: 'custom', message: 'telegram_control_key_purpose' });
+    }
+  }
   const commission = config.reasoning;
   if (commission) {
     // I6d 5b-1: the reasoning UID's custody is its own root, apart from the control root and every G5 root, and holds
@@ -189,6 +235,12 @@ export function telegramProductionProviderKeys(config: { planning?: { planner: {
   claimedIpc?: ClaimedIpcFiles<PinFiles> | undefined; reasoning?: unknown }) {
   const pins = config.claimedIpc && !config.reasoning ? claimedIpcPins(config.claimedIpc) : [];
   return [...config.planning ? [config.planning.planner.keyFile] : [], ...pins.flatMap(pin => [pin.caFile, pin.certFile, pin.keyFile])];
+}
+
+// I6d 5c-1: every file of the control commission, read only by the control custody reader under the control root.
+export function telegramControlCustodyFiles(config: { control?: TelegramControlCommission | undefined }) {
+  const control = config.control;
+  return control ? [control.worker.credentialFile, control.intakeProvision.dsnFile, control.intakeKey.file] : [];
 }
 
 // Every file the reasoning custody reader may open: its own references and the claimed IPC client pins.

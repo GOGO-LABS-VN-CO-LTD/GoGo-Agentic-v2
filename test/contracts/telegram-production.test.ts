@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { chmodSync, closeSync, constants, mkdtempSync, openSync, realpathSync, writeFileSync } from 'node:fs';
 import { appendFile, chmod, copyFile, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import type { IncomingMessage } from 'node:http';
+import https from 'node:https';
+import type { RequestOptions } from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
+import { PassThrough } from 'node:stream';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -22,13 +28,19 @@ import { createTelegramProductionWorkers, runTelegramProductionCli, telegramProd
 import { provisionedGrant, TelegramProductionConfigSchema, telegramProductionRoute } from '../../src/entry/telegram-production-config.ts';
 import type { KeyCustodyProbe, TelegramProductionConfig, TelegramProductionDeployment } from '../../src/entry/telegram-production-config.ts';
 import { readHostCredential } from '../../src/entry/g5-host-files.ts';
+import { telegramBotApiContract, telegramBotApiHttps } from '../../src/telegram/bot-api-https.ts';
+import { telegramHostTransport } from '../../src/telegram/host-transport.ts';
+import type { TelegramHttps } from '../../src/telegram/host-transport.ts';
+import { telegramHttps } from '../../deploy/g5/host/g5-telegram-https.ts';
+import { brainBoundaryViolations } from '../../tools/check-brain-boundary.ts';
 import { heldKeyCustody, keyCustodyTestConfig } from '../fixtures/key-custody.ts';
 import { attesterOtherCa, attesterTestPin, caFingerprintOf, writeClaimedIpcPins } from '../fixtures/attester-pin.ts';
 import { loadManagedTelegramControl, loadManagedTelegramReasoning, readManagedTelegramConfig, telegramControlManagedPorts,
   telegramReasoningManagedPorts } from '../../src/entry/telegram-production-managed.ts';
 import type { TelegramControlAdapters, TelegramReasoningAdapters } from '../../src/entry/telegram-production-managed.ts';
 import { telegramControlAdapters, telegramReasoningAdapters } from '../../src/entry/telegram-production-deployment.mts';
-import { artifactKeyBytes, reasoningCommission, reasoningWorker, reasoningWorkerExternalId, signWorkerProof, writeReasoningCustody }
+import { artifactKeyBytes, reasoningCommission, reasoningWorker, reasoningWorkerExternalId, signWorkerProof, workerProofPublicPem,
+  writeReasoningCustody }
   from '../fixtures/telegram-reasoning-custody.ts';
 import { buildReasoningRelease, closedLoopbackPort, countingPeer } from '../fixtures/telegram-reasoning-release.ts';
 import type { SignedIdentityClaims } from '../../src/contracts/worker-proof.ts';
@@ -68,6 +80,20 @@ const bot = { botId: '1001', username: 'AgentManagerBot', tokenRef: '/gogo-agent
 const intake = { chatId: '-2001', ownerUserId: '4001', repository: 'GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox',
   baseRef: 'main', allowedPaths: ['src', 'test'] };
 
+// I6d 5c-1: the control process's commission, every file under the control root: the control worker (the planning
+// worker's subject through its own external binding), the intake provisioning login and DSN, the intake key and readers.
+function controlCommission(root = custody) {
+  const secrets = join(root, 'secrets');
+  return {
+    worker: { ...reasoningWorker, credentialFile: join(secrets, 'control.credential'), externalId: 'telegram-control-worker',
+      proofPublicKeySpkiPem: workerProofPublicPem },
+    intakeProvision: { login: 'gogo_telegram_intake', dsnFile: join(secrets, 'intake.dsn') },
+    intakeKey: { keyId: 'telegram-intake-v1', file: join(secrets, 'intake.key'), encoding: 'base64' as const },
+    intakeReaders: [{ scope: gogo, principalId: 'planner', actorId: 'planner', purpose: 'planning', export: true },
+      { scope: gogo, principalId: 'owner', actorId: 'owner', purpose: 'owner-review', export: false }],
+  };
+}
+
 function configInput(root = custody, overrides: Record<string, unknown> = {}) {
   return {
     profile: 'telegram-production', environmentId, scope: gogo, rolePolicy,
@@ -82,6 +108,7 @@ function configInput(root = custody, overrides: Record<string, unknown> = {}) {
     planning: { planner: { keyFile: join(root, 'planner', 'key'), capMicros: 300_000 }, privacyReviewId: 'privacy-review-1' },
     keyCustody: keyCustodyTestConfig,
     ...reasoningCommission(reasoningCustody, reasoningRuntime),
+    control: controlCommission(root),
     ...overrides,
   };
 }
@@ -301,8 +328,8 @@ void test('#574 F-04 managed config refuses growth beyond 1 MiB after stat', asy
 
 // I6d slice 1 F-04: the managed loaders read the commissioned config beside the release module, refuse a file they
 // cannot trust, compose the deployment from the commissioned adapters, refuse the first missing port and validate the
-// claimed bundle. I6d 5b-1: one loader per process, each needing only its own ports. The release does not register the
-// control factories yet, so the control process's default stops at its first missing port; 5b-2B registers the
+// claimed bundle. I6d 5b-1: one loader per process, each needing only its own ports. The release registers the control
+// `https` port (5c-1) but not the control factory yet, so the control process's default stops at `control`; 5b-2B registers the
 // reasoning `claimedPlanning`/`observation`/`reasoning` factories, so the reasoning process composes completely.
 void test('#574 I6d managed loaders load, validate and refuse missing ports before the entry runs', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tg-production-managed-')));
@@ -371,17 +398,18 @@ void test('#574 I6d managed loaders load, validate and refuse missing ports befo
   await writeFile(file, JSON.stringify(withoutReasoning(configInput())));
   await assert.rejects(load(), { message: 'telegram_production_config' });
   await writeFile(file, JSON.stringify(configInput()));
-  // The shipped release: the control process stops at its Bot API transport. I6d 5b-2B (review F-01): the reasoning
+  // The shipped release: I6d 5c-1 registers the control process's Bot API transport, so it stops at its control factory
+  // (5c-2) without calling the transport factory. I6d 5b-2B (review F-01): the reasoning
   // process composes from its own registered factories, and its installation goes on to its own checks (here the
   // Temporal binding of an empty environment).
   await assert.rejects(loadManagedTelegramControl({ configFile: file, adapters: telegramControlAdapters }),
-    { message: 'telegram_production_port_required:https' });
+    { message: 'telegram_production_port_required:control' });
   const shipped = await loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters });
   assert.equal(typeof shipped.reasoning.claimedPlanning.binding, 'function');
   assert.equal(shipped.reasoning.claimedSteps.observation.keyId, configInput().reasoning.artifactKeys.observation.keyId);
   // The installations surface the loader's code (no path or text) instead of a bare "unavailable".
   await assert.rejects(installTelegramProduction(() => loadManagedTelegramControl({ configFile: file, adapters: telegramControlAdapters })),
-    { message: 'telegram_production_port_required:https' });
+    { message: 'telegram_production_port_required:control' });
   await assert.rejects(installTelegramReasoning(() => loadManagedTelegramReasoning({ configFile: file, adapters: telegramReasoningAdapters }), {}),
     { message: 'telegram_reasoning_temporal_binding' });
   // A partial claimed bundle from the reasoning adapters refuses at validation.
@@ -420,6 +448,191 @@ void test('#574 I6d managed loaders load, validate and refuse missing ports befo
   const controlDeployment = await loadControl();
   assert.deepEqual(Object.keys(controlDeployment).sort(), ['config', 'control', 'https']);
   assert.equal(controlDeployment.control, ready.control);
+});
+
+// I6d 5c-1 (tgp1b-i6d5c-shape.md "5c-1" and rows 1-2 of its test table): the control release registers its Bot API HTTPS
+// port and requires its control commission. One contract table drives both HTTPS implementations (the release's
+// src/telegram/bot-api-https.ts and the G5 host kit's deploy/g5/host/g5-telegram-https.ts) through a `node:https`
+// request fixture, so no row reaches the Internet: host, port, TLS verification, no agent, method timeouts, the 8 MiB
+// cap, 409, redirects and the redacted failure. Then the commission refuses at the config stage, before any adapter runs.
+void test('#574 I6d 5c-1 the control release registers its Bot API HTTPS port and requires its control commission', async t => {
+  type Answer = { status?: number; chunks?: Buffer[]; requestError?: Error };
+  type Seen = { options: RequestOptions; payload: string; response?: PassThrough };
+  const seen: Seen[] = [];
+  let answer: Answer = {};
+  t.mock.method(https, 'request', (options: RequestOptions, callback: (response: IncomingMessage) => void) => {
+    const request = Object.assign(new EventEmitter(), { end(payload: string) {
+      const entry: Seen = { options, payload };
+      seen.push(entry);
+      const { status = 200, chunks = [], requestError } = answer;
+      setImmediate(() => {
+        if (requestError) { request.emit('error', requestError); return; }
+        const response = Object.assign(new PassThrough(), { statusCode: status });
+        entry.response = response;
+        callback(response as unknown as IncomingMessage);
+        for (const chunk of chunks) if (!response.destroyed) response.write(chunk);
+        if (!response.destroyed) response.end();
+      });
+    } });
+    return request;
+  });
+  const timeouts: number[] = [];
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => { timeouts.push(ms); return new AbortController().signal; });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+
+  const token = '1001:PrivateOfflineToken';
+  const config = parseTelegramProductionConfig(configInput());
+  // The registered port is a pure factory: building it reads no key and opens no socket.
+  const registered = telegramControlAdapters.https;
+  assert.equal(typeof registered, 'function');
+  const shipped = await registered!(config);
+  assert.equal(typeof telegramBotApiHttps(), 'function');
+  // The module boundary names this one Telegram module for `node:https`; any other Telegram module is refused.
+  assert.deepEqual(brainBoundaryViolations(new Map([
+    ['src/telegram/bot-api-https.ts', "import { request } from 'node:https'; export { request };"],
+    ['src/telegram/host-transport.ts', "import { request } from 'node:https'; export { request };"],
+  ])), ['src/telegram/host-transport.ts:1: provider SDK, MCP or unapproved module boundary']);
+  assert.equal(seen.length, 0, 'the factory opened no request');
+  const megabytes8 = telegramBotApiContract.maxBodyBytes;
+  assert.deepEqual({ ...telegramBotApiContract }, { hostname: 'api.telegram.org', port: 443, pollTimeoutMs: 40_000, timeoutMs: 8_000,
+    maxBodyBytes: 8 * 1024 * 1024 });
+  const json = (value: unknown) => [Buffer.from(JSON.stringify(value))];
+  // A JSON string of exactly `size` bytes.
+  const sized = (size: number) => [Buffer.from('"' + 'a'.repeat(size - 2) + '"')];
+  const unresolved = { message: 'telegram_https_unresolved' };
+  for (const [name, port] of [['release', shipped], ['host kit', telegramHttps]] as const) {
+    const call = async (method: Parameters<TelegramHttps>[1], change: Answer) => {
+      answer = change;
+      seen.length = 0;
+      timeouts.length = 0;
+      return port(token, method, { offset: 7 });
+    };
+    // The request: POST to api.telegram.org:443 with verification, no shared agent, the token only in the path.
+    assert.deepEqual(await call('getUpdates', { chunks: json({ ok: true, result: [] }) }), { status: 200, body: { ok: true, result: [] } }, name);
+    const [sent] = seen;
+    assert.ok(sent, name);
+    const { protocol, hostname, port: tcp, method, path, rejectUnauthorized, agent, headers } = sent.options;
+    assert.deepEqual({ protocol, hostname, port: tcp, method, path, rejectUnauthorized, agent },
+      { protocol: 'https:', hostname: 'api.telegram.org', port: 443, method: 'POST', path: `/bot${token}/getUpdates`,
+        rejectUnauthorized: true, agent: false }, name);
+    assert.deepEqual([sent.payload, (headers as Record<string, unknown>)['Content-Length']], ['{"offset":7}', 12], name);
+    assert.deepEqual(timeouts, [40_000], `${name}: the long poll`);
+    for (const method of ['getMe', 'sendMessage', 'closeForumTopic'] as const) {
+      await call(method, { chunks: json({ ok: true }) });
+      assert.deepEqual(timeouts, [8_000], `${name}: ${method}`);
+    }
+    // Error answers keep their body (the Bot API's own JSON); 409 (another poller) keeps conflict semantics, body unread.
+    assert.deepEqual(await call('sendMessage', { status: 400, chunks: json({ ok: false, error_code: 400 }) }),
+      { status: 400, body: { ok: false, error_code: 400 } }, name);
+    assert.deepEqual(await call('getUpdates', { status: 409, chunks: json({ ok: false, error_code: 409 }) }), { status: 409, body: null }, name);
+    assert.equal(seen[0]?.response?.destroyed, true, `${name}: 409 body not read`);
+    // No redirect is followed; nothing but the one redacted code leaves (never the token).
+    for (const status of [301, 302, 307, 308, 101]) {
+      const refused = await call('getUpdates', { status, chunks: json({ ok: true, result: [] }) }).then(() => null, (error: unknown) => error);
+      assert.ok(refused instanceof Error && refused.message === 'telegram_https_unresolved' && !refused.message.includes(token), `${name}: ${status}`);
+      assert.equal(seen.length, 1, `${name}: ${status} followed nothing`);
+    }
+    // The byte cap: exactly 8 MiB parses; one byte more refuses.
+    assert.equal(((await call('getUpdates', { chunks: sized(megabytes8) })).body as string).length, megabytes8 - 2, name);
+    await assert.rejects(call('getUpdates', { chunks: sized(megabytes8 + 1) }), unresolved, `${name}: oversized`);
+    await assert.rejects(call('getUpdates', { chunks: [Buffer.from('{"ok":')] }), unresolved, `${name}: malformed`);
+    await assert.rejects(call('getUpdates', { requestError: new Error(`connect ECONNREFUSED for /bot${token}/getUpdates`) }), unresolved,
+      `${name}: transport`);
+    // The host reads and checks the token: a wrong prefix refuses before any request; a wrong `getMe` identity refuses.
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'tg-production-https-')));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const file = root + bot.tokenRef;
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    await writeFile(file, '1002:PrivateOfflineToken\n', { mode: 0o600 });
+    seen.length = 0;
+    await assert.rejects(telegramHostTransport(bot, root, [], port), { message: 'telegram_bot_identity' }, name);
+    assert.equal(seen.length, 0, `${name}: wrong prefix sent nothing`);
+    await writeFile(file, token + '\n', { mode: 0o600 });
+    const host = await telegramHostTransport(bot, root, [], port);
+    answer = { chunks: json({ ok: true, result: { id: 1001, is_bot: true, username: 'OtherBot' } }) };
+    await assert.rejects(host.verifyBot(), { message: 'telegram_bot_identity' }, name);
+    answer = { chunks: json({ ok: true, result: { id: 1001, is_bot: true, username: bot.username } }) };
+    await host.verifyBot();
+    answer = { status: 302 };
+    await assert.rejects(host.verifyBot(), unresolved, `${name}: redirected getMe`);
+  }
+
+  // The commission. Config-stage refusals, each with its code; the lexical checks need no file.
+  const base = configInput();
+  const control = base.control;
+  const reasoning = base.reasoning;
+  const reader = control.intakeReaders[0]!;
+  const otherProduct = { ...gogo, productId: 'other-product' };
+  for (const [label, change, code] of [
+    ['provision login is the app login', { intakeProvision: { ...control.intakeProvision, login: base.database.login } }, 'telegram_production_isolation'],
+    ['provision login is the G5 pilot login', { intakeProvision: { ...control.intakeProvision, login: 'g5_exec_app' } }, 'telegram_production_isolation'],
+    ['provision DSN is the app DSN', { intakeProvision: { ...control.intakeProvision, dsnFile: base.database.appDsnFile } }, 'telegram_production_isolation'],
+    ['credential in the reasoning root', { worker: { ...control.worker, credentialFile: join(reasoningCustody, 'control.credential') } },
+      'telegram_production_isolation'],
+    ['intake key under a G5 root', { intakeKey: { ...control.intakeKey, file: join(g5Root, 'intake.key') } }, 'telegram_production_isolation'],
+    ['intake key relative', { intakeKey: { ...control.intakeKey, file: 'secrets/intake.key' } }, 'telegram_production_isolation'],
+    ['reader of another Product', { intakeReaders: [{ ...reader, scope: otherProduct }] }, 'telegram_production_config'],
+    ['duplicate reader', { intakeReaders: [reader, { ...reader, purpose: 'reason' }] }, 'telegram_production_config'],
+    ['no reader', { intakeReaders: [] }, 'telegram_production_config'],
+    ['unknown member', { readiness: true }, 'telegram_production_config'],
+    ['hex intake key', { intakeKey: { ...control.intakeKey, encoding: 'hex' } }, 'telegram_production_config'],
+    ['intake key with a reasoning key ID', { intakeKey: { ...control.intakeKey, keyId: reasoning.artifactKeys.goalArtifacts.keyId } },
+      'telegram_production_config'],
+    ['one file for two references', { intakeKey: { ...control.intakeKey, file: control.worker.credentialFile } }, 'telegram_production_config'],
+    ['the reasoning external binding', { worker: { ...control.worker, externalId: reasoningWorkerExternalId } }, 'telegram_production_config'],
+    ['no issuer pin', { worker: { ...control.worker, proofPublicKeySpkiPem: 'not a key' } }, 'telegram_production_config'],
+  ] as const) {
+    assert.throws(() => parseTelegramProductionConfig({ ...base, control: { ...control, ...change } }), { message: code }, label);
+  }
+  // The shared parse still reads a config written before the control commission (the reasoning contract).
+  const { control: _omitted, ...reasoningOnly } = base;
+  void _omitted;
+  assert.equal(parseTelegramProductionConfig(reasoningOnly).control, undefined);
+
+  // The control loader: every adapter call recorded. Without the commission it refuses before any port; with it, the shipped
+  // release stops at `control` without building its transport; a complete control set loads without any reasoning file.
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'tg-production-control-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'telegram-production.config.json');
+  t.mock.method(custodyOwner, 'publicConfig', () => process.getuid?.() ?? 0);
+  const called: string[] = [];
+  const ready = installed();
+  const spies = { https: () => { called.push('https'); return () => Promise.reject(new Error('no Bot API')); },
+    control: () => { called.push('control'); return ready.control; } } as unknown as TelegramControlAdapters;
+  const loadControl = (adapters: TelegramControlAdapters = spies) => loadManagedTelegramControl({ configFile: file, adapters });
+  await writeFile(file, JSON.stringify(reasoningOnly), { mode: 0o644 });
+  await assert.rejects(loadControl(), { message: 'telegram_production_config' });
+  await assert.rejects(loadControl(telegramControlAdapters), { message: 'telegram_production_config' });
+  assert.deepEqual(called, []);
+  await writeFile(file, JSON.stringify(base));
+  seen.length = 0;
+  await assert.rejects(loadControl(telegramControlAdapters), { message: 'telegram_production_port_required:control' });
+  await assert.rejects(installTelegramProduction(() => loadControl(telegramControlAdapters)), { message: 'telegram_production_port_required:control' });
+  assert.equal(seen.length, 0, 'no Bot API request before the control port');
+  // The reasoning commission's files need not exist for the control process.
+  const absent = await realpath(await mkdtemp(join(tmpdir(), 'tg-reasoning-absent-')));
+  const elsewhere = reasoningCommission(absent, join(realpathSync(tmpdir()), 'tg-reasoning-absent-runtime'));
+  await rm(absent, { recursive: true, force: true });
+  for (const input of [{ ...base, ...elsewhere }, withoutReasoning(base)]) {
+    await writeFile(file, JSON.stringify(input));
+    called.length = 0;
+    const loaded = await loadControl();
+    assert.deepEqual([called, Object.keys(loaded).sort()], [['https', 'control'], ['config', 'control', 'https']]);
+  }
+  // The installation: a parsed config is a control release only with its commission, and the deployment carries exactly
+  // the commissioned intake key ID and readers. Each refusal configures nothing (the entry stays unconfigured).
+  const deployment = (change: Record<string, unknown>, input: unknown = base) => () => ({ config: input,
+    https: () => Promise.reject(new Error('no Bot API')), control: { ...ready.control, intakeKeyId: control.intakeKey.keyId,
+      intakeReaders: control.intakeReaders, ...change } }) as unknown as TelegramProductionDeployment;
+  await assert.rejects(installTelegramProduction(deployment({}, reasoningOnly)), { message: 'telegram_production_config' });
+  await assert.rejects(installTelegramProduction(deployment({ intakeKeyId: 'telegram-intake-v2' })),
+    { message: 'telegram_production_installation_unavailable' });
+  await assert.rejects(installTelegramProduction(deployment({ intakeReaders: control.intakeReaders.slice(0, 1) })),
+    { message: 'telegram_production_installation_unavailable' });
+  const lines: string[] = [];
+  assert.equal(await runTelegramProductionCli(['doctor'], line => lines.push(line)), 1);
+  assert.deepEqual(lines.map(line => JSON.parse(line) as unknown), [{ status: 'blocked', code: 'telegram_production_config_required' }]);
 });
 
 // I6d slice 1: the real probe on real files: metadata of a present key, nothing for a missing one, 'denied' for a key
@@ -926,8 +1139,10 @@ const reasoning = { ...integrationDeployment(), collector: { open: fn }, claimed
   claimedSteps: { observation: { keyId: 'claimed-observation-v1', encryption: { seal: fn, open: fn } }, receipts: { verify: fn },
     plannerDispatch: fn, criticDispatch: fn, attester: attesterTestPin } };
 const base = JSON.parse(readFileSync(process.env.TG_REASONING_CONFIG, 'utf8'));
+// I6d 5c-1: the control commission's intake readers move with the Product.
 const config = { ...base, environmentId: reasoning.policy.environmentId, scope: reasoning.scope, rolePolicy: reasoning.policy.rolePolicy,
-  pins: { ...base.pins, policyDigest: rolePolicyDigest(reasoning.policy.rolePolicy) } };
+  pins: { ...base.pins, policyDigest: rolePolicyDigest(reasoning.policy.rolePolicy) },
+  control: { ...base.control, intakeReaders: base.control.intakeReaders.map(reader => ({ ...reader, scope: reasoning.scope })) } };
 await installTelegramReasoning(() => ({ config, reasoning }));
 `);
     const entry = fileURLToPath(new URL('../../src/entry/reasoning-worker.ts', import.meta.url));

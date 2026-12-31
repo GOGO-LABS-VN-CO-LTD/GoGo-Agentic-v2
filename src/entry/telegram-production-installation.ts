@@ -1,10 +1,11 @@
 import { X509Certificate } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
 import { pinnedCa } from '../brain/broker-ipc-wire.ts';
+import { canonicalDigest } from '../contracts/digests.ts';
 import { id } from '../contracts/scope.ts';
 import { checkClaimedStepDeployment } from '../reasoning/claimed-step.ts';
 import { TelegramIntakeReadersSchema } from '../planning/telegram-intake-evidence.ts';
-import { configureTelegramProduction } from './telegram-production-config.ts';
+import { configureTelegramProduction, TelegramProductionConfigSchema } from './telegram-production-config.ts';
 import type { TelegramProductionDeployment, TelegramReasoningDeployment } from './telegram-production-config.ts';
 
 // TGP-P1b (#574): the installation step of the production Telegram profile. The release preload loads the
@@ -47,6 +48,20 @@ export function requireTelegramClaimedBundle(reasoning: unknown) {
   } catch { throw new Error('telegram_production_claimed_bundle'); }
 }
 
+// I6d 5c-1: a deployment whose config parses is a control release only with its commission, and it carries exactly the
+// commissioned intake key ID and reader roster (no default, no substitute). A config that does not parse is refused by the
+// entry's own parse before any custody read, as before.
+function requireControlCommission(deployment: TelegramProductionDeployment) {
+  const config = TelegramProductionConfigSchema.safeParse(deployment.config);
+  if (!config.success) return;
+  const commission = config.data.control;
+  if (!commission) throw new Error('telegram_production_config');
+  const { intakeKeyId, intakeReaders } = deployment.control;
+  if (intakeKeyId !== commission.intakeKey.keyId || canonicalDigest(intakeReaders) !== canonicalDigest(commission.intakeReaders)) {
+    throw new Error('telegram_production_installation_unavailable');
+  }
+}
+
 // F-04: the managed loader's own refusals are public codes (no path or text); anything else stays unavailable.
 const loaderCodes = new Set<string>(['telegram_production_config_required', 'telegram_production_installation_untrusted',
   'telegram_production_config', 'telegram_production_isolation', 'telegram_production_claimed_bundle', 'telegram_production_claimed_ipc']);
@@ -59,6 +74,7 @@ export async function installTelegramProduction(load: TelegramProductionLoad) {
     throw new Error(telegramProductionLoaderRefusal(error) ?? 'telegram_production_installation_unavailable');
   }
   if (!deploymentShape(deployment)) throw new Error('telegram_production_installation_unavailable');
+  requireControlCommission(deployment);
   // I6d 5b-1: the claimed bundle belongs to the reasoning process, which requires it at its own installation.
   configureTelegramProduction(deployment);
 }

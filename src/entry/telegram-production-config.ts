@@ -175,7 +175,21 @@ export const TelegramProductionConfigSchema = z.strictObject({
       issue.addIssue({ code: 'custom', message: 'telegram_control_intake_reader' });
     }
     const files = telegramControlCustodyFiles(config);
-    if (new Set(files).size !== files.length) issue.addIssue({ code: 'custom', message: 'telegram_control_custody_file' });
+    // Review F-23: no control reference under a forbidden root (the custody reader repeats it on real paths).
+    if (files.some(file => config.forbiddenRoots.some(root => within(root, file)))) {
+      issue.addIssue({ code: 'custom', message: 'telegram_production_isolation' });
+    }
+    // Review F-22: each control reference is its own secret: none is another control reference, a secret commissioned for
+    // another purpose (DSN, journal key, witness, gate, grants, provider and IPC keys, the two held keys, any reasoning
+    // reference), nor a file under the journal directory or the Bot credential root.
+    const others = [config.database.appDsnFile, config.journal.witness, config.journal.keyFile, config.gateFile, config.grantsFile,
+      ...telegramProductionProviderKeys(config), ...config.keyCustody ? [config.keyCustody.githubApp.file, config.keyCustody.issuer.file] : [],
+      ...telegramReasoningCustodyFiles(config)];
+    const directories = [config.journal.directory, config.credentialRoot];
+    if (new Set(files).size !== files.length || files.some(file => others.includes(file)
+        || directories.some(directory => within(directory, file)))) {
+      issue.addIssue({ code: 'custom', message: 'telegram_control_custody_file' });
+    }
   }
   if (control && config.reasoning) {
     // Two service bindings: the control worker resolves through its own external ID, never the reasoning worker's (each

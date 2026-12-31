@@ -476,8 +476,15 @@ void test('#574 I6d 5c-1 the control release registers its Bot API HTTPS port an
     } });
     return request;
   });
+  // Each timeout signal is kept, so a row proves the request carries that very signal (review F-24); nothing waits.
   const timeouts: number[] = [];
-  t.mock.method(AbortSignal, 'timeout', (ms: number) => { timeouts.push(ms); return new AbortController().signal; });
+  const signals: AbortSignal[] = [];
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    const signal = new AbortController().signal;
+    timeouts.push(ms);
+    signals.push(signal);
+    return signal;
+  });
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 
@@ -506,6 +513,7 @@ void test('#574 I6d 5c-1 the control release registers its Bot API HTTPS port an
       answer = change;
       seen.length = 0;
       timeouts.length = 0;
+      signals.length = 0;
       return port(token, method, { offset: 7 });
     };
     // The request: POST to api.telegram.org:443 with verification, no shared agent, the token only in the path.
@@ -518,9 +526,11 @@ void test('#574 I6d 5c-1 the control release registers its Bot API HTTPS port an
         rejectUnauthorized: true, agent: false }, name);
     assert.deepEqual([sent.payload, (headers as Record<string, unknown>)['Content-Length']], ['{"offset":7}', 12], name);
     assert.deepEqual(timeouts, [40_000], `${name}: the long poll`);
+    assert.ok(signals.length === 1 && sent.options.signal === signals[0], `${name}: the long poll carries its timeout signal`);
     for (const method of ['getMe', 'sendMessage', 'closeForumTopic'] as const) {
       await call(method, { chunks: json({ ok: true }) });
       assert.deepEqual(timeouts, [8_000], `${name}: ${method}`);
+      assert.ok(signals.length === 1 && seen[0]?.options.signal === signals[0], `${name}: ${method} carries its timeout signal`);
     }
     // Error answers keep their body (the Bot API's own JSON); 409 (another poller) keeps conflict semantics, body unread.
     assert.deepEqual(await call('sendMessage', { status: 400, chunks: json({ ok: false, error_code: 400 }) }),
@@ -572,6 +582,22 @@ void test('#574 I6d 5c-1 the control release registers its Bot API HTTPS port an
       'telegram_production_isolation'],
     ['intake key under a G5 root', { intakeKey: { ...control.intakeKey, file: join(g5Root, 'intake.key') } }, 'telegram_production_isolation'],
     ['intake key relative', { intakeKey: { ...control.intakeKey, file: 'secrets/intake.key' } }, 'telegram_production_isolation'],
+    // Review F-23: under a forbidden root (the config's forbiddenRoots holds custodyRoot/share).
+    ['intake key under a forbidden root', { intakeKey: { ...control.intakeKey, file: join(custody, 'share', 'intake.key') } },
+      'telegram_production_isolation'],
+    ['credential under a forbidden root', { worker: { ...control.worker, credentialFile: join(custody, 'share', 'control.credential') } },
+      'telegram_production_isolation'],
+    ['provision DSN under a forbidden root', { intakeProvision: { ...control.intakeProvision, dsnFile: join(custody, 'share', 'intake.dsn') } },
+      'telegram_production_isolation'],
+    // Review F-22: a secret commissioned for another purpose.
+    ['intake key is the journal key', { intakeKey: { ...control.intakeKey, file: base.journal.keyFile } }, 'telegram_production_config'],
+    ['credential is the journal witness', { worker: { ...control.worker, credentialFile: base.journal.witness } }, 'telegram_production_config'],
+    ['intake key is the planner key', { intakeKey: { ...control.intakeKey, file: base.planning.planner.keyFile } }, 'telegram_production_config'],
+    ['provision DSN is the grants file', { intakeProvision: { ...control.intakeProvision, dsnFile: base.grantsFile } }, 'telegram_production_config'],
+    ['intake key under the Bot credential root', { intakeKey: { ...control.intakeKey, file: join(base.credentialRoot, 'intake.key') } },
+      'telegram_production_config'],
+    ['credential under the journal directory', { worker: { ...control.worker, credentialFile: join(base.journal.directory, 'control.credential') } },
+      'telegram_production_config'],
     ['reader of another Product', { intakeReaders: [{ ...reader, scope: otherProduct }] }, 'telegram_production_config'],
     ['duplicate reader', { intakeReaders: [reader, { ...reader, purpose: 'reason' }] }, 'telegram_production_config'],
     ['no reader', { intakeReaders: [] }, 'telegram_production_config'],
@@ -604,6 +630,11 @@ void test('#574 I6d 5c-1 the control release registers its Bot API HTTPS port an
   await writeFile(file, JSON.stringify(reasoningOnly), { mode: 0o644 });
   await assert.rejects(loadControl(), { message: 'telegram_production_config' });
   await assert.rejects(loadControl(telegramControlAdapters), { message: 'telegram_production_config' });
+  // Review F-22/F-23 through the loader: refused at the config stage, before any factory.
+  await writeFile(file, JSON.stringify({ ...base, control: { ...control, intakeKey: { ...control.intakeKey, file: join(custody, 'share', 'intake.key') } } }));
+  await assert.rejects(loadControl(), { message: 'telegram_production_isolation' });
+  await writeFile(file, JSON.stringify({ ...base, control: { ...control, intakeKey: { ...control.intakeKey, file: base.journal.keyFile } } }));
+  await assert.rejects(loadControl(), { message: 'telegram_production_config' });
   assert.deepEqual(called, []);
   await writeFile(file, JSON.stringify(base));
   seen.length = 0;

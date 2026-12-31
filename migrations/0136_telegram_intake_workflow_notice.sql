@@ -42,12 +42,6 @@ GRANT EXECUTE ON FUNCTION v2.telegram_poll_operator(text,text) TO v2_policy;
 CREATE FUNCTION v2.telegram_notice_sender(row_scope text, row_bot text) RETURNS boolean
 LANGUAGE sql STABLE SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT v2.telegram_poll_operator(row_scope, row_bot)
-    AND v2.setting('external_digest') = encode(sha256(convert_to('telegram-poll-' || encode(sha256(convert_to('{"botId":'
-      || to_json(row_bot)::text || ',"environmentId":' || to_json(v2.setting('environment'))::text || ',"scope":'
-      || to_json(row_scope)::text || '}', 'UTF8')), 'hex'), 'UTF8')), 'hex')
-    AND EXISTS (SELECT 1 FROM v2.identity_bindings i
-      WHERE (i.channel, i.external_digest, i.scope_id, i.principal_id, i.actor_id) = ('worker', v2.setting('external_digest'), row_scope,
-        v2.setting('principal'), v2.setting('actor')) AND i.active AND i.epoch::text = v2.setting('epoch'))
 $$;
 CREATE POLICY telegram_outbox_notice_sender_read ON v2.telegram_outbox FOR SELECT TO v2_policy
   USING (environment_id = v2.setting('environment') AND v2.telegram_notice_sender(scope_id, bot_id));

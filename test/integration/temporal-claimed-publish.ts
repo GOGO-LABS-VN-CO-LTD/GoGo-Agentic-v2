@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Context } from '@temporalio/activity';
@@ -20,7 +21,8 @@ import { workerExternalDigest } from '../../src/brain/executions.ts';
 import type { GoalArtifactAccess } from '../../src/context/artifacts.ts';
 import type { DecisionNeed } from '../../src/context/assessment.ts';
 import type { Origin } from '../../src/context/collection.ts';
-import { snapshotTarget, telegramSnapshotWriter } from '../../src/context/telegram-snapshot.ts';
+import { pinTelegramSnapshot, snapshotTarget, telegramSnapshotWriter } from '../../src/context/telegram-snapshot.ts';
+import type { SnapshotReader } from '../../src/context/telegram-snapshot.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { GrantRef } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
@@ -211,8 +213,10 @@ const grantKey = (principalId: string, operation: string, resource: PolicyReques
 type ActivityRow = { scheduledId: number; closedId: number | null; activityId: string; type: string; queue: string; identity: string | null;
   attempt: number | null; closed: 'completed' | 'failed' | 'timed_out' | null; failureType: string | null; result: unknown; input: unknown;
   ask: { kind: string; sealed?: unknown } | undefined };
-// The ordering marks between activities: each fired timer (with its start) and each signal, by history event ID.
-type Timeline = { rows: ActivityRow[]; fired: { id: number; startedId: number }[]; signals: { id: number; name: string }[] };
+// The ordering marks between activities: each started timer (its duration), each fired timer (with its start) and each signal,
+// by history event ID.
+type Timeline = { rows: ActivityRow[]; timers: { id: number; seconds: number }[]; fired: { id: number; startedId: number }[];
+  signals: { id: number; name: string }[] };
 // History: each ActivityTaskScheduled joined to its ActivityTaskStarted and close by scheduled event ID, in schedule order.
 async function timeline(client: Client, workflowId: string): Promise<Timeline> {
   const events = (await client.workflow.getHandle(workflowId).fetchHistory()).events ?? [];
@@ -240,11 +244,13 @@ async function timeline(client: Client, workflowId: string): Promise<Timeline> {
       result: resultPayload ? defaultPayloadConverter.fromPayload<unknown>(resultPayload) : undefined,
       input: type === 'commit' && first ? defaultPayloadConverter.fromPayload<unknown>(first) : undefined, ask }];
   });
+  const timers = events.flatMap(event => event.timerStartedEventAttributes
+    ? [{ id: Number(event.eventId), seconds: Number(event.timerStartedEventAttributes.startToFireTimeout?.seconds ?? 0) }] : []);
   const fired = events.flatMap(event => event.timerFiredEventAttributes
     ? [{ id: Number(event.eventId), startedId: Number(event.timerFiredEventAttributes.startedEventId ?? 0) }] : []);
   const signals = events.flatMap(event => event.workflowExecutionSignaledEventAttributes
     ? [{ id: Number(event.eventId), name: event.workflowExecutionSignaledEventAttributes.signalName ?? '' }] : []);
-  return { rows, fired, signals };
+  return { rows, timers, fired, signals };
 }
 const activityRows = async (client: Client, workflowId: string) => (await timeline(client, workflowId)).rows;
 
@@ -752,10 +758,33 @@ async function qualifyIn(t: TestContext, topology: TemporalTopology, directory: 
     const write = telegramSnapshotWriter(provisioner, snapshots, snapshotKeyId,
       [{ scope, principalId: subject.principalId, actorId: subject.actorId, purpose: 'reason', export: true }]);
     const target = snapshotTarget(claims, route);
-    const commit = 'c'.repeat(40);
-    await write({ path: claimedGoal, attemptId: claimed.receipt.attemptId, environmentId, collectorPrincipalId: 'telegram-snapshot-reader',
-      observedAt: claimed.receipt.issuedAt }, claims, target,
-    { commit, files: target.paths.map(path => ({ path, bytes: new TextEncoder().encode(`${commit}:${path}`) })) });
+    // The commissioned repository as a real Git repository: every signed snapshot path committed on the signed base ref, then
+    // the working tree changed after the commit, so only a read at the resolved commit yields the committed bytes.
+    const repository = join(directory, 'snapshot-repository');
+    await mkdir(repository, { mode: 0o700 });
+    const git = (...args: string[]) => execFileSync('git', ['-C', repository, '-c', 'user.name=claimed-2c', '-c', 'user.email=claimed-2c@invalid',
+      '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    git('init', '-q', '-b', target.baseRef);
+    const committedBytes = new Map(target.paths.map(path => [path, Buffer.from(`claimed-2c committed ${path}\n`)]));
+    for (const [path, bytes] of committedBytes) {
+      await mkdir(join(repository, dirname(path)), { recursive: true, mode: 0o700 });
+      await writeFile(join(repository, path), bytes);
+    }
+    git('add', '--', ...target.paths);
+    git('commit', '-q', '-m', 'claimed-2c snapshot source');
+    for (const path of target.paths) await writeFile(join(repository, path), `claimed-2c uncommitted ${path}\n`);
+    // The trusted reader port: resolve the signed ref to one commit, read each signed path's blob at exactly that commit.
+    const reader: SnapshotReader = asked => {
+      const commit = git('rev-parse', '--verify', `refs/heads/${asked.baseRef}^{commit}`).toString('utf8').trim();
+      return Promise.resolve({ commit, files: asked.paths.map(path => ({ path, bytes: new Uint8Array(git('cat-file', 'blob', `${commit}:${path}`)) })) });
+    };
+    const resolved = git('rev-parse', '--verify', `refs/heads/${target.baseRef}^{commit}`).toString('utf8').trim();
+    const stored = await within(trace, 'snapshot-pin-write', pinTelegramSnapshot(reader, write, { path: claimedGoal, attemptId: claimed.receipt.attemptId,
+      environmentId, collectorPrincipalId: 'telegram-snapshot-reader', observedAt: claimed.receipt.issuedAt }, claims, route, AbortSignal.timeout(poolConnectMs)),
+    poolConnectMs);
+    assert.deepEqual([stored.base_ref, stored.commit_id], [target.baseRef, resolved], 'the pin is the resolved commit of the signed ref');
+    assert.deepEqual(stored.files.map(file => [file.path, file.digest]), target.paths.map(path => [path, sha256(committedBytes.get(path)!)]),
+      'the pinned bytes are the committed bytes');
     const counted = await effects(null);
     barrier.resolve({ attempts: counted.attempts, snapshots: counted.snapshots, starts: counted.synthesisStarts + counted.criticStarts });
   };
@@ -1091,8 +1120,11 @@ async function qualifyIn(t: TestContext, topology: TemporalTopology, directory: 
 
   if (variant === 'lost-ack') {
     // PostgreSQL after the first commit, read independently before the loss is reported; A's real reply is the receipt.
+    // The PostgreSQL commit first, with the measured counts in the message: a RED here tells no receipt and no plan transition
+    // at the seam apart from a delegate that committed but lost its return value.
+    const measured = `inbox=${after.effects.inbox} plans=${after.effects.plans} planOutbox=${after.effects.planOutbox} audit=${after.effects.audit}`;
+    const expectedPublication = assertCommitted(`committed before loss (${measured})`, after);
     assert.equal(committed.reply?.kind, 'published', 'committed before loss: the publish delegate returned');
-    const expectedPublication = assertCommitted('committed before loss', after);
     assert.deepEqual(committed.reply, { kind: 'published', ...expectedPublication });
 
     // The workflow recovers by projection: the control queue's poll and commit of the plan event, nothing re-asked.
@@ -1121,8 +1153,10 @@ async function qualifyIn(t: TestContext, topology: TemporalTopology, directory: 
       const line = await lines();
       const fired = line.fired.find(mark => mark.startedId > (commit.closedId ?? Infinity));
       const poll = fired && line.rows.find(row => row.type === 'poll' && row.scheduledId > fired.id && row.closed !== null);
-      return poll ? { poll, signals: line.signals.filter(signal => signal.id > (commit.closedId ?? 0)) } : null;
+      return poll ? { poll, started: line.timers.find(timer => timer.id === fired.startedId),
+        signals: line.signals.filter(signal => signal.id > (commit.closedId ?? 0)) } : null;
     }, 30_000);
+    assert.equal(natural.started?.seconds, 15, 'the natural cycle is the 15 s poll timer started after the commit');
     assert.deepEqual(natural.signals, [], 'no signal between the commit and the natural poll cycle');
     assert.deepEqual(controlPoll(natural.poll, 'natural poll').result, { kind: 'idle' });
     await quiet('after the natural poll cycle');
@@ -1143,9 +1177,15 @@ async function qualifyIn(t: TestContext, topology: TemporalTopology, directory: 
     }, 30_000);
     assert.deepEqual(woken.fresh.map(signal => signal.name), [WAKE_SIGNAL, WAKE_SIGNAL, WAKE_SIGNAL]);
     assert.deepEqual(controlPoll(woken.poll, 'post-wake poll').result, { kind: 'idle' });
-    const mark = woken.poll.closedId ?? Infinity;
-    assert.deepEqual(woken.line.rows.filter(row => row.type === 'claimedPlanningStep' && row.scheduledId > (lost.closedId ?? 0) && row.scheduledId <= mark)
-      .map(row => row.ask?.kind), [], 'no claimed step scheduled from the lost publish to the last mark');
+    // The driver handles that idle (recovery.ts drive: claimedNext runs only after it) and goes back to waiting: the next
+    // timer it starts is the last mark, and no claimed step is scheduled from the lost publish up to it.
+    const rested = await until(trace, 'driver-waits-after-wakes', async () => {
+      const line = await lines();
+      const timer = line.timers.find(started => started.id > (woken.poll.closedId ?? Infinity));
+      return timer ? { timer, line } : null;
+    }, 30_000);
+    assert.deepEqual(rested.line.rows.filter(row => row.type === 'claimedPlanningStep' && row.scheduledId > (lost.closedId ?? 0)
+      && row.scheduledId <= rested.timer.id).map(row => row.ask?.kind), [], 'no claimed step scheduled from the lost publish to the last mark');
     assert.equal((await quiet('after the duplicate wakes')).wake, wake);
     assert.equal(await runIdNow(), claimedRun);
     await step('unchanged-after-duplicate-wake', () => unchanged('after duplicate wake', after));

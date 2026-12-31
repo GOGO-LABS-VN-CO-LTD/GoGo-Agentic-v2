@@ -89,6 +89,12 @@ export class TelegramPoll {
     }
   }
 
+  // I6d 5c-2a: the bot's poll lease without a getUpdates request, for a sender that must be this bot's only one (the
+  // intake notice sender treats a row left 'sending' as a dead sender's). Busy while a poll runs, and the reverse.
+  exclusive<T>(work: () => Promise<T>): Promise<T> {
+    return this.#withLock(work);
+  }
+
   run<T>(work: (poll: Lease & { nonce: string }) => Promise<T>): Promise<T> {
     return this.#withLock(async () => {
       const nonce = randomUUID();

@@ -58,10 +58,14 @@ import type { TelegramProductionDoctorHost } from '../../src/entry/telegram-prod
 import { doctorTelegramProduction, hostKeyCustody, openTelegramProductionHost, parseTelegramProductionConfig, telegramReasoningReadiness }
   from '../../src/entry/telegram-production-doctor.ts';
 import { telegramProductionDisabled } from '../../src/entry/telegram-production-lane.ts';
+import { telegramControlNoticeReceiver } from '../../src/entry/telegram-control-notices.ts';
+import { blockReasons } from '../../src/temporal/workflows/protocol.ts';
+import type { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import type { TenantContext } from '../../src/contracts/identity.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
-import { gogo, owner, session } from './fixtures.ts';
+import { gogo, owner, productB, session } from './fixtures.ts';
 import { requireTelegramPlanningClaims, telegramPlanningManifestBytes } from '../../src/planning/telegram-planning-manifest.ts';
 import type { SignedTelegramPlanningManifest, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { planningLauncherRows, planningTestClaims, planningTestKey, signPlanningManifest } from '../fixtures/telegram-planning-manifest.ts';
@@ -1453,4 +1457,42 @@ void test('#574 TGP-P1 the entry needs an installed deployment and one of doctor
   assert.equal(await runTelegramProductionCli(['once'], line => lines.push(line)), 1);
   assert.deepEqual(lines.map(line => JSON.parse(line) as unknown), [
     { status: 'blocked', code: 'telegram_production_config_required' }, { status: 'blocked', code: 'telegram_production_required' }]);
+});
+
+// I6d 5c-2a (tgp1b-i6d5c-shape.md test row "notice"): the producer side the database cannot see. The receiver acts only as
+// a service worker of its own Product, and resolves (the relay ACKs) only when the definer returned a durable row; the
+// definer's notice code list is the workflow's block reasons. The SQL fences and the send path run on PostgreSQL
+// (integration-postgres-a, test/integration/telegram-intake-notices.ts).
+void test('#574 I6d 5c-2a the workflow notice receiver acknowledges only a durable row of its own Product', async () => {
+  const sql = (await readFile(new URL('../../migrations/0136_telegram_intake_workflow_notice.sql', import.meta.url), 'utf8'))
+    .match(/CREATE FUNCTION v2\.telegram_notice_code[\s\S]*?ARRAY\[([\s\S]*?)\]\)/u)?.[1];
+  assert.deepEqual([...sql?.matchAll(/'([A-Z_]+)'/gu) ?? []].map(match => match[1]), [...blockReasons]);
+  const calls: unknown[][] = [];
+  let answer: unknown = '3';
+  const broker = { run: (context: unknown, request: unknown, work: (sql: unknown) => Promise<unknown>) => {
+    calls.push([context, request]);
+    return work({ query: (text: string, values: unknown[]) => {
+      calls.push([text, values]);
+      return Promise.resolve({ rows: [{ sequence: answer }] });
+    } });
+  } } as unknown as ConnectionBroker;
+  const worker = { channel: 'worker', principal: { scope: gogo, subject: { actorId: 'control', principalId: 'control' }, role: 'service' },
+    scopeEpoch: 1, sessionId: 'control' } as unknown as TenantContext;
+  const notice = { path: { scope: gogo, goalId: 'tg-' + 'a'.repeat(64) }, eventId: 'event-1', code: 'GOAL_PERMANENT_FAILURE' } as const;
+  const receive = telegramControlNoticeReceiver(broker, worker, gogo);
+  await receive(notice);
+  assert.deepEqual(calls, [[worker, { purpose: 'jobs', action: 'read' }],
+    ['SELECT v2.enqueue_telegram_workflow_notice($1,$2,$3,$4)::text AS sequence', [scopeKey(gogo), notice.path.goalId, 'event-1',
+      'GOAL_PERMANENT_FAILURE']]]);
+  // No row (no active intake binding to the route Owner): the receiver rejects, so the relay keeps the event.
+  answer = null;
+  await assert.rejects(receive(notice), /telegram_notice_unbound/);
+  // Another Product's Goal, an Owner session, or a code that is no block reason: refused before any transaction.
+  calls.length = 0;
+  answer = '4';
+  await assert.rejects(receive({ ...notice, path: { scope: productB, goalId: notice.path.goalId } }), /telegram_notice_scope/);
+  await assert.rejects(telegramControlNoticeReceiver(broker, { ...worker, channel: 'gogo_telegram' } as unknown as TenantContext, gogo)(notice),
+    /telegram_notice_scope/);
+  await assert.rejects(receive({ ...notice, code: 'GOAL_UNKNOWN' as never }));
+  assert.deepEqual(calls, []);
 });

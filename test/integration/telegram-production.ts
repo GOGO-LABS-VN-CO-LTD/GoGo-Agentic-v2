@@ -16,6 +16,7 @@ import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { ArtifactDecryptor } from '../../src/persistence/brain.ts';
 import { prepareClaimedSynthesis, telegramPlanningStartCases } from './telegram-planning-start.ts';
 import { telegramProductionLaneFixture, telegramText } from './fixtures/telegram-lane.ts';
+import { telegramWorkflowNoticeCases } from './telegram-intake-notices.ts';
 
 // TGP-P1 (#574) against real RLS: the production composition polls one bot through its intake route and serves the
 // Goal Topics that route created in the same lane. Telegram and Temporal are faked; PostgreSQL, the 0099/0100 definers
@@ -91,6 +92,12 @@ export async function telegramProductionLaneCase(t: TestContext, { admin, app, j
       const second = await prepareClaimedSynthesis(commissioned, { goal: goal(503), ...other });
       return telegramPlanningStartCases(commissioned, { goal: goal(501), receipt, claimRef, turn, turnDigest: canonicalDigest(turn) },
         { goal: goal(503), ...other, ...second });
+    } });
+  // I6d 5c-2a: the durable workflow notice of an intake Goal, on fresh Goals of the same lane (migration 0136).
+  await telegramWorkflowNoticeCases({ admin, app, journal, owner, goalArtifacts: intakeCommission.control.goalArtifacts, goal,
+    create: async topic => {
+      const created = await run([text(9000 + topic, 'Thêm kiểm tra cho thông báo', topic)]);
+      assert.deepEqual(created.dispositions.map(({ disposition }) => disposition), ['reply']);
     } });
   t.diagnostic(JSON.stringify({ starts: starts.length, replies: sent.length }));
 }

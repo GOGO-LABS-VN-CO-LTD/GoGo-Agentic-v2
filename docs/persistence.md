@@ -144,6 +144,17 @@ transaction ID prevents later minting. The TypeScript issuance path rolls the tr
 Only CI positive controls set the deployment approval. D2b owns the authenticated broker and ingress, transport and activation.
 S-09 continues to govern D1 admission.
 
+I6d 5c-2a (migration 0136): a workflow block notice on an intake Goal reaches Telegram through the existing
+`v2.telegram_outbox`, on its own fenced path. `v2.enqueue_telegram_workflow_notice(scope, goal, event, code)` (SECURITY
+DEFINER, `v2_policy`) runs only for a service worker on purpose `jobs` holding `jobs` in the Product: it requires the
+committed source event on the workflow-notice channel (or a reconciliation reasoning notice) of this environment's Goal,
+the code the relay derives from it, and the Goal's active intake binding whose one allowed user is the active route's
+Owner. It writes one `status` row with text built in SQL, and a retry of the event returns the same row; no binding
+writes nothing and returns NULL, so the relay keeps the event unacknowledged. The poll operator drains these rows under
+the bot's poll lease (`telegram_intake_notice_goals/head`, `start_/finish_telegram_intake_notice`,
+`telegram_intake_notice_dispatch`), each call fenced by the row's pinned binding; a row left `sending` becomes
+`delivery_unknown` and is never resent. `enqueue_telegram_outbox` still refuses every kind but `plan_ready`.
+
 I6d slice 5 F-02 (migration 0135): before it polls, the reasoning worker entry calls
 `v2.brain_inventory_pin_current(environment, digest)` with its root-owned inventory pin. The `v2_owner` SECURITY
 DEFINER function returns true only when the gate is open and settled and the gate's receipt (the last confirmed

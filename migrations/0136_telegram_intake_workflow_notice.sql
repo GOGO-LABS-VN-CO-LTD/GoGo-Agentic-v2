@@ -115,8 +115,7 @@ BEGIN
   FROM v2.outbox o JOIN v2.goals g ON (g.scope_id, g.goal_id) = (o.scope_id, o.goal_id)
   WHERE (o.scope_id, o.goal_id, o.event_id) = (p_scope, p_goal, p_event) AND g.body->>'environmentId' = v2.setting('environment')
     AND (o.delivery_channel = 'workflow-notice' OR (o.delivery_channel = 'reasoning-notice' AND EXISTS (
-      SELECT 1 FROM v2.reasoning_notices n WHERE (n.scope_id, n.goal_id, n.event_id) = (o.scope_id, o.goal_id, o.event_id)
-        AND n.code = 'reconciliation_required')));
+      SELECT 1 FROM v2.reasoning_notices n WHERE (n.scope_id, n.goal_id, n.event_id) = (o.scope_id, o.goal_id, o.event_id))));
   IF NOT FOUND OR source_code IS DISTINCT FROM p_code THEN
     RAISE EXCEPTION 'telegram_notice_source' USING ERRCODE = '22023';
   END IF;

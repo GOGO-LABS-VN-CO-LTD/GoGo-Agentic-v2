@@ -70,12 +70,6 @@ DECLARE
   fenced record;
   binding text := 'g5-telegram-intake-goal-' || encode(sha256(convert_to(p_scope || chr(10) || p_goal, 'UTF8')), 'hex');
 BEGIN
-  FOR fenced IN SELECT DISTINCT r.environment_id, r.route_id FROM v2.telegram_bindings b JOIN v2.telegram_intake_routes r
-      ON (r.environment_id, r.bot_id, r.chat_id, r.scope_id) = (b.environment_id, b.bot_id, b.chat_id, b.scope_id)
-    WHERE b.binding_id = binding AND b.environment_id = v2.setting('environment') ORDER BY r.route_id LOOP
-    PERFORM pg_advisory_xact_lock_shared(hashtextextended('telegram-planning-manifest:' || fenced.environment_id || ':'
-      || fenced.route_id, 0));
-  END LOOP;
   RETURN QUERY SELECT b.binding_id::text, b.bot_id, b.chat_id, b.topic_id
   FROM v2.telegram_bindings b JOIN v2.telegram_intake_routes r
     ON (r.environment_id, r.bot_id, r.chat_id, r.scope_id) = (b.environment_id, b.bot_id, b.chat_id, b.scope_id) AND r.active
